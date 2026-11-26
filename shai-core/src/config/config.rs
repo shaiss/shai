@@ -501,13 +501,32 @@ impl ShaiConfig {
     }
 }
 
+/// Whether `env_vars` contains a non-empty value for this provider's own
+/// declared `*_API_KEY` names from [`LlmClient::list_providers`].
+///
+/// Only the agent or provider entry is consulted: process environment keys
+/// are ignored. A key that belongs to a different provider, or a blank
+/// value, does not count. Names are compared with [`env_map_key`].
+pub fn provider_env_has_own_api_key(provider: &str, env_vars: &HashMap<String, String>) -> bool {
+    let Some(info) = LlmClient::list_providers()
+        .into_iter()
+        .find(|info| info.name == provider)
+    else {
+        return false;
+    };
+    info.env_vars.iter().any(|var| {
+        var.name.ends_with("_API_KEY")
+            && env_vars.iter().any(|(name, value)| {
+                env_map_key(name) == env_map_key(&var.name) && !value.trim().is_empty()
+            })
+    })
+}
+
 /// Whether an API key is set on the provider. Only the presence of a
-/// non-empty `*_API_KEY` value is checked, never the value itself.
+/// non-empty value for that provider's own declared key is checked, never
+/// the value itself.
 pub fn provider_has_api_key(provider: &ProviderConfig) -> bool {
-    provider
-        .env_vars
-        .iter()
-        .any(|(name, value)| name.ends_with("_API_KEY") && !value.trim().is_empty())
+    provider_env_has_own_api_key(&provider.provider, &provider.env_vars)
 }
 
 impl Default for ShaiConfig {
@@ -1119,6 +1138,52 @@ mod tests {
         match previous {
             Some(value) => std::env::set_var("OVH_API_KEY", value),
             None => std::env::remove_var("OVH_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn provider_env_has_own_api_key_accepts_only_the_providers_declared_key() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous_ovh = std::env::var_os("OVH_API_KEY");
+        let previous_openai = std::env::var_os("OPENAI_API_KEY");
+        std::env::set_var("OVH_API_KEY", "env-ovh-key");
+        std::env::set_var("OPENAI_API_KEY", "env-openai-key");
+
+        assert!(provider_env_has_own_api_key(
+            "openai",
+            &HashMap::from([("OPENAI_API_KEY".into(), "file-k".into())]),
+        ));
+        assert!(!provider_env_has_own_api_key(
+            "openai",
+            &HashMap::from([("ANTHROPIC_API_KEY".into(), "x".into())]),
+        ));
+        assert!(!provider_env_has_own_api_key(
+            "openai",
+            &HashMap::from([("OPENAI_API_KEY".into(), "  ".into())]),
+        ));
+        assert!(!provider_env_has_own_api_key(
+            "openai",
+            &HashMap::from([("OPENAI_API_KEY".into(), "".into())]),
+        ));
+        assert!(provider_env_has_own_api_key(
+            "ovhcloud",
+            &HashMap::from([("OVH_API_KEY".into(), "k".into())]),
+        ));
+        assert!(!provider_env_has_own_api_key(
+            "ovhcloud",
+            &HashMap::from([("OPENAI_API_KEY".into(), "x".into())]),
+        ));
+        assert!(!provider_has_api_key(
+            &config_with("ovhcloud", &[("OPENAI_API_KEY", "x")]).providers[0]
+        ));
+
+        match previous_ovh {
+            Some(value) => std::env::set_var("OVH_API_KEY", value),
+            None => std::env::remove_var("OVH_API_KEY"),
+        }
+        match previous_openai {
+            Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+            None => std::env::remove_var("OPENAI_API_KEY"),
         }
     }
 

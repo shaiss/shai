@@ -1553,6 +1553,10 @@ mod cli_tests {
     const KEYED_OPENAI_AGENT: &str = r#"{"name":"reviewer","description":"keyed","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"file-k"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
     const KEYLESS_OPENAI_AGENT: &str = r#"{"name":"reviewer","description":"keyless","llm_provider":{"provider":"openai","env_vars":{},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
     const ANON_OVH_AGENT: &str = r#"{"name":"reviewer","description":"anon","llm_provider":{"provider":"ovhcloud","env_vars":{},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+    const CROSS_KEY_OVH_AGENT: &str = r#"{"name":"reviewer","description":"cross","llm_provider":{"provider":"ovhcloud","env_vars":{"OPENAI_API_KEY":"x"},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+    const WRONG_KEY_OPENAI_AGENT: &str = r#"{"name":"reviewer","description":"wrong","llm_provider":{"provider":"openai","env_vars":{"ANTHROPIC_API_KEY":"x"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
+    const WHITESPACE_OVH_KEY_AGENT: &str = r#"{"name":"reviewer","description":"blank-ovh","llm_provider":{"provider":"ovhcloud","env_vars":{"OVH_API_KEY":"  "},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+    const EMPTY_OPENAI_KEY_AGENT: &str = r#"{"name":"reviewer","description":"empty-openai","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":""},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
     const KEYLESS_PRIMARY: &str = r#"{"providers":[{"provider":"ovhcloud","env_vars":{"OVH_BASE_URL":"https://example.invalid/v1"},"model":"Qwen3-32B","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
 
     /// A named agent with its own file key must start under deny even when
@@ -1789,6 +1793,167 @@ mod cli_tests {
         };
         assert_eq!(config.get_selected_provider().unwrap().provider, "ovhcloud");
         assert_eq!(config.anonymous_fallback.as_deref(), Some("deny"));
+    }
+
+    /// An ovhcloud agent whose file only has an unrelated *_API_KEY is still
+    /// anonymous: deny must refuse, even if OVH_API_KEY is in the environment.
+    #[tokio::test]
+    async fn prepare_session_refuses_an_ovhcloud_named_agent_under_deny_when_its_only_key_is_unrelated_even_with_an_env_ovh_key(
+    ) {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::set(
+            "SHAI_ANONYMOUS_FALLBACK",
+            Some(std::ffi::OsStr::new("deny")),
+        );
+        let _ovh = tui::app::tests::EnvVarGuard::set(
+            "OVH_API_KEY",
+            Some(std::ffi::OsStr::new("env-only-ovh-key")),
+        );
+        let _openai = tui::app::tests::EnvVarGuard::unset("OPENAI_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"primary-k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        write_agent(dir.path(), "reviewer", CROSS_KEY_OVH_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let err = match prepare_session(FallbackInteraction::NonInteractive, Some("reviewer"), None)
+            .await
+        {
+            Err(err) => err,
+            other => panic!(
+                "expected a refused start for ovhcloud with only an unrelated key, got {other:?}"
+            ),
+        };
+        assert!(err.is_refused(), "{err}");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "{err}"
+        );
+    }
+
+    /// A non-OVH named agent whose file only has a wrong-name *_API_KEY is
+    /// keyless: deny must refuse even if the provider's real key is in the
+    /// environment.
+    #[tokio::test]
+    async fn prepare_session_refuses_a_non_ovh_named_agent_under_deny_when_its_only_key_has_the_wrong_name(
+    ) {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::set(
+            "SHAI_ANONYMOUS_FALLBACK",
+            Some(std::ffi::OsStr::new("deny")),
+        );
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let _openai = tui::app::tests::EnvVarGuard::set(
+            "OPENAI_API_KEY",
+            Some(std::ffi::OsStr::new("env-only-openai-key")),
+        );
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"primary-k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        write_agent(dir.path(), "reviewer", WRONG_KEY_OPENAI_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let err = match prepare_session(FallbackInteraction::NonInteractive, Some("reviewer"), None)
+            .await
+        {
+            Err(err) => err,
+            other => panic!(
+                "expected a refused start for a wrong-name key on a non-OVH agent, got {other:?}"
+            ),
+        };
+        assert!(err.is_refused(), "{err}");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "{err}"
+        );
+    }
+
+    /// A named agent's own provider key that is only whitespace is not
+    /// keyed: deny must refuse even if the real key is in the environment.
+    #[tokio::test]
+    async fn prepare_session_refuses_an_ovhcloud_named_agent_under_deny_when_its_own_key_is_whitespace_only(
+    ) {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::set(
+            "SHAI_ANONYMOUS_FALLBACK",
+            Some(std::ffi::OsStr::new("deny")),
+        );
+        let _ovh = tui::app::tests::EnvVarGuard::set(
+            "OVH_API_KEY",
+            Some(std::ffi::OsStr::new("env-only-ovh-key")),
+        );
+        let _openai = tui::app::tests::EnvVarGuard::unset("OPENAI_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"primary-k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        write_agent(dir.path(), "reviewer", WHITESPACE_OVH_KEY_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let err = match prepare_session(FallbackInteraction::NonInteractive, Some("reviewer"), None)
+            .await
+        {
+            Err(err) => err,
+            other => {
+                panic!("expected a refused start for a whitespace-only OVH_API_KEY, got {other:?}")
+            }
+        };
+        assert!(err.is_refused(), "{err}");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "{err}"
+        );
+    }
+
+    /// An empty own key in the agent file is not keyed either.
+    #[tokio::test]
+    async fn prepare_session_refuses_a_non_ovh_named_agent_under_deny_when_its_own_key_is_empty() {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::set(
+            "SHAI_ANONYMOUS_FALLBACK",
+            Some(std::ffi::OsStr::new("deny")),
+        );
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let _openai = tui::app::tests::EnvVarGuard::set(
+            "OPENAI_API_KEY",
+            Some(std::ffi::OsStr::new("env-only-openai-key")),
+        );
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"primary-k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        write_agent(dir.path(), "reviewer", EMPTY_OPENAI_KEY_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let err = match prepare_session(FallbackInteraction::NonInteractive, Some("reviewer"), None)
+            .await
+        {
+            Err(err) => err,
+            other => panic!("expected a refused start for an empty OPENAI_API_KEY, got {other:?}"),
+        };
+        assert!(err.is_refused(), "{err}");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "{err}"
+        );
     }
 }
 

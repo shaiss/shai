@@ -180,6 +180,10 @@ fn write_agent(config_home: &std::path::Path, name: &str, body: &str) {
 const KEYED_OPENAI_AGENT: &str = r#"{"name":"reviewer","description":"keyed","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"file-k"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
 const KEYLESS_OPENAI_AGENT: &str = r#"{"name":"reviewer","description":"keyless","llm_provider":{"provider":"openai","env_vars":{},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
 const ANON_OVH_AGENT: &str = r#"{"name":"reviewer","description":"anon","llm_provider":{"provider":"ovhcloud","env_vars":{},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+const CROSS_KEY_OVH_AGENT: &str = r#"{"name":"reviewer","description":"cross","llm_provider":{"provider":"ovhcloud","env_vars":{"OPENAI_API_KEY":"x"},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+const WRONG_KEY_OPENAI_AGENT: &str = r#"{"name":"reviewer","description":"wrong","llm_provider":{"provider":"openai","env_vars":{"ANTHROPIC_API_KEY":"x"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
+const WHITESPACE_OVH_KEY_AGENT: &str = r#"{"name":"reviewer","description":"blank-ovh","llm_provider":{"provider":"ovhcloud","env_vars":{"OVH_API_KEY":"  "},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+const EMPTY_OPENAI_KEY_AGENT: &str = r#"{"name":"reviewer","description":"empty-openai","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":""},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
 const KEYED_PRIMARY: &str = r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"primary-k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#;
 
 fn serve_command(
@@ -369,5 +373,106 @@ fn shai_serve_exits_2_for_a_keyed_named_agent_when_the_fallback_setting_is_inval
     serve_must_exit_2(
         serve_command(&dir, &config_home, &[("SHAI_ANONYMOUS_FALLBACK", "bogus")]),
         r#"expected "prompt" or "deny""#,
+    );
+}
+
+#[test]
+fn shai_serve_exits_2_for_an_ovhcloud_named_agent_under_deny_when_its_only_key_is_unrelated_even_with_an_env_ovh_key(
+) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config_home = dir.path().join("config");
+    std::fs::create_dir_all(config_home.join("shai")).unwrap();
+    std::fs::write(
+        config_home.join("shai").join("auth.config.json"),
+        KEYED_PRIMARY,
+    )
+    .unwrap();
+    write_agent(&config_home, "reviewer", CROSS_KEY_OVH_AGENT);
+
+    serve_must_exit_2(
+        serve_command(
+            &dir,
+            &config_home,
+            &[
+                ("SHAI_ANONYMOUS_FALLBACK", "deny"),
+                ("OVH_API_KEY", "env-only-ovh-key"),
+            ],
+        ),
+        "Anonymous fallback is disabled",
+    );
+}
+
+#[test]
+fn shai_serve_exits_2_for_a_non_ovh_named_agent_under_deny_when_its_only_key_has_the_wrong_name() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config_home = dir.path().join("config");
+    std::fs::create_dir_all(config_home.join("shai")).unwrap();
+    std::fs::write(
+        config_home.join("shai").join("auth.config.json"),
+        KEYED_PRIMARY,
+    )
+    .unwrap();
+    write_agent(&config_home, "reviewer", WRONG_KEY_OPENAI_AGENT);
+
+    serve_must_exit_2(
+        serve_command(
+            &dir,
+            &config_home,
+            &[
+                ("SHAI_ANONYMOUS_FALLBACK", "deny"),
+                ("OPENAI_API_KEY", "env-only-openai-key"),
+            ],
+        ),
+        "Anonymous fallback is disabled",
+    );
+}
+
+#[test]
+fn shai_serve_exits_2_for_an_ovhcloud_named_agent_under_deny_when_its_own_key_is_whitespace_only() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config_home = dir.path().join("config");
+    std::fs::create_dir_all(config_home.join("shai")).unwrap();
+    std::fs::write(
+        config_home.join("shai").join("auth.config.json"),
+        KEYED_PRIMARY,
+    )
+    .unwrap();
+    write_agent(&config_home, "reviewer", WHITESPACE_OVH_KEY_AGENT);
+
+    serve_must_exit_2(
+        serve_command(
+            &dir,
+            &config_home,
+            &[
+                ("SHAI_ANONYMOUS_FALLBACK", "deny"),
+                ("OVH_API_KEY", "env-only-ovh-key"),
+            ],
+        ),
+        "Anonymous fallback is disabled",
+    );
+}
+
+#[test]
+fn shai_serve_exits_2_for_a_non_ovh_named_agent_under_deny_when_its_own_key_is_empty() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config_home = dir.path().join("config");
+    std::fs::create_dir_all(config_home.join("shai")).unwrap();
+    std::fs::write(
+        config_home.join("shai").join("auth.config.json"),
+        KEYED_PRIMARY,
+    )
+    .unwrap();
+    write_agent(&config_home, "reviewer", EMPTY_OPENAI_KEY_AGENT);
+
+    serve_must_exit_2(
+        serve_command(
+            &dir,
+            &config_home,
+            &[
+                ("SHAI_ANONYMOUS_FALLBACK", "deny"),
+                ("OPENAI_API_KEY", "env-only-openai-key"),
+            ],
+        ),
+        "Anonymous fallback is disabled",
     );
 }

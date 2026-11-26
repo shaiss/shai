@@ -527,9 +527,12 @@ impl AgentConfig {
             .get("env_vars")
             .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value.clone()).ok())
             .unwrap_or_default();
-        let has_own_key = env_vars
-            .iter()
-            .any(|(key, value)| key.ends_with("_API_KEY") && !value.trim().is_empty());
+        // File-only: a key in the process environment, or a *_API_KEY that
+        // belongs to a different provider, must not classify this agent as
+        // Keyed. `provider_is_anonymous_ovh` cannot be used for this branch
+        // because it merges the process environment; the ovhcloud name check
+        // is the same first clause that function uses.
+        let has_own_key = crate::config::config::provider_env_has_own_api_key(name, &env_vars);
         if has_own_key {
             NamedAgentOwnAuth::Keyed
         } else if name == "ovhcloud" {
@@ -901,6 +904,39 @@ mod broken_config_fallback_tests {
         assert_eq!(
             AgentConfig::own_resolved_auth("blank"),
             NamedAgentOwnAuth::AnonymousOvh
+        );
+
+        std::fs::write(
+            agents.join("cross-ovh.config.json"),
+            r#"{"name":"cross-ovh","description":"x","llm_provider":{"provider":"ovhcloud","env_vars":{"OPENAI_API_KEY":"x"},"model":"qwen","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("cross-ovh"),
+            NamedAgentOwnAuth::AnonymousOvh,
+            "an unrelated *_API_KEY must not make ovhcloud keyed"
+        );
+
+        std::fs::write(
+            agents.join("wrong-openai.config.json"),
+            r#"{"name":"wrong-openai","description":"x","llm_provider":{"provider":"openai","env_vars":{"ANTHROPIC_API_KEY":"x"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("wrong-openai"),
+            NamedAgentOwnAuth::Keyless,
+            "a wrong-name key must not make a non-OVH provider keyed"
+        );
+
+        std::fs::write(
+            agents.join("empty-openai.config.json"),
+            r#"{"name":"empty-openai","description":"x","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":""},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("empty-openai"),
+            NamedAgentOwnAuth::Keyless,
+            "an empty own key must not make the agent keyed"
         );
 
         match prev_ovh {
