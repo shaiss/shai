@@ -1196,6 +1196,7 @@ mod tests {
 
     #[test]
     fn the_primary_config_respects_anonymous_fallback_setting() {
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("auth.config.json");
         let legacy = dir.path().join("auth.config");

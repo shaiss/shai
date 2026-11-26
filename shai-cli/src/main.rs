@@ -17,7 +17,7 @@ use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
 use ringbuffer::RingBuffer;
 use shai_core::agent::builder::AgentBuilder;
 use shai_core::agent::LoggingConfig;
-use shai_core::config::agent::AgentConfig;
+use shai_core::config::agent::{AgentConfig, NamedAgentOwnAuth};
 use shai_core::config::anonymous_fallback::{
     confirm_anonymous_fallback, env_anonymous_fallback, evaluate_anonymous_fallback_gate,
     resolve_anonymous_fallback, AnonymousFallbackMode, FallbackGate, FallbackInteraction,
@@ -387,11 +387,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_sessions,
             yes,
         }) => {
-            // The HTTP server does not yet use `--agent`, so the gate must
-            // not treat a named agent as the provider the server will run.
-            let startup_primary =
-                prepare_session_or_exit(FallbackInteraction::NonInteractive, None, default_url)
-                    .await;
+            // Gate on the default agent serve will actually run (#79), before
+            // handle_serve binds the port.
+            let startup_primary = prepare_session_or_exit(
+                FallbackInteraction::NonInteractive,
+                agent.as_deref(),
+                default_url,
+            )
+            .await;
             handle_serve(
                 host,
                 port,
@@ -618,6 +621,7 @@ async fn provision_default_config(
     default_config_url: Option<String>,
     loaded: Option<ShaiConfig>,
     allow_fallback_provision: bool,
+    agent_name: Option<&str>,
 ) -> Result<ShaiConfig, PrimaryConfigError> {
     if let Some(config) = loaded {
         return Ok(config);
@@ -626,18 +630,22 @@ async fn provision_default_config(
         return Err(PrimaryConfigError::Missing);
     }
     let config = fetch_and_save_default_config(default_config_url).await;
-    apply_provisioned_snapshot_policy(config)
+    apply_provisioned_snapshot_policy(config, agent_name)
 }
 
 /// Re-evaluate a just-provisioned starter config. The pre-download gate has
 /// already run against the empty profile (prompt by default). If the saved
 /// snapshot itself denies anonymous OVH, the first run must refuse the same
-/// way a later run would.
-fn apply_provisioned_snapshot_policy(config: ShaiConfig) -> Result<ShaiConfig, PrimaryConfigError> {
+/// way a later run would, unless `--agent` names a provider that is keyed
+/// from its own file (not the starter and not the process environment).
+fn apply_provisioned_snapshot_policy(
+    config: ShaiConfig,
+    agent_name: Option<&str>,
+) -> Result<ShaiConfig, PrimaryConfigError> {
     let env_setting = env_anonymous_fallback();
     let resolution =
         resolve_anonymous_fallback(config.anonymous_fallback.as_deref(), env_setting.as_deref());
-    let situation = fallback_situation(Some(&config), None);
+    let situation = deny_situation_for_agent(Some(&config), agent_name);
     match evaluate_anonymous_fallback_gate(
         resolution,
         situation,
@@ -665,6 +673,25 @@ fn interactive_session_interaction() -> FallbackInteraction {
     } else {
         FallbackInteraction::NonInteractive
     }
+}
+
+/// Classify a named agent under deny using only that agent's own file.
+/// Environment keys and the primary/starter config's keys are ignored.
+/// Without a named agent this falls back to the primary snapshot.
+fn deny_situation_for_agent(
+    loaded: Option<&ShaiConfig>,
+    agent_name: Option<&str>,
+) -> FallbackSituation {
+    if let Some(name) = agent_name {
+        return match AgentConfig::own_resolved_auth(name) {
+            NamedAgentOwnAuth::Keyed => FallbackSituation::Configured,
+            NamedAgentOwnAuth::AnonymousOvh => FallbackSituation::AnonymousOvh,
+            NamedAgentOwnAuth::Keyless | NamedAgentOwnAuth::InheritsPrimary => {
+                FallbackSituation::MissingConfig
+            }
+        };
+    }
+    fallback_situation(loaded, None)
 }
 
 fn fallback_situation(loaded: Option<&ShaiConfig>, agent_name: Option<&str>) -> FallbackSituation {
@@ -716,8 +743,15 @@ async fn prepare_session(
     let resolution = resolve_anonymous_fallback(config_setting, env_setting.as_deref());
     resolution.log();
 
+    let deny_mode = resolution.mode == AnonymousFallbackMode::Deny;
     let allow_fallback_provision = resolution.mode == AnonymousFallbackMode::Prompt;
-    let situation = fallback_situation(loaded.as_ref(), agent_name);
+    let situation = if deny_mode {
+        deny_situation_for_agent(loaded.as_ref(), agent_name)
+    } else {
+        fallback_situation(loaded.as_ref(), agent_name)
+    };
+    let keyed_named = agent_name
+        .is_some_and(|name| AgentConfig::own_resolved_auth(name) == NamedAgentOwnAuth::Keyed);
 
     match evaluate_anonymous_fallback_gate(resolution, situation, interaction) {
         FallbackGate::Proceed {
@@ -726,10 +760,22 @@ async fn prepare_session(
             if let Some(warning) = first_run_warning {
                 eprintln!("{warning}");
             }
-            provisioned_session(
-                provision_default_config(default_config_url, loaded, allow_fallback_provision)
+            // A keyed `--agent` under deny must not be refused just because
+            // the primary auth file is missing, and must not download a
+            // starter that the session will not use.
+            if loaded.is_none() && deny_mode && keyed_named {
+                Ok(Err(PrimaryConfigError::Missing))
+            } else {
+                provisioned_session(
+                    provision_default_config(
+                        default_config_url,
+                        loaded,
+                        allow_fallback_provision,
+                        agent_name,
+                    )
                     .await,
-            )
+                )
+            }
         }
         FallbackGate::NeedConfirm { prompt, .. } => {
             let mut stdin = io::stdin().lock();
@@ -738,8 +784,13 @@ async fn prepare_session(
                 .map_err(|e| SessionStartError::other(e.to_string()))?;
             if accepted {
                 provisioned_session(
-                    provision_default_config(default_config_url, loaded, allow_fallback_provision)
-                        .await,
+                    provision_default_config(
+                        default_config_url,
+                        loaded,
+                        allow_fallback_provision,
+                        agent_name,
+                    )
+                    .await,
                 )
             } else {
                 Err(SessionStartError::other(CANCEL_MESSAGE))
@@ -1112,8 +1163,18 @@ async fn handle_serve(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Pass the single startup snapshot to every HTTP session so a later edit
     // cannot change credentials or silently fall back.
+    // `prepare_session` already classified the configured default agent.
+    // A missing primary is only allowed when that agent is keyed from its
+    // own file, and this check still runs before the port is bound.
     let primary = match startup_primary {
-        Ok(config) => config,
+        Ok(config) => Some(config),
+        Err(PrimaryConfigError::Missing)
+            if agent.as_deref().is_some_and(|name| {
+                AgentConfig::own_resolved_auth(name) == NamedAgentOwnAuth::Keyed
+            }) =>
+        {
+            None
+        }
         Err(error) => {
             eprintln!("error: {}", error);
             std::process::exit(2);
@@ -1121,7 +1182,7 @@ async fn handle_serve(
     };
 
     if let Some(ref agent_name) = agent {
-        if let Err(error) = AgentConfig::load_with_primary(agent_name, Some(&primary)) {
+        if let Err(error) = AgentConfig::load_with_primary(agent_name, primary.as_ref()) {
             eprintln!("error: {}", error);
             std::process::exit(2);
         }
@@ -1137,12 +1198,14 @@ async fn handle_serve(
     println!("{}", logo_cyan());
 
     let addr = format!("{}:{}", host, port);
-    let config = shai_http::ServerConfig::new(addr)
+    let mut config = shai_http::ServerConfig::new(addr)
         .with_ephemeral(ephemeral)
         .with_max_sessions(max_sessions)
         .with_allow_all_tools(yes)
-        .with_primary_config(primary)
         .with_default_agent(agent);
+    if let Some(primary) = primary {
+        config = config.with_primary_config(primary);
+    }
 
     shai_http::start_server(config).await?;
 
@@ -1373,44 +1436,38 @@ mod cli_tests {
     #[tokio::test]
     async fn a_provisioned_starter_with_deny_and_anonymous_ovh_is_refused() {
         let _guard = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
-        let prev_fb = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
-        let prev_ovh = std::env::var_os("OVH_API_KEY");
-        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
-        std::env::remove_var("OVH_API_KEY");
+        let _fb = tui::app::tests::EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        write_agent(dir.path(), "reviewer", KEYED_OPENAI_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
 
         let deny_anon: ShaiConfig = serde_json::from_str(
             r#"{"providers":[{"provider":"ovhcloud","env_vars":{"OVH_BASE_URL":"https://example.invalid/v1"},"model":"Qwen3-32B","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
         )
         .unwrap();
-        let err = apply_provisioned_snapshot_policy(deny_anon).unwrap_err();
+        let err = apply_provisioned_snapshot_policy(deny_anon.clone(), None).unwrap_err();
         assert!(err.is_refused_start(), "{err}");
         assert!(
             err.to_string().contains("Anonymous fallback is disabled"),
             "{err}"
         );
+        apply_provisioned_snapshot_policy(deny_anon, Some("reviewer"))
+            .expect("a keyed named agent must not be refused for a deny starter");
 
         let deny_keyed: ShaiConfig = serde_json::from_str(
             r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
         )
         .unwrap();
-        apply_provisioned_snapshot_policy(deny_keyed)
+        apply_provisioned_snapshot_policy(deny_keyed, None)
             .expect("deny must still allow a keyed provider");
 
         let prompt_anon: ShaiConfig = serde_json::from_str(
             r#"{"providers":[{"provider":"ovhcloud","env_vars":{"OVH_BASE_URL":"https://example.invalid/v1"},"model":"Qwen3-32B","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"prompt"}"#,
         )
         .unwrap();
-        apply_provisioned_snapshot_policy(prompt_anon)
+        apply_provisioned_snapshot_policy(prompt_anon, None)
             .expect("prompt mode starts must stay allowed");
-
-        match prev_fb {
-            Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
-            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
-        }
-        match prev_ovh {
-            Some(v) => std::env::set_var("OVH_API_KEY", v),
-            None => std::env::remove_var("OVH_API_KEY"),
-        }
     }
 
     /// A provisioned starter that itself denies anonymous OVH must come back
@@ -1419,29 +1476,54 @@ mod cli_tests {
     /// missing config.
     #[tokio::test]
     async fn prepare_session_refuses_immediately_when_a_provisioned_starter_denies() {
+        use std::time::{Duration, Instant};
+
         let _guard = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
-        let prev_fb = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
-        let prev_ovh = std::env::var_os("OVH_API_KEY");
-        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
-        std::env::remove_var("OVH_API_KEY");
+        let _fb = tui::app::tests::EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let _http = tui::app::tests::EnvVarGuard::unset("HTTP_PROXY");
+        let _https = tui::app::tests::EnvVarGuard::unset("HTTPS_PROXY");
+        let _http_lc = tui::app::tests::EnvVarGuard::unset("http_proxy");
+        let _https_lc = tui::app::tests::EnvVarGuard::unset("https_proxy");
+        let _all = tui::app::tests::EnvVarGuard::unset("ALL_PROXY");
+        let _all_lc = tui::app::tests::EnvVarGuard::unset("all_proxy");
+        let _no_proxy = tui::app::tests::EnvVarGuard::set(
+            "NO_PROXY",
+            Some(std::ffi::OsStr::new("127.0.0.1,localhost")),
+        );
 
         let dir = tempfile::TempDir::new().unwrap();
         let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
 
         let body = r#"{"providers":[{"provider":"ovhcloud","env_vars":{"OVH_BASE_URL":"https://example.invalid/v1"},"model":"Qwen3-32B","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/starter.config");
         let served = body.to_string();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("starter request");
-            let mut buf = [0u8; 4096];
-            let _ = std::io::Read::read(&mut stream, &mut buf);
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{served}",
-                served.len()
-            );
-            let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 4096];
+                        let _ = std::io::Read::read(&mut stream, &mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{served}",
+                            served.len()
+                        );
+                        let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
+                        return;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            panic!("starter request did not arrive within 5s");
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => panic!("{err}"),
+                }
+            }
         });
 
         let result = prepare_session(FallbackInteraction::NonInteractive, None, Some(url)).await;
@@ -1460,15 +1542,253 @@ mod cli_tests {
             err.to_string().contains("Anonymous fallback is disabled"),
             "{err}"
         );
+    }
 
-        match prev_fb {
-            Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
-            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+    fn write_agent(dir: &std::path::Path, name: &str, body: &str) {
+        let agents = dir.join("shai").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join(format!("{name}.config.json")), body).unwrap();
+    }
+
+    const KEYED_OPENAI_AGENT: &str = r#"{"name":"reviewer","description":"keyed","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"file-k"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
+    const KEYLESS_OPENAI_AGENT: &str = r#"{"name":"reviewer","description":"keyless","llm_provider":{"provider":"openai","env_vars":{},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
+    const ANON_OVH_AGENT: &str = r#"{"name":"reviewer","description":"anon","llm_provider":{"provider":"ovhcloud","env_vars":{},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+    const KEYLESS_PRIMARY: &str = r#"{"providers":[{"provider":"ovhcloud","env_vars":{"OVH_BASE_URL":"https://example.invalid/v1"},"model":"Qwen3-32B","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
+
+    /// A named agent with its own file key must start under deny even when
+    /// there is no primary auth.config.json. Environment keys are not used.
+    #[tokio::test]
+    async fn prepare_session_allows_a_keyed_named_agent_when_primary_auth_is_missing_under_deny() {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::set(
+            "SHAI_ANONYMOUS_FALLBACK",
+            Some(std::ffi::OsStr::new("deny")),
+        );
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let _openai = tui::app::tests::EnvVarGuard::unset("OPENAI_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        write_agent(dir.path(), "reviewer", KEYED_OPENAI_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let result =
+            prepare_session(FallbackInteraction::NonInteractive, Some("reviewer"), None).await;
+        match result {
+            Ok(Err(PrimaryConfigError::Missing)) => {}
+            other => panic!(
+                "expected a missing primary snapshot so the keyed agent can start, got {other:?}"
+            ),
         }
-        match prev_ovh {
-            Some(v) => std::env::set_var("OVH_API_KEY", v),
-            None => std::env::remove_var("OVH_API_KEY"),
-        }
+    }
+
+    /// A keyed named agent must also start when the primary config is
+    /// keyless OVH under deny: the allow decision must not use the primary
+    /// entry's credentials.
+    #[tokio::test]
+    async fn prepare_session_allows_a_keyed_named_agent_when_primary_is_keyless_ovh_under_deny() {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let _openai = tui::app::tests::EnvVarGuard::unset("OPENAI_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            KEYLESS_PRIMARY,
+        )
+        .unwrap();
+        write_agent(dir.path(), "reviewer", KEYED_OPENAI_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let result =
+            prepare_session(FallbackInteraction::NonInteractive, Some("reviewer"), None).await;
+        let config = match result {
+            Ok(Ok(config)) => config,
+            other => panic!("expected the keyless primary snapshot to be kept, got {other:?}"),
+        };
+        assert_eq!(config.get_selected_provider().unwrap().provider, "ovhcloud");
+    }
+
+    /// A named OpenAI agent with no key in its file must be refused under
+    /// deny even if OPENAI_API_KEY is in the environment and a keyed
+    /// primary exists.
+    #[tokio::test]
+    async fn prepare_session_refuses_a_keyless_named_agent_under_deny_even_with_an_env_key() {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::set(
+            "SHAI_ANONYMOUS_FALLBACK",
+            Some(std::ffi::OsStr::new("deny")),
+        );
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let _openai = tui::app::tests::EnvVarGuard::set(
+            "OPENAI_API_KEY",
+            Some(std::ffi::OsStr::new("env-only-key")),
+        );
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"primary-k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        write_agent(dir.path(), "reviewer", KEYLESS_OPENAI_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let err = match prepare_session(FallbackInteraction::NonInteractive, Some("reviewer"), None)
+            .await
+        {
+            Err(err) => err,
+            other => panic!("expected a refused start for a keyless named agent, got {other:?}"),
+        };
+        assert!(err.is_refused(), "{err}");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "{err}"
+        );
+    }
+
+    /// A named ovhcloud agent with no OVH_API_KEY in its file must be
+    /// refused under deny even if the process has OVH_API_KEY set.
+    #[tokio::test]
+    async fn prepare_session_refuses_an_anonymous_named_agent_under_deny_even_with_an_env_ovh_key()
+    {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::set(
+            "SHAI_ANONYMOUS_FALLBACK",
+            Some(std::ffi::OsStr::new("deny")),
+        );
+        let _ovh = tui::app::tests::EnvVarGuard::set(
+            "OVH_API_KEY",
+            Some(std::ffi::OsStr::new("env-only-ovh-key")),
+        );
+        let _openai = tui::app::tests::EnvVarGuard::unset("OPENAI_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"primary-k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        write_agent(dir.path(), "reviewer", ANON_OVH_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let err = match prepare_session(FallbackInteraction::NonInteractive, Some("reviewer"), None)
+            .await
+        {
+            Err(err) => err,
+            other => panic!("expected a refused start for an anonymous named agent, got {other:?}"),
+        };
+        assert!(err.is_refused(), "{err}");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "{err}"
+        );
+    }
+
+    /// An invalid fallback setting still refuses a keyed named agent.
+    #[tokio::test]
+    async fn prepare_session_refuses_a_keyed_named_agent_when_the_fallback_setting_is_invalid() {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::set(
+            "SHAI_ANONYMOUS_FALLBACK",
+            Some(std::ffi::OsStr::new("bogus")),
+        );
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let _openai = tui::app::tests::EnvVarGuard::unset("OPENAI_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        write_agent(dir.path(), "reviewer", KEYED_OPENAI_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let err = match prepare_session(FallbackInteraction::NonInteractive, Some("reviewer"), None)
+            .await
+        {
+            Err(err) => err,
+            other => panic!("expected a refused start for an invalid setting, got {other:?}"),
+        };
+        assert!(err.is_refused(), "{err}");
+        assert_eq!(err.exit_code(), 2, "{err}");
+        assert!(
+            err.to_string().contains(r#"expected "prompt" or "deny""#),
+            "{err}"
+        );
+    }
+
+    /// When a first-run prompt provisions a starter that itself denies
+    /// anonymous OVH, a keyed named agent must still be allowed: the
+    /// post-provision policy must classify the named agent, not `None`.
+    #[tokio::test]
+    async fn prepare_session_allows_a_keyed_named_agent_after_a_deny_starter_is_provisioned() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let _openai = tui::app::tests::EnvVarGuard::unset("OPENAI_API_KEY");
+        let _http = tui::app::tests::EnvVarGuard::unset("HTTP_PROXY");
+        let _https = tui::app::tests::EnvVarGuard::unset("HTTPS_PROXY");
+        let _http_lc = tui::app::tests::EnvVarGuard::unset("http_proxy");
+        let _https_lc = tui::app::tests::EnvVarGuard::unset("https_proxy");
+        let _no_proxy = tui::app::tests::EnvVarGuard::set(
+            "NO_PROXY",
+            Some(std::ffi::OsStr::new("127.0.0.1,localhost")),
+        );
+        let dir = tempfile::TempDir::new().unwrap();
+        write_agent(dir.path(), "reviewer", KEYED_OPENAI_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let starter = KEYLESS_PRIMARY;
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            starter.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(starter.as_bytes());
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            let _ = done_tx.send(());
+                            panic!("starter request did not arrive within 5s");
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => panic!("{err}"),
+                }
+            }
+        });
+
+        let result = prepare_session(
+            FallbackInteraction::NonInteractive,
+            Some("reviewer"),
+            Some(format!("http://{addr}/starter")),
+        )
+        .await;
+        let _ = done_rx.recv_timeout(Duration::from_secs(6));
+        let _ = server.join();
+        let config = match result {
+            Ok(Ok(config)) => config,
+            other => panic!(
+                "expected the provisioned deny starter to be kept for a keyed agent, got {other:?}"
+            ),
+        };
+        assert_eq!(config.get_selected_provider().unwrap().provider, "ovhcloud");
+        assert_eq!(config.anonymous_fallback.as_deref(), Some("deny"));
     }
 }
 

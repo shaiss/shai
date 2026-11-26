@@ -315,6 +315,25 @@ impl Default for AgentTools {
     }
 }
 
+/// How a named agent's own config file supplies credentials.
+///
+/// The allow decision under deny uses only this classification: never the
+/// primary auth config's keys, and never keys that exist only in the
+/// process environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedAgentOwnAuth {
+    /// The file omits `llm_provider` or cannot be read, so the agent would
+    /// inherit the primary config.
+    InheritsPrimary,
+    /// The file names a provider and includes a non-empty `*_API_KEY` in
+    /// its own `env_vars`.
+    Keyed,
+    /// The file names ovhcloud and has no own `OVH_API_KEY`.
+    AnonymousOvh,
+    /// The file names a non-OVH provider and has no own `*_API_KEY`.
+    Keyless,
+}
+
 impl AgentConfig {
     /// The agents directory, without creating it.
     fn agents_dir_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -490,6 +509,34 @@ impl AgentConfig {
             .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value.clone()).ok())
             .unwrap_or_default();
         Some(ShaiConfig::provider_is_anonymous_ovh(name, &env_vars))
+    }
+
+    /// How a named agent's own file supplies credentials.
+    ///
+    /// This looks only at the agent's `llm_provider.env_vars`. It does not
+    /// consult the process environment or the primary auth config.
+    pub fn own_resolved_auth(agent_name: &str) -> NamedAgentOwnAuth {
+        let Some(provider) = Self::explicit_llm_provider(agent_name) else {
+            return NamedAgentOwnAuth::InheritsPrimary;
+        };
+        let name = provider
+            .get("provider")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let env_vars = provider
+            .get("env_vars")
+            .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value.clone()).ok())
+            .unwrap_or_default();
+        let has_own_key = env_vars
+            .iter()
+            .any(|(key, value)| key.ends_with("_API_KEY") && !value.trim().is_empty());
+        if has_own_key {
+            NamedAgentOwnAuth::Keyed
+        } else if name == "ovhcloud" {
+            NamedAgentOwnAuth::AnonymousOvh
+        } else {
+            NamedAgentOwnAuth::Keyless
+        }
     }
 
     /// Check if an agent config exists
@@ -777,6 +824,92 @@ mod broken_config_fallback_tests {
         match previous {
             Some(value) => std::env::set_var("OVH_API_KEY", value),
             None => std::env::remove_var("OVH_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn own_resolved_auth_uses_only_the_agent_file_and_ignores_env_and_primary_keys() {
+        use super::NamedAgentOwnAuth;
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let prev_ovh = std::env::var_os("OVH_API_KEY");
+        let prev_openai = std::env::var_os("OPENAI_API_KEY");
+        std::env::set_var("OVH_API_KEY", "env-ovh-key");
+        std::env::set_var("OPENAI_API_KEY", "env-openai-key");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let agents = dir.path().join("shai").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        // A keyed primary on disk must not change the classification.
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"primary-k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+
+        std::fs::write(
+            agents.join("inherits.config.json"),
+            r#"{"name":"inherits","description":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("inherits"),
+            NamedAgentOwnAuth::InheritsPrimary
+        );
+
+        std::fs::write(
+            agents.join("keyed.config.json"),
+            r#"{"name":"keyed","description":"x","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"file-k"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("keyed"),
+            NamedAgentOwnAuth::Keyed
+        );
+
+        std::fs::write(
+            agents.join("keyless.config.json"),
+            r#"{"name":"keyless","description":"x","llm_provider":{"provider":"openai","env_vars":{},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("keyless"),
+            NamedAgentOwnAuth::Keyless,
+            "an env-only OPENAI_API_KEY must not make the agent keyed"
+        );
+
+        std::fs::write(
+            agents.join("anon.config.json"),
+            r#"{"name":"anon","description":"x","llm_provider":{"provider":"ovhcloud","env_vars":{},"model":"qwen","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("anon"),
+            NamedAgentOwnAuth::AnonymousOvh,
+            "an env-only OVH_API_KEY must not make anonymous OVH keyed"
+        );
+
+        std::fs::write(
+            agents.join("blank.config.json"),
+            r#"{"name":"blank","description":"x","llm_provider":{"provider":"ovhcloud","env_vars":{"OVH_API_KEY":"  "},"model":"qwen","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("blank"),
+            NamedAgentOwnAuth::AnonymousOvh
+        );
+
+        match prev_ovh {
+            Some(value) => std::env::set_var("OVH_API_KEY", value),
+            None => std::env::remove_var("OVH_API_KEY"),
+        }
+        match prev_openai {
+            Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+            None => std::env::remove_var("OPENAI_API_KEY"),
         }
     }
 

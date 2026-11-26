@@ -1097,6 +1097,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// Restores a process environment variable on drop, including when a
+    /// test panics. Keep this guard inside the lock that serializes env
+    /// mutations so restoration finishes before another test can acquire it.
+    pub(crate) struct EnvVarGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        pub(crate) fn set(name: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
+            let previous = std::env::var_os(name);
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+            Self { name, previous }
+        }
+
+        pub(crate) fn unset(name: &'static str) -> Self {
+            Self::set(name, None)
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
     fn with_config_home<T>(home: &std::path::Path, f: impl FnOnce() -> T) -> T {
         let _lock = CONFIG_HOME_LOCK.blocking_lock();
         let _home = ConfigHomeGuard::set(home);
@@ -1536,10 +1568,8 @@ pub(crate) mod tests {
         use super::super::agent_picker::{AgentPicker, AgentPickerAction};
         use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
         let _guard = CONFIG_HOME_LOCK.lock().await;
-        let prev_ovh = std::env::var_os("OVH_API_KEY");
-        let prev_fb = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
-        std::env::remove_var("OVH_API_KEY");
-        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = EnvVarGuard::unset("OVH_API_KEY");
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
 
         let home = auth_home(
             r#"{
@@ -1585,9 +1615,15 @@ pub(crate) mod tests {
         // 2) TUI /agent swap (`load_prepared` -> `prepared_replacement` -> `swap_agent`, app.rs:150)
         // must refuse `anon` and keep the live agent.
         attach_live_agent(&mut app);
+        let load_err = match App::load_prepared(Some("anon")) {
+            Err(err) => err,
+            Ok(_) => panic!("load_prepared must refuse explicit anonymous OVH under deny"),
+        };
         assert!(
-            App::load_prepared(Some("anon")).is_err(),
-            "load_prepared must refuse explicit anonymous OVH under deny"
+            load_err
+                .to_string()
+                .contains("Anonymous fallback is disabled"),
+            "load_prepared must report the deny-policy error, got {load_err}"
         );
         let replaced = app.swap_agent(Some("anon")).await.unwrap();
         assert!(
@@ -1595,6 +1631,13 @@ pub(crate) mod tests {
             "swap_agent must refuse explicit anonymous OVH under deny"
         );
         assert!(app.agent.is_some(), "live agent must stay active");
+        assert!(
+            app.session_notices
+                .iter()
+                .any(|notice| notice.contains("Anonymous fallback is disabled")),
+            "swap_agent must surface the deny-policy error, notices={:?}",
+            app.session_notices
+        );
 
         // 3) Direct `build_agent` with `PreparedAgent::Named` (app.rs:190 -> builder.rs:256)
         // must also refuse when anonymous_fallback is deny.
@@ -1606,22 +1649,20 @@ pub(crate) mod tests {
                 config: anon_cfg,
             })
             .await;
+        let built_err = match built {
+            Err(err) => err,
+            Ok(_) => panic!("build_agent must refuse explicit anonymous OVH under deny"),
+        };
         assert!(
-            built.is_err(),
-            "build_agent must refuse explicit anonymous OVH under deny"
+            built_err
+                .to_string()
+                .contains("Anonymous fallback is disabled"),
+            "build_agent must report the deny-policy error, got {built_err}"
         );
 
         if let Some(agent) = app.agent.take() {
             let _ = agent.controller.terminate().await;
             let _ = agent.handle.await;
-        }
-        match prev_ovh {
-            Some(v) => std::env::set_var("OVH_API_KEY", v),
-            None => std::env::remove_var("OVH_API_KEY"),
-        }
-        match prev_fb {
-            Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
-            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
         }
     }
 
