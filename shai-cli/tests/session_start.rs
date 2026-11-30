@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 /// One provider that is never contacted.
 const PROVIDER: &str = r#""providers": [{"provider": "ollama", "env_vars": {"OLLAMA_BASE_URL": "http://127.0.0.1:9/v1"}, "model": "local-a", "tool_method": "FunctionCall"}], "selected_provider": 0"#;
 
-/// The file a starter config is saved to, whether it was downloaded or made
-/// up when the download failed.
+/// The file a starter config would be saved to if a pull succeeded.
+/// A failed pull writes nothing and never saves the built-in default.
 const STARTER_CONFIG_FILE: &str = "auth.config.json";
 
 /// The proxy every request of the child would go through: a port of this
@@ -116,10 +116,10 @@ fn config_with_advisor_role(tail: &str) -> String {
 }
 
 #[test]
-fn a_starter_config_lands_where_these_tests_look_for_one() {
+fn a_failed_starter_pull_does_not_write_the_built_in_default() {
     // The one case without a config file. What it is told to fetch a
-    // starter config from is not an address, so no request is made and the
-    // built-in config is saved in its place.
+    // starter config from is not an address, so no request is made and
+    // nothing is written: a failed pull never saves the built-in default.
     let dir = tempfile::TempDir::new().unwrap();
     let config_home = dir.path().join("config");
     let outcome = run(
@@ -133,8 +133,8 @@ fn a_starter_config_lands_where_these_tests_look_for_one() {
     );
     assert_eq!(outcome.status, 0, "{}", outcome.stderr);
     assert!(
-        config_home.join("shai").join(STARTER_CONFIG_FILE).exists(),
-        "the check made after every other case watches this file"
+        !config_home.join("shai").join(STARTER_CONFIG_FILE).exists(),
+        "a failed starter pull must not write the built-in default"
     );
 }
 
