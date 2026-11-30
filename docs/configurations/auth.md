@@ -70,7 +70,7 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
 
 OrcaRouter is a first-class, OpenAI-compatible provider. Add it with `shai auth` and choose **OrcaRouter**, or put an entry in `auth.config.json` like the example in [`docs/examples/orcarouter.json`](../examples/orcarouter.json). The only required variable is `ORCAROUTER_API_KEY`. The base URL (`https://api.orcarouter.ai/v1`) is built in.
 
-Model ids are provider-prefixed (`anthropic/claude-sonnet-4.6`, `openai/gpt-4o-mini`, `orcarouter/auto`). Shai omits OrcaRouter's free catalog entries (`orcarouter/free` and any id ending in `-free`) from the model list and will not use one as the default.
+Model ids are provider-prefixed (`anthropic/claude-sonnet-4.6`, `openai/gpt-4o-mini`, `orcarouter/auto`). Shai omits OrcaRouter's free catalog entries from the model list and will not use one as the default: `orcarouter/free`, any id ending in `-free` or `:free`, and any model whose catalog `pricing.prompt` is zero.
 
 ## Roles
 

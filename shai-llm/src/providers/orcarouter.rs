@@ -1,23 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: OVH SAS
+
 use crate::chat::{ChatClient, NoHooks};
 use crate::provider::{EnvVar, LlmError, LlmProvider, LlmStream, ProviderInfo};
 use async_trait::async_trait;
 use futures::StreamExt;
 use openai_dive::v1::resources::{
     chat::{ChatCompletionParameters, ChatCompletionResponse},
-    model::ListModelResponse,
+    model::{ListModelResponse, Model},
 };
 use reqwest;
+use serde::Deserialize;
 
 const ORCAROUTER_API_BASE: &str = "https://api.orcarouter.ai/v1";
 
-/// True for OrcaRouter's free router and any model id ending in `-free`.
+/// True for OrcaRouter's free router and any model id ending in `-free` or `:free`.
 ///
 /// Compared case-insensitively after trimming. Router aliases such as
 /// `orcarouter/auto` are not treated as free here; they stay in the
 /// model list and are skipped only when choosing a default.
 pub(crate) fn is_free_model_id(id: &str) -> bool {
     let id = id.trim().to_ascii_lowercase();
-    id == "orcarouter/free" || id.ends_with("-free")
+    id == "orcarouter/free" || id.ends_with("-free") || id.ends_with(":free")
+}
+
+/// True when catalog pricing lists a prompt (input) price of zero.
+///
+/// Missing or unparsable prompt prices are not treated as free.
+pub(crate) fn is_zero_prompt_price(prompt: Option<&serde_json::Value>) -> bool {
+    let Some(value) = prompt else {
+        return false;
+    };
+    match value {
+        serde_json::Value::Number(number) => number.as_f64().is_some_and(|f| f == 0.0),
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            !text.is_empty() && text.parse::<f64>().is_ok_and(|f| f == 0.0)
+        }
+        _ => false,
+    }
 }
 
 /// True for OrcaRouter router aliases (`orcarouter/auto`,
@@ -30,9 +51,80 @@ pub(crate) fn is_orcarouter_router_alias(id: &str) -> bool {
     id.trim().to_ascii_lowercase().starts_with("orcarouter/")
 }
 
-fn exclude_free_models(mut models: ListModelResponse) -> ListModelResponse {
-    models.data.retain(|model| !is_free_model_id(&model.id));
-    models
+/// OrcaRouter `/models` payload. Pricing is optional so a plain
+/// OpenAI-shaped list still parses; a `pricing.prompt` of zero marks
+/// the model as free.
+#[derive(Debug, Deserialize)]
+struct OrcaRouterModelsResponse {
+    #[serde(default = "list_object")]
+    object: String,
+    #[serde(default)]
+    data: Vec<OrcaRouterCatalogModel>,
+}
+
+fn list_object() -> String {
+    "list".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct OrcaRouterCatalogModel {
+    id: String,
+    #[serde(default)]
+    created: Option<u32>,
+    #[serde(default = "model_object")]
+    object: String,
+    #[serde(default = "owned_by_orcarouter")]
+    owned_by: String,
+    #[serde(default)]
+    pricing: Option<OrcaRouterPricing>,
+}
+
+fn model_object() -> String {
+    "model".to_string()
+}
+
+fn owned_by_orcarouter() -> String {
+    "orcarouter".to_string()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OrcaRouterPricing {
+    #[serde(default)]
+    prompt: Option<serde_json::Value>,
+}
+
+impl OrcaRouterCatalogModel {
+    fn is_free(&self) -> bool {
+        is_free_model_id(&self.id)
+            || is_zero_prompt_price(self.pricing.as_ref().and_then(|p| p.prompt.as_ref()))
+    }
+
+    fn into_openai_model(self) -> Model {
+        Model {
+            id: self.id,
+            created: self.created,
+            object: self.object,
+            owned_by: self.owned_by,
+        }
+    }
+}
+
+impl OrcaRouterModelsResponse {
+    fn into_openai_models(self) -> ListModelResponse {
+        ListModelResponse {
+            object: self.object,
+            data: self
+                .data
+                .into_iter()
+                .map(OrcaRouterCatalogModel::into_openai_model)
+                .collect(),
+        }
+    }
+}
+
+fn exclude_free_models(mut models: OrcaRouterModelsResponse) -> ListModelResponse {
+    models.data.retain(|model| !model.is_free());
+    models.into_openai_models()
 }
 
 fn first_concrete_paid_model(models: &ListModelResponse) -> Option<String> {
@@ -66,9 +158,20 @@ impl OrcaRouterProvider {
     }
 
     /// Create an OrcaRouter provider from environment variables.
-    /// Returns None if `ORCAROUTER_API_KEY` is not set.
+    /// Returns None if `ORCAROUTER_API_KEY` is unset, empty, or whitespace-only.
+    /// A non-blank key is kept unchanged (not trimmed).
     pub fn from_env() -> Option<Self> {
-        std::env::var("ORCAROUTER_API_KEY").ok().map(Self::new)
+        Self::from_env_key(std::env::var("ORCAROUTER_API_KEY").ok().as_deref())
+    }
+
+    fn from_env_key(api_key: Option<&str>) -> Option<Self> {
+        api_key.and_then(|key| {
+            if key.trim().is_empty() {
+                None
+            } else {
+                Some(Self::new(key.to_string()))
+            }
+        })
     }
 
     async fn list_models(&self) -> Result<ListModelResponse, LlmError> {
@@ -95,7 +198,7 @@ impl OrcaRouterProvider {
             ))) as LlmError);
         }
 
-        let models: ListModelResponse =
+        let models: OrcaRouterModelsResponse =
             response.json().await.map_err(|e| Box::new(e) as LlmError)?;
         Ok(exclude_free_models(models))
     }
@@ -170,21 +273,26 @@ mod tests {
     use openai_dive::v1::resources::chat::{
         ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent,
     };
-    use openai_dive::v1::resources::model::Model;
-
-    fn model(id: &str) -> Model {
-        Model {
+    fn catalog_entry(id: &str, prompt: Option<serde_json::Value>) -> OrcaRouterCatalogModel {
+        OrcaRouterCatalogModel {
             id: id.to_string(),
             created: Some(1),
             object: "model".to_string(),
             owned_by: "test".to_string(),
+            pricing: prompt.map(|prompt| OrcaRouterPricing {
+                prompt: Some(prompt),
+            }),
         }
     }
 
-    fn list(ids: &[&str]) -> ListModelResponse {
-        ListModelResponse {
+    fn catalog(ids: &[&str]) -> OrcaRouterModelsResponse {
+        OrcaRouterModelsResponse {
             object: "list".to_string(),
-            data: ids.iter().copied().map(model).collect(),
+            data: ids
+                .iter()
+                .copied()
+                .map(|id| catalog_entry(id, None))
+                .collect(),
         }
     }
 
@@ -199,12 +307,41 @@ mod tests {
         assert!(is_free_model_id("deepseek/deepseek-v4.1-flash-free"));
         assert!(is_free_model_id("glm-5.3-flash-free"));
         assert!(is_free_model_id("Qwen/Qwen3-Free"));
+        assert!(is_free_model_id("openai/gpt-4o-mini:free"));
+        assert!(is_free_model_id(" MODEL:FREE "));
         assert!(!is_free_model_id("orcarouter/auto"));
         assert!(!is_free_model_id("orcarouter/fusion"));
         assert!(!is_free_model_id("openai/gpt-4o-mini"));
         assert!(!is_free_model_id("anthropic/claude-sonnet-4.6"));
         assert!(!is_free_model_id("free"));
         assert!(!is_free_model_id("orcarouter/free-tier"));
+        assert!(!is_free_model_id("openai/gpt-4o-mini:free-tier"));
+    }
+
+    #[test]
+    fn is_zero_prompt_price_accepts_numeric_and_string_zeros_only() {
+        assert!(is_zero_prompt_price(Some(&serde_json::json!(0))));
+        assert!(is_zero_prompt_price(Some(&serde_json::json!(0.0))));
+        assert!(is_zero_prompt_price(Some(&serde_json::Value::String(
+            "0".into()
+        ))));
+        assert!(is_zero_prompt_price(Some(&serde_json::Value::String(
+            "0.000000".into()
+        ))));
+        assert!(is_zero_prompt_price(Some(&serde_json::Value::String(
+            " 0.0 ".into()
+        ))));
+        assert!(!is_zero_prompt_price(None));
+        assert!(!is_zero_prompt_price(Some(&serde_json::json!(0.00000025))));
+        assert!(!is_zero_prompt_price(Some(&serde_json::Value::String(
+            "0.00000025".into()
+        ))));
+        assert!(!is_zero_prompt_price(Some(&serde_json::Value::String(
+            "".into()
+        ))));
+        assert!(!is_zero_prompt_price(Some(&serde_json::Value::String(
+            "free".into()
+        ))));
     }
 
     #[test]
@@ -225,7 +362,7 @@ mod tests {
 
     #[test]
     fn exclude_free_models_drops_free_ids_and_keeps_the_rest() {
-        let filtered = exclude_free_models(list(&[
+        let filtered = exclude_free_models(catalog(&[
             "orcarouter/free",
             "deepseek/hy3-free",
             "anthropic/claude-sonnet-4.6",
@@ -243,6 +380,48 @@ mod tests {
     }
 
     #[test]
+    fn exclude_free_models_drops_colon_free_ids_and_zero_prompt_prices() {
+        let mut models = catalog(&[
+            "openai/gpt-4o-mini:free",
+            "anthropic/claude-sonnet-4.6",
+            "openai/gpt-4o-mini",
+            "orcarouter/auto",
+        ]);
+        models.data[2].pricing = Some(OrcaRouterPricing {
+            prompt: Some(serde_json::json!("0")),
+        });
+        // A paid prompt price must stay, even next to a zero-priced sibling.
+        models.data.push(catalog_entry(
+            "google/gemini-2.5-flash",
+            Some(serde_json::json!("0.00000025")),
+        ));
+        let filtered = exclude_free_models(models);
+        assert_eq!(
+            ids_of(&filtered),
+            [
+                "anthropic/claude-sonnet-4.6",
+                "orcarouter/auto",
+                "google/gemini-2.5-flash"
+            ]
+        );
+    }
+
+    #[test]
+    fn from_env_key_treats_blank_or_whitespace_as_unset() {
+        assert!(OrcaRouterProvider::from_env_key(None).is_none());
+        assert!(OrcaRouterProvider::from_env_key(Some("")).is_none());
+        assert!(OrcaRouterProvider::from_env_key(Some("   ")).is_none());
+        assert!(OrcaRouterProvider::from_env_key(Some("\t\n")).is_none());
+        let provider = OrcaRouterProvider::from_env_key(Some("test-key")).expect("set");
+        assert_eq!(provider.api_key, "test-key");
+        // Non-blank keys are kept unchanged, including surrounding spaces
+        // that are not the entire value.
+        let preserved = OrcaRouterProvider::from_env_key(Some("  test-key"))
+            .expect("leading space is still a non-blank key");
+        assert_eq!(preserved.api_key, "  test-key");
+    }
+
+    #[test]
     fn declared_key_is_orcarouter_api_key_not_orca_key() {
         let info = OrcaRouterProvider::info();
         assert_eq!(info.name, "orcarouter");
@@ -253,9 +432,20 @@ mod tests {
     }
 
     fn models_body(ids: &[&str]) -> String {
-        let data: Vec<String> = ids
+        models_body_priced(&ids.iter().map(|id| (*id, None)).collect::<Vec<_>>())
+    }
+
+    fn models_body_priced(entries: &[(&str, Option<&str>)]) -> String {
+        let data: Vec<String> = entries
             .iter()
-            .map(|id| format!(r#"{{"id":"{id}","object":"model","created":1,"owned_by":"test"}}"#))
+            .map(|(id, prompt)| match prompt {
+                Some(price) => format!(
+                    r#"{{"id":"{id}","object":"model","created":1,"owned_by":"test","pricing":{{"prompt":{price},"completion":"0.000002"}}}}"#
+                ),
+                None => format!(
+                    r#"{{"id":"{id}","object":"model","created":1,"owned_by":"test"}}"#
+                ),
+            })
             .collect();
         format!(r#"{{"object":"list","data":[{}]}}"#, data.join(","))
     }
@@ -289,6 +479,38 @@ mod tests {
             ids_of(&models),
             ["anthropic/claude-sonnet-4.6", "orcarouter/auto"]
         );
+    }
+
+    #[tokio::test]
+    async fn models_omits_colon_free_ids_and_zero_prompt_prices() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/models")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(models_body_priced(&[
+                ("openai/gpt-4o-mini:free", None),
+                ("openai/gpt-4o-mini", Some("0")),
+                ("google/gemini-2.5-flash", Some("0.00000025")),
+                ("anthropic/claude-sonnet-4.6", Some("0.000003")),
+                ("orcarouter/auto", None),
+            ]))
+            .create_async()
+            .await;
+
+        let provider = provider_against(&server).await;
+        let models = provider.models().await.expect("models");
+        assert_eq!(
+            ids_of(&models),
+            [
+                "google/gemini-2.5-flash",
+                "anthropic/claude-sonnet-4.6",
+                "orcarouter/auto"
+            ]
+        );
+        let default = provider.default_model().await.expect("default model");
+        assert_eq!(default, "google/gemini-2.5-flash");
+        assert!(!is_free_model_id(&default));
     }
 
     #[tokio::test]
