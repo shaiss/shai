@@ -620,11 +620,9 @@ impl ShaiConfig {
         config: Result<ShaiConfig, RoleError>,
     ) -> Result<ShaiConfig, PrimaryConfigError> {
         match config {
-            Ok(config) if config.get_selected_provider().is_none() => {
-                Err(Self::no_selected_provider(
-                    Self::auth_config_path_for_error(),
-                ))
-            }
+            Ok(config) if config.get_selected_provider().is_none() => Err(
+                Self::no_selected_provider(Self::auth_config_path_for_error()),
+            ),
             Ok(config) => Ok(config),
             Err(RoleError::ConfigMissing) => Err(PrimaryConfigError::Missing),
             Err(RoleError::ConfigInvalid { path, reason }) => {
