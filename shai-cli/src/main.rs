@@ -108,6 +108,9 @@ struct Cli {
     /// a role name or <provider>/<model> (overrides prewalk.into)
     #[arg(long, value_name = "ROLE_OR_MODEL")]
     prewalk_into: Option<String>,
+    /// Have a second model (the "advisor" role) review the agent's steps, read-only
+    #[arg(long)]
+    advisor: bool,
 }
 
 #[derive(Subcommand)]
@@ -224,11 +227,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // so that none of their paths runs without them. Asking for one where it
     // cannot apply is an error.
     let session_options = if session_starts {
-        SessionOptions::resolve_or_exit(cli.prewalk_into.as_deref())
+        SessionOptions::resolve_or_exit(cli.prewalk_into.as_deref(), cli.advisor)
     } else {
-        if cli.prewalk_into.is_some() {
-            eprintln!("error: --prewalk-into only applies to commands that start an agent session");
-            std::process::exit(2);
+        for (given, flag) in [
+            (cli.prewalk_into.is_some(), "--prewalk-into"),
+            (cli.advisor, "--advisor"),
+        ] {
+            if given {
+                eprintln!(
+                    "error: {} only applies to commands that start an agent session",
+                    flag
+                );
+                std::process::exit(2);
+            }
         }
         SessionOptions::default()
     };
@@ -800,8 +811,7 @@ fn handle_import(overwrite: bool) -> Result<(), Box<dyn std::error::Error>> {
 async fn handle_serve(
     host: String,
     port: u16,
-    // TODO: wire `--agent` to ServerConfig so the HTTP server uses it as default agent name
-    _agent: Option<String>,
+    agent: Option<String>,
     ephemeral: bool,
     max_sessions: Option<usize>,
     yes: bool,
@@ -817,6 +827,13 @@ async fn handle_serve(
         }
     };
 
+    if let Some(ref agent_name) = agent {
+        if let Err(error) = AgentConfig::load_with_primary(agent_name, Some(&primary)) {
+            eprintln!("error: {}", error);
+            std::process::exit(2);
+        }
+    }
+
     // Initialize tracing for HTTP server logs
     tracing_subscriber::fmt()
         .with_target(false)
@@ -831,7 +848,8 @@ async fn handle_serve(
         .with_ephemeral(ephemeral)
         .with_max_sessions(max_sessions)
         .with_allow_all_tools(yes)
-        .with_primary_config(primary);
+        .with_primary_config(primary)
+        .with_default_agent(agent);
 
     shai_http::start_server(config).await?;
 
@@ -967,6 +985,26 @@ mod cli_tests {
         assert!(cli.prewalk_into.is_none());
         let cli = Cli::try_parse_from(["shai", "-p", "do it"]).unwrap();
         assert!(cli.prewalk_into.is_none());
+    }
+
+    #[test]
+    fn advisor_is_a_plain_switch_and_off_by_default() {
+        assert!(!Cli::try_parse_from(["shai"]).unwrap().advisor);
+        assert!(
+            !Cli::try_parse_from(["shai", "-p", "do it"])
+                .unwrap()
+                .advisor
+        );
+
+        let cli = Cli::try_parse_from(["shai", "--advisor", "-p", "do it"]).unwrap();
+        assert!(cli.advisor);
+        assert_eq!(cli.prompt.as_deref(), Some("do it"));
+
+        // It takes no value, so it cannot swallow what follows it.
+        let cli = Cli::try_parse_from(["shai", "--advisor", "agent", "reviewer"]).unwrap();
+        assert!(cli.advisor);
+        assert!(matches!(cli.command, Some(Commands::Agent { .. })));
+        assert!(Cli::try_parse_from(["shai", "--advisor=yes"]).is_err());
     }
 
     #[test]
