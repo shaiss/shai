@@ -610,7 +610,7 @@ impl ShaiConfig {
         primary: Option<&ShaiConfig>,
     ) -> Result<ShaiConfig, PrimaryConfigError> {
         match primary {
-            Some(config) => Ok(config.clone()),
+            Some(config) => Self::primary_from(Ok(config.clone())),
             None => Self::primary(),
         }
     }
@@ -620,6 +620,11 @@ impl ShaiConfig {
         config: Result<ShaiConfig, RoleError>,
     ) -> Result<ShaiConfig, PrimaryConfigError> {
         match config {
+            Ok(config) if config.get_selected_provider().is_none() => {
+                Err(Self::no_selected_provider(
+                    Self::auth_config_path_for_error(),
+                ))
+            }
             Ok(config) => Ok(config),
             Err(RoleError::ConfigMissing) => Err(PrimaryConfigError::Missing),
             Err(RoleError::ConfigInvalid { path, reason }) => {
@@ -634,7 +639,33 @@ impl ShaiConfig {
         config_path: &std::path::Path,
         legacy_path: &std::path::Path,
     ) -> Result<ShaiConfig, PrimaryConfigError> {
-        Self::primary_from(Self::load_for_roles_from(config_path, legacy_path))
+        match Self::load_for_roles_from(config_path, legacy_path) {
+            Ok(config) if config.get_selected_provider().is_none() => {
+                let path = if config_path.exists() {
+                    config_path
+                } else {
+                    legacy_path
+                };
+                Err(Self::no_selected_provider(path.display().to_string()))
+            }
+            other => Self::primary_from(other),
+        }
+    }
+
+    fn no_selected_provider(path: impl Into<String>) -> PrimaryConfigError {
+        PrimaryConfigError::Invalid {
+            path: path.into(),
+            reason: "no provider is selected".to_string(),
+        }
+    }
+
+    fn auth_config_path_for_error() -> String {
+        [Self::config_path().ok(), Self::legacy_config_path().ok()]
+            .into_iter()
+            .flatten()
+            .find(|path| path.exists())
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "auth.config.json".to_string())
     }
 
     /// Load the user's config for resolving secondary models.
@@ -1160,6 +1191,23 @@ mod tests {
         .unwrap();
         let loaded = ShaiConfig::from_snapshot_or_primary(Some(&snapshot)).unwrap();
         assert_eq!(loaded.providers[0].model, "snapshot-model");
+    }
+
+    #[test]
+    fn the_primary_config_refuses_an_empty_provider_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("auth.config.json");
+        let legacy = dir.path().join("auth.config");
+        std::fs::write(&path, r#"{"providers": [], "selected_provider": 0}"#).unwrap();
+        let error = ShaiConfig::primary_from_paths(&path, &legacy).unwrap_err();
+        assert!(
+            matches!(error, PrimaryConfigError::Invalid { .. }),
+            "{error:?}"
+        );
+        assert!(error.is_refused_start());
+        let message = error.to_string();
+        assert!(message.contains("auth.config.json"), "{message}");
+        assert!(message.contains("no provider is selected"), "{message}");
     }
 
     #[test]

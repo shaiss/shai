@@ -524,6 +524,10 @@ async fn handle_main_with_prompt(
 /// failure starting or running the TUI is exit 1. The code comes from
 /// the error's kind, not from matching the message text.
 fn exit_session_error(err: SessionStartError) -> ! {
+    // App::run hides the cursor and may enable raw mode. process::exit
+    // skips Terminal drop, so restore both before leaving the process.
+    let _ = io::stdout().execute(cursor::Show);
+    let _ = disable_raw_mode();
     eprintln!("error: {}", err);
     std::process::exit(err.exit_code());
 }

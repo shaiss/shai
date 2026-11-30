@@ -210,17 +210,23 @@ fn default_max_trace_chars() -> usize {
     85000
 }
 
-fn llm_provider_from_config(shai_config: &ShaiConfig) -> AgentProviderConfig {
-    let provider_config = shai_config
-        .get_selected_provider()
-        .expect("No provider configured in default config");
+fn llm_provider_from_config(
+    shai_config: &ShaiConfig,
+) -> Result<AgentProviderConfig, Box<dyn std::error::Error>> {
+    let provider_config = shai_config.get_selected_provider().ok_or_else(|| {
+        let path = ShaiConfig::config_path()
+            .ok()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "auth.config.json".to_string());
+        format!("the config file {path} could not be loaded (no provider is selected)")
+    })?;
 
-    AgentProviderConfig {
+    Ok(AgentProviderConfig {
         provider: provider_config.provider.clone(),
         env_vars: provider_config.env_vars.clone(),
         model: provider_config.model.clone(),
         tool_method: provider_config.tool_method,
-    }
+    })
 }
 
 /// Fill in `llm_provider` from the auth config when the agent file omits it.
@@ -237,7 +243,7 @@ pub(crate) fn agent_config_from_value(
     }
     if value.get("llm_provider").is_none() {
         let config = primary?;
-        value["llm_provider"] = serde_json::to_value(llm_provider_from_config(&config))?;
+        value["llm_provider"] = serde_json::to_value(llm_provider_from_config(&config)?)?;
     }
     Ok(serde_json::from_value(value)?)
 }
@@ -632,5 +638,30 @@ mod broken_config_fallback_tests {
             !message.to_lowercase().contains("ovh"),
             "deserialize must not mention the anonymous default: {message}"
         );
+    }
+
+    fn empty_primary() -> ShaiConfig {
+        serde_json::from_str(r#"{"providers": [], "selected_provider": 0}"#).unwrap()
+    }
+
+    #[test]
+    fn a_named_agent_without_llm_provider_errors_when_the_auth_config_has_no_providers() {
+        let error = agent_config_from_value(agent_json(false), Ok(empty_primary()), None)
+            .map(|_| ())
+            .expect_err("an empty providers list must not panic or fill a provider");
+        let message = error.to_string();
+        assert!(message.contains("no provider is selected"), "{message}");
+        assert!(
+            message.contains("auth.config.json") || message.contains("could not be loaded"),
+            "{message}"
+        );
+        assert!(!message.to_lowercase().contains("ovh"), "{message}");
+    }
+
+    #[test]
+    fn a_named_agent_with_an_explicit_llm_provider_loads_when_the_auth_config_has_no_providers() {
+        let loaded = agent_config_from_value(agent_json(true), Ok(empty_primary()), None).unwrap();
+        assert_eq!(loaded.llm_provider.provider, "openai");
+        assert_eq!(loaded.llm_provider.model, "gpt-4o");
     }
 }

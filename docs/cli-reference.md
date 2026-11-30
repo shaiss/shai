@@ -28,7 +28,7 @@ These flags work with most commands.
 
 ### `shai`
 
-Start the interactive TUI. Without an auth config file, the TUI refuses to start and exits with status 2. Other start failures after a config is loaded exit with status 1.
+Start the interactive TUI. A refused start exits with status 2: no auth config file, an unreadable config, or a `--prewalk-into` target that cannot be resolved, including an unconfigured role. See [Prewalk](configurations/auth.md#prewalk). Other failures after a session has started exit with status 1.
 
 ```bash
 shai                        # Default TUI
