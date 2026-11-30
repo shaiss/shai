@@ -2067,6 +2067,7 @@ mod tests {
     /// that fails the test if it receives anything at all.
     #[tokio::test]
     async fn resolution_makes_no_network_call() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
         let mut server = mockito::Server::new_async().await;
         let mut guards = Vec::new();
         for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH"] {
@@ -2132,6 +2133,7 @@ mod tests {
     /// The guard above is only meaningful if a request would trip it.
     #[tokio::test]
     async fn the_network_guard_detects_a_request() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
         let mut server = mockito::Server::new_async().await;
         let hit = server
             .mock("GET", mockito::Matcher::Any)
