@@ -40,6 +40,7 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
   "prewalk": {
     "into": "planner"
   },
+  "anonymous_fallback": "prompt",
   "advisor": {
     "enabled": false
   }
@@ -55,6 +56,7 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
 | `mcp_configs` | object&lt;string, object&gt; | MCP server configurations |
 | `roles` | object&lt;string, string&gt; | Optional. Named secondary models, see [Roles](#roles) |
 | `prewalk` | object | Optional. One-shot handoff to another model, see [Prewalk](#prewalk) |
+| `anonymous_fallback` | string | Optional. How to handle a missing config or an anonymous OVH provider. `"prompt"` (the default) asks for confirmation in the TUI, or prints a warning and continues in headless, serve, and other non-interactive runs, but only when no config file is present. A saved anonymous OVH configuration proceeds without that confirmation or warning. `"deny"` refuses to start when the config is missing or the selected provider is anonymous OVH, except that a named agent with its own API key in the agent file may start even when no primary auth file is present. It also refuses a named agent that has no API key of its own in the agent file, including a keyless local provider such as `ollama` that has a base URL but no API key. That own-key rule applies at process startup and when switching agents after the TUI is already running. In all of those refused cases a startup exits 2, with no anonymous session and no network request, and a refused switch keeps the live agent, makes no network request, and shows a clear refusal. `OLLAMA_API_KEY` stays optional for role bindings; to use a keyless local provider at session start, leave this setting at the default `"prompt"` and do not set `SHAI_ANONYMOUS_FALLBACK=deny`. An unrecognized value, including JSON `null`, is treated as `"deny"` and reported as an error without echoing the supplied value. The `SHAI_ANONYMOUS_FALLBACK` environment variable overrides this key, but only to tighten: it can change `"prompt"` to `"deny"`, not the other way around. |
 | `advisor` | object | Optional. Second model that reviews the agent's steps, see [Advisor](#advisor) |
 
 ### ProviderConfig

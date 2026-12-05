@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Block, Borders, Padding, Paragraph, Wrap},
     Frame,
 };
-use shai_core::config::config::{ProviderConfig, ShaiConfig};
+use shai_core::config::config::{provider_has_api_key, ProviderConfig, ShaiConfig};
 use std::collections::HashMap;
 use std::io;
 use url::{Host, Url};
@@ -205,12 +205,10 @@ fn base_label(provider_config: &ProviderConfig) -> ProviderLabel {
 }
 
 /// Whether an API key is configured. Only this boolean is ever displayed, never
-/// anything derived from the key itself.
+/// anything derived from the key itself. Uses the provider's own declared key
+/// name, so an unrelated `*_API_KEY` is not treated as credentials.
 fn has_api_key(provider_config: &ProviderConfig) -> bool {
-    provider_config
-        .env_vars
-        .iter()
-        .any(|(name, value)| name.ends_with("_API_KEY") && !value.trim().is_empty())
+    provider_has_api_key(provider_config)
 }
 
 /// Labels for all configured providers. Labels that would otherwise be identical

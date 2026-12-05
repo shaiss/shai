@@ -1,3 +1,4 @@
+use super::anonymous_fallback::FallbackSituation;
 use super::config::ShaiConfig;
 use crate::tools::mcp::McpConfig;
 use crate::tools::BashToolConfig;
@@ -240,23 +241,35 @@ fn default_llm_provider() -> AgentProviderConfig {
     }
 }
 
-/// Fill in `llm_provider` from the auth config when the agent file omits it.
-/// A broken auth config is an error; the built-in default is used only when
-/// there is no config file. If the agent file names its own provider, a
-/// broken auth config is ignored.
+/// Fill in `llm_provider` from the auth config when the agent file omits it,
+/// and enforce `anonymous_fallback` against both omitted and explicit
+/// providers. Under `deny`, this is the same own-key check
+/// [`deny_situation_for_agent`] uses at session start.
 pub(crate) fn agent_config_from_value(
     mut value: serde_json::Value,
-    primary: Result<ShaiConfig, String>,
+    primary: Result<ShaiConfig, crate::config::roles::PrimaryConfigError>,
     path: Option<&Path>,
 ) -> Result<AgentConfig, Box<dyn std::error::Error>> {
     if !value.is_object() {
         return Err(unreadable_agent_config(path, json_kind(&value)).into());
     }
-    if value.get("llm_provider").is_none() {
-        let config = primary?;
+    let has_explicit_provider = value.get("llm_provider").is_some();
+    if !has_explicit_provider {
+        ShaiConfig::enforce_fallback_situation(
+            NamedAgentOwnAuth::InheritsPrimary.fallback_situation(),
+            primary.as_ref(),
+        )?;
+        let config = ShaiConfig::primary_from(Ok(primary?))?;
         value["llm_provider"] = serde_json::to_value(llm_provider_from_config(&config))?;
+        return Ok(serde_json::from_value(value)?);
     }
-    Ok(serde_json::from_value(value)?)
+    let agent: AgentConfig = serde_json::from_value(value)?;
+    ShaiConfig::enforce_provider_anonymous_fallback(
+        &agent.llm_provider.provider,
+        &agent.llm_provider.env_vars,
+        primary.as_ref(),
+    )?;
+    Ok(agent)
 }
 
 fn json_kind(value: &serde_json::Value) -> &'static str {
@@ -308,9 +321,79 @@ impl Default for AgentTools {
     }
 }
 
+/// How a named agent's own config file supplies credentials.
+///
+/// The allow decision under deny uses only this classification: never the
+/// primary auth config's keys, and never keys that exist only in the
+/// process environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedAgentOwnAuth {
+    /// The file omits `llm_provider` or cannot be read, so the agent would
+    /// inherit the primary config.
+    InheritsPrimary,
+    /// The file names a provider and includes a non-empty `*_API_KEY` in
+    /// its own `env_vars`.
+    Keyed,
+    /// The file names ovhcloud and has no own `OVH_API_KEY`.
+    AnonymousOvh,
+    /// The file names a non-OVH provider and has no own `*_API_KEY`.
+    Keyless,
+}
+
+impl NamedAgentOwnAuth {
+    /// Classify credentials from the agent file itself.
+    ///
+    /// `explicit` is `None` when the file omits `llm_provider`. Process
+    /// environment keys and the primary auth config are not consulted.
+    pub fn from_own_file(
+        explicit: Option<(&str, &std::collections::HashMap<String, String>)>,
+    ) -> Self {
+        let Some((name, env_vars)) = explicit else {
+            return Self::InheritsPrimary;
+        };
+        if crate::config::config::provider_env_has_own_api_key(name, env_vars) {
+            Self::Keyed
+        } else if name == "ovhcloud" {
+            Self::AnonymousOvh
+        } else {
+            Self::Keyless
+        }
+    }
+
+    /// The fallback situation `prepare_session` uses for this classification
+    /// under deny.
+    pub fn fallback_situation(self) -> FallbackSituation {
+        match self {
+            Self::Keyed => FallbackSituation::Configured,
+            Self::AnonymousOvh => FallbackSituation::AnonymousOvh,
+            Self::Keyless | Self::InheritsPrimary => FallbackSituation::MissingConfig,
+        }
+    }
+}
+
+/// Classify a named agent under deny using only that agent's own file.
+/// Environment keys and the primary/starter config's keys are ignored.
+/// Without a named agent this falls back to the primary snapshot.
+///
+/// An existing agent file that cannot be read or parsed is reported as an
+/// error, not as [`NamedAgentOwnAuth::InheritsPrimary`].
+pub fn deny_situation_for_agent(
+    loaded: Option<&ShaiConfig>,
+    agent_name: Option<&str>,
+) -> Result<FallbackSituation, String> {
+    if let Some(name) = agent_name {
+        return Ok(AgentConfig::try_own_resolved_auth(name)?.fallback_situation());
+    }
+    Ok(match loaded {
+        Some(config) if config.selected_is_anonymous_ovh() => FallbackSituation::AnonymousOvh,
+        Some(_) => FallbackSituation::Configured,
+        None => FallbackSituation::MissingConfig,
+    })
+}
+
 impl AgentConfig {
-    /// Get the agents directory path
-    pub fn agents_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    /// The agents directory, without creating it.
+    fn agents_dir_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         let config_dir = std::env::var("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|_| {
@@ -318,22 +401,24 @@ impl AgentConfig {
                     .map(|home| home.join(".config"))
                     .ok_or("Could not find home directory")
             })?;
+        Ok(config_dir.join("shai").join("agents"))
+    }
 
-        let agents_dir = config_dir.join("shai").join("agents");
+    /// Get the agents directory path, creating it if needed for a write.
+    pub fn agents_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let agents_dir = Self::agents_dir_path()?;
         std::fs::create_dir_all(&agents_dir)?;
         Ok(agents_dir)
     }
 
     /// Get the path for a specific agent config file
     pub fn agent_config_path(agent_name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let agents_dir = Self::agents_dir()?;
-        Ok(agents_dir.join(format!("{}.config.json", agent_name)))
+        Ok(Self::agents_dir_path()?.join(format!("{}.config.json", agent_name)))
     }
 
     /// Get the legacy path for a specific agent config file
     fn legacy_agent_config_path(agent_name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let agents_dir = Self::agents_dir()?;
-        Ok(agents_dir.join(format!("{}.config", agent_name)))
+        Ok(Self::agents_dir_path()?.join(format!("{}.config", agent_name)))
     }
 
     /// Load an agent config from file
@@ -347,32 +432,66 @@ impl AgentConfig {
         agent_name: &str,
         primary: Option<&ShaiConfig>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load_with_primary_result(agent_name, primary.map(Ok))
+    }
+
+    /// [`AgentConfig::load_with_primary`], accepting a pre-resolved `Result`
+    /// (so a startup snapshot or missing-config refusal is reused without
+    /// re-reading disk).
+    pub fn load_with_primary_result(
+        agent_name: &str,
+        primary: Option<Result<&ShaiConfig, &crate::config::roles::PrimaryConfigError>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let config_path = Self::agent_config_path(agent_name)?;
 
         if config_path.exists() {
             let content_bytes = std::fs::read(&config_path)?;
-            return Self::from_bytes(&content_bytes, &config_path, primary);
+            return Self::from_bytes_with_primary_result(&content_bytes, &config_path, primary);
         }
 
         let legacy_path = Self::legacy_agent_config_path(agent_name)?;
         if legacy_path.exists() {
             let content_bytes = std::fs::read(&legacy_path)?;
-            return Self::from_bytes(&content_bytes, &legacy_path, primary);
+            return Self::from_bytes_with_primary_result(&content_bytes, &legacy_path, primary);
         }
 
         Err(format!("Agent config '{}' does not exist", agent_name).into())
     }
 
+    #[cfg(test)]
     fn from_bytes(
         content_bytes: &[u8],
         path: &Path,
         primary: Option<&ShaiConfig>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::from_bytes_with_primary_result(content_bytes, path, primary.map(Ok))
+    }
+
+    fn from_bytes_with_primary_result(
+        content_bytes: &[u8],
+        path: &Path,
+        primary: Option<Result<&ShaiConfig, &crate::config::roles::PrimaryConfigError>>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let content_stripped = StripComments::new(content_bytes);
         let value: serde_json::Value = serde_json::from_reader(content_stripped)?;
+        let has_explicit_provider = value.get("llm_provider").is_some();
         let primary = match primary {
-            Some(config) => Ok(config.clone()),
-            None => ShaiConfig::primary(),
+            Some(Ok(config)) => {
+                if has_explicit_provider {
+                    Ok(config.clone())
+                } else {
+                    ShaiConfig::primary_from(Ok(config.clone()))
+                }
+            }
+            Some(Err(err)) => Err(err.clone()),
+            None => {
+                let raw = ShaiConfig::load_for_roles();
+                if has_explicit_provider {
+                    raw.map_err(crate::config::roles::PrimaryConfigError::from_role_error)
+                } else {
+                    ShaiConfig::primary_from(raw)
+                }
+            }
         };
         agent_config_from_value(value, primary, Some(path))
     }
@@ -380,6 +499,9 @@ impl AgentConfig {
     /// Save the agent config to file
     pub fn save(&self) -> Result<(), Box<dyn std::error::Error>> {
         let config_path = Self::agent_config_path(&self.name)?;
+        if let Some(parent) = config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         let content = serde_json::to_string_pretty(self)?;
         std::fs::write(&config_path, content)?;
         Ok(())
@@ -387,7 +509,7 @@ impl AgentConfig {
 
     /// List all available agents
     pub fn list_agents() -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        let agents_dir = Self::agents_dir()?;
+        let agents_dir = Self::agents_dir_path()?;
         let mut agents = Vec::new();
 
         if agents_dir.exists() {
@@ -409,6 +531,101 @@ impl AgentConfig {
         agents.sort();
         agents.dedup();
         Ok(agents)
+    }
+
+    /// True when the named agent's config file includes an `llm_provider`
+    /// field. An omitted field falls back to the global auth config.
+    pub fn has_explicit_llm_provider(agent_name: &str) -> bool {
+        Self::explicit_llm_provider(agent_name).is_some()
+    }
+
+    /// The explicit `llm_provider` object from the named agent's file, if any.
+    /// Does not fill an omitted field from the global auth config.
+    fn explicit_llm_provider(agent_name: &str) -> Option<serde_json::Value> {
+        let path = match Self::agent_config_path(agent_name) {
+            Ok(path) if path.exists() => path,
+            _ => match Self::legacy_agent_config_path(agent_name) {
+                Ok(path) if path.exists() => path,
+                _ => return None,
+            },
+        };
+        let bytes = std::fs::read(&path).ok()?;
+        let stripped = StripComments::new(&bytes[..]);
+        let value = serde_json::from_reader::<_, serde_json::Value>(stripped).ok()?;
+        value.get("llm_provider").cloned()
+    }
+
+    /// `Some(true)` when the agent's own provider would be anonymous OVH,
+    /// `Some(false)` when it has a non-anonymous explicit provider, and
+    /// `None` when the file omits `llm_provider` or cannot be read.
+    pub fn explicit_provider_is_anonymous_ovh(agent_name: &str) -> Option<bool> {
+        let provider = Self::explicit_llm_provider(agent_name)?;
+        let name = provider.get("provider")?.as_str()?;
+        let env_vars = provider
+            .get("env_vars")
+            .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value.clone()).ok())
+            .unwrap_or_default();
+        Some(ShaiConfig::provider_is_anonymous_ovh(name, &env_vars))
+    }
+
+    /// How a named agent's own file supplies credentials.
+    ///
+    /// This looks only at the agent's `llm_provider.env_vars`. It does not
+    /// consult the process environment or the primary auth config.
+    ///
+    /// An existing file that cannot be read or parsed is an error. A missing
+    /// file, or a readable file that omits `llm_provider`, is
+    /// [`NamedAgentOwnAuth::InheritsPrimary`].
+    pub fn try_own_resolved_auth(agent_name: &str) -> Result<NamedAgentOwnAuth, String> {
+        let path = match Self::agent_config_path(agent_name) {
+            Ok(path) if path.exists() => path,
+            _ => match Self::legacy_agent_config_path(agent_name) {
+                Ok(path) if path.exists() => path,
+                _ => return Ok(NamedAgentOwnAuth::from_own_file(None)),
+            },
+        };
+        let bytes = std::fs::read(&path).map_err(|error| {
+            format!(
+                "the config file {} could not be loaded ({})",
+                path.display(),
+                crate::config::roles::describe_load_error(&error)
+            )
+        })?;
+        let stripped = StripComments::new(&bytes[..]);
+        let value: serde_json::Value = serde_json::from_reader(stripped).map_err(|error| {
+            format!(
+                "the config file {} could not be loaded ({})",
+                path.display(),
+                crate::config::roles::describe_load_error(&error)
+            )
+        })?;
+        if !value.is_object() {
+            return Err(unreadable_agent_config(Some(&path), json_kind(&value)));
+        }
+        let Some(provider) = value.get("llm_provider") else {
+            return Ok(NamedAgentOwnAuth::from_own_file(None));
+        };
+        let name = provider
+            .get("provider")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let env_vars = provider
+            .get("env_vars")
+            .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value.clone()).ok())
+            .unwrap_or_default();
+        // File-only: a key in the process environment, or a *_API_KEY that
+        // belongs to a different provider, must not classify this agent as
+        // Keyed. `provider_is_anonymous_ovh` cannot be used for this branch
+        // because it merges the process environment; the ovhcloud name check
+        // is the same first clause that function uses.
+        Ok(NamedAgentOwnAuth::from_own_file(Some((name, &env_vars))))
+    }
+
+    /// How a named agent's own file supplies credentials when the file is
+    /// readable or missing. Prefer [`Self::try_own_resolved_auth`] when an
+    /// unreadable file must be reported instead of classified.
+    pub fn own_resolved_auth(agent_name: &str) -> NamedAgentOwnAuth {
+        Self::try_own_resolved_auth(agent_name).unwrap_or(NamedAgentOwnAuth::InheritsPrimary)
     }
 
     /// Check if an agent config exists
@@ -529,11 +746,14 @@ mod broken_config_fallback_tests {
         .unwrap()
     }
 
-    fn broken() -> Result<ShaiConfig, String> {
-        ShaiConfig::primary_from(Err(RoleError::ConfigInvalid {
-            path: "/home/me/.config/shai/auth.config.json".to_string(),
-            reason: "JSON syntax error at line 3 column 7".to_string(),
-        }))
+    fn broken() -> Result<ShaiConfig, crate::config::roles::PrimaryConfigError> {
+        ShaiConfig::primary_from_with_env(
+            Err(RoleError::ConfigInvalid {
+                path: "/home/me/.config/shai/auth.config.json".to_string(),
+                reason: "JSON syntax error at line 3 column 7".to_string(),
+            }),
+            None,
+        )
     }
 
     #[test]
@@ -560,13 +780,25 @@ mod broken_config_fallback_tests {
 
         let loaded = agent_config_from_value(
             agent_json(false),
-            ShaiConfig::primary_from(Err(RoleError::ConfigMissing)),
+            ShaiConfig::primary_from_with_env(Err(RoleError::ConfigMissing), None),
             None,
         )
         .unwrap();
         assert_eq!(
             loaded.llm_provider.provider,
             ShaiConfig::default().providers[0].provider
+        );
+
+        let err = agent_config_from_value(
+            agent_json(false),
+            ShaiConfig::primary_from_with_env(Err(RoleError::ConfigMissing), Some("deny")),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::config::roles::PrimaryConfigError>()
+                .is_some_and(|e| e.is_refused_start()),
+            "expected PrimaryConfigError, got: {err}"
         );
     }
 
@@ -631,5 +863,381 @@ mod broken_config_fallback_tests {
         let loaded = AgentConfig::load_with_primary("reviewer", Some(&snapshot)).unwrap();
         assert_eq!(loaded.llm_provider.provider, "openai");
         assert_eq!(loaded.llm_provider.model, "snapshot-model");
+    }
+
+    #[test]
+    fn explicit_provider_is_anonymous_ovh_uses_the_effective_key() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous = std::env::var_os("OVH_API_KEY");
+        std::env::remove_var("OVH_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        let agents = dir.path().join("shai").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+
+        std::fs::write(
+            agents.join("none.config.json"),
+            r#"{"name":"none","description":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::explicit_provider_is_anonymous_ovh("none"),
+            None
+        );
+        assert!(!AgentConfig::has_explicit_llm_provider("none"));
+
+        std::fs::write(
+            agents.join("keyed.config.json"),
+            r#"{"name":"keyed","description":"x","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::explicit_provider_is_anonymous_ovh("keyed"),
+            Some(false)
+        );
+        assert!(AgentConfig::has_explicit_llm_provider("keyed"));
+
+        std::fs::write(
+            agents.join("anon.config.json"),
+            r#"{"name":"anon","description":"x","llm_provider":{"provider":"ovhcloud","env_vars":{},"model":"qwen","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::explicit_provider_is_anonymous_ovh("anon"),
+            Some(true)
+        );
+
+        match previous {
+            Some(value) => std::env::set_var("OVH_API_KEY", value),
+            None => std::env::remove_var("OVH_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn own_resolved_auth_uses_only_the_agent_file_and_ignores_env_and_primary_keys() {
+        use super::NamedAgentOwnAuth;
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let prev_ovh = std::env::var_os("OVH_API_KEY");
+        let prev_openai = std::env::var_os("OPENAI_API_KEY");
+        std::env::set_var("OVH_API_KEY", "env-ovh-key");
+        std::env::set_var("OPENAI_API_KEY", "env-openai-key");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let agents = dir.path().join("shai").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        // A keyed primary on disk must not change the classification.
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"primary-k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+
+        std::fs::write(
+            agents.join("inherits.config.json"),
+            r#"{"name":"inherits","description":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("inherits"),
+            NamedAgentOwnAuth::InheritsPrimary
+        );
+
+        std::fs::write(
+            agents.join("keyed.config.json"),
+            r#"{"name":"keyed","description":"x","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"file-k"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("keyed"),
+            NamedAgentOwnAuth::Keyed
+        );
+
+        std::fs::write(
+            agents.join("keyless.config.json"),
+            r#"{"name":"keyless","description":"x","llm_provider":{"provider":"openai","env_vars":{},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("keyless"),
+            NamedAgentOwnAuth::Keyless,
+            "an env-only OPENAI_API_KEY must not make the agent keyed"
+        );
+
+        std::fs::write(
+            agents.join("anon.config.json"),
+            r#"{"name":"anon","description":"x","llm_provider":{"provider":"ovhcloud","env_vars":{},"model":"qwen","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("anon"),
+            NamedAgentOwnAuth::AnonymousOvh,
+            "an env-only OVH_API_KEY must not make anonymous OVH keyed"
+        );
+
+        std::fs::write(
+            agents.join("blank.config.json"),
+            r#"{"name":"blank","description":"x","llm_provider":{"provider":"ovhcloud","env_vars":{"OVH_API_KEY":"  "},"model":"qwen","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("blank"),
+            NamedAgentOwnAuth::AnonymousOvh
+        );
+
+        std::fs::write(
+            agents.join("cross-ovh.config.json"),
+            r#"{"name":"cross-ovh","description":"x","llm_provider":{"provider":"ovhcloud","env_vars":{"OPENAI_API_KEY":"x"},"model":"qwen","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("cross-ovh"),
+            NamedAgentOwnAuth::AnonymousOvh,
+            "an unrelated *_API_KEY must not make ovhcloud keyed"
+        );
+
+        std::fs::write(
+            agents.join("wrong-openai.config.json"),
+            r#"{"name":"wrong-openai","description":"x","llm_provider":{"provider":"openai","env_vars":{"ANTHROPIC_API_KEY":"x"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("wrong-openai"),
+            NamedAgentOwnAuth::Keyless,
+            "a wrong-name key must not make a non-OVH provider keyed"
+        );
+
+        std::fs::write(
+            agents.join("empty-openai.config.json"),
+            r#"{"name":"empty-openai","description":"x","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":""},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::own_resolved_auth("empty-openai"),
+            NamedAgentOwnAuth::Keyless,
+            "an empty own key must not make the agent keyed"
+        );
+
+        match prev_ovh {
+            Some(value) => std::env::set_var("OVH_API_KEY", value),
+            None => std::env::remove_var("OVH_API_KEY"),
+        }
+        match prev_openai {
+            Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn explicit_anonymous_ovh_agent_is_refused_under_deny_or_invalid_policy() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+
+        let prev_ovh = std::env::var_os("OVH_API_KEY");
+        let prev_fb = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        std::env::remove_var("OVH_API_KEY");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai_dir = dir.path().join("shai");
+        let agents_dir = shai_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+
+        let anon_agent = r#"{"name":"anon","description":"x","llm_provider":{"provider":"ovhcloud","env_vars":{},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+        let openai_agent = r#"{"name":"keyed","description":"x","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
+        let anon_path = agents_dir.join("anon.config.json");
+        let openai_path = agents_dir.join("keyed.config.json");
+        std::fs::write(&anon_path, anon_agent).unwrap();
+        std::fs::write(&openai_path, openai_agent).unwrap();
+
+        // a) No auth file + SHAI_ANONYMOUS_FALLBACK=deny:
+        // explicit keyless ovhcloud is refused (from_bytes & agent_config_from_value),
+        // while explicit openai still loads.
+        std::env::set_var("SHAI_ANONYMOUS_FALLBACK", "deny");
+        let err = AgentConfig::from_bytes(anon_agent.as_bytes(), &anon_path, None)
+            .map(|_| ())
+            .expect_err("from_bytes must refuse explicit anonymous OVH under env deny");
+        assert!(
+            err.downcast_ref::<crate::config::roles::PrimaryConfigError>()
+                .is_some_and(|e| e.is_refused_start()),
+            "expected PrimaryConfigError, got: {err}"
+        );
+        let ok_openai = AgentConfig::from_bytes(openai_agent.as_bytes(), &openai_path, None)
+            .expect("explicit openai must still load under missing auth + env deny");
+        assert_eq!(ok_openai.llm_provider.provider, "openai");
+
+        // b) Auth config has anonymous_fallback: deny (with env unset),
+        // both when primary is openai and when primary is anonymous OVH.
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+        for auth in [
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+            r#"{"providers":[{"provider":"ovhcloud","env_vars":{},"model":"qwen3-32b","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+        ] {
+            std::fs::write(shai_dir.join("auth.config.json"), auth).unwrap();
+            let err = AgentConfig::from_bytes(anon_agent.as_bytes(), &anon_path, None)
+                .map(|_| ())
+                .expect_err("from_bytes must refuse explicit anonymous OVH under config deny");
+            assert!(
+                err.downcast_ref::<crate::config::roles::PrimaryConfigError>()
+                    .is_some_and(|e| e.is_refused_start()),
+                "expected PrimaryConfigError for auth={auth}, got: {err}"
+            );
+            AgentConfig::from_bytes(openai_agent.as_bytes(), &openai_path, None)
+                .expect("explicit openai must still load when auth has anonymous_fallback=deny");
+        }
+
+        // c) Invalid anonymous_fallback policy in env refuses.
+        std::fs::remove_file(shai_dir.join("auth.config.json")).unwrap();
+        std::env::set_var("SHAI_ANONYMOUS_FALLBACK", "bogus");
+        let err = AgentConfig::from_bytes(anon_agent.as_bytes(), &anon_path, None)
+            .map(|_| ())
+            .expect_err("invalid policy must refuse explicit anonymous OVH");
+        assert!(
+            err.downcast_ref::<crate::config::roles::PrimaryConfigError>()
+                .is_some_and(|e| e.is_refused_start()),
+            "expected PrimaryConfigError, got: {err}"
+        );
+
+        match prev_ovh {
+            Some(v) => std::env::set_var("OVH_API_KEY", v),
+            None => std::env::remove_var("OVH_API_KEY"),
+        }
+        match prev_fb {
+            Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
+            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+        }
+    }
+
+    #[test]
+    fn from_bytes_refuses_a_keyless_ollama_agent_under_deny() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let prev_fb = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        let prev_key = std::env::var_os("OLLAMA_API_KEY");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+        std::env::set_var("OLLAMA_API_KEY", "env-k");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai_dir = dir.path().join("shai");
+        let agents_dir = shai_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        std::fs::write(
+            shai_dir.join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+        )
+        .unwrap();
+
+        let keyless = r#"{"name":"local","description":"x","llm_provider":{"provider":"ollama","env_vars":{"OLLAMA_BASE_URL":"http://127.0.0.1:9/v1"},"model":"llama3","tool_method":"FunctionCall"}}"#;
+        let inherit = r#"{"name":"helper","description":"no provider"}"#;
+        let keyed = r#"{"name":"keyed","description":"x","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
+        let keyless_path = agents_dir.join("local.config.json");
+        let inherit_path = agents_dir.join("helper.config.json");
+        let keyed_path = agents_dir.join("keyed.config.json");
+        std::fs::write(&keyless_path, keyless).unwrap();
+        std::fs::write(&inherit_path, inherit).unwrap();
+        std::fs::write(&keyed_path, keyed).unwrap();
+
+        let err = AgentConfig::from_bytes(keyless.as_bytes(), &keyless_path, None)
+            .map(|_| ())
+            .expect_err("from_bytes must refuse keyless ollama under deny");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "got {err}"
+        );
+        let err = AgentConfig::from_bytes(inherit.as_bytes(), &inherit_path, None)
+            .map(|_| ())
+            .expect_err("from_bytes must refuse an inherited provider under deny");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "got {err}"
+        );
+        AgentConfig::from_bytes(keyed.as_bytes(), &keyed_path, None)
+            .expect("keyed agent must still load under deny");
+
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+        // Prompt mode still loads a keyless ollama agent.
+        std::fs::write(
+            shai_dir.join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"prompt"}"#,
+        )
+        .unwrap();
+        AgentConfig::from_bytes(keyless.as_bytes(), &keyless_path, None)
+            .expect("prompt mode must still load a keyless ollama agent");
+
+        match prev_fb {
+            Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
+            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("OLLAMA_API_KEY", v),
+            None => std::env::remove_var("OLLAMA_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn try_own_resolved_auth_reports_an_unreadable_agent_file() {
+        use super::{deny_situation_for_agent, NamedAgentOwnAuth};
+        use crate::config::anonymous_fallback::FallbackSituation;
+        use crate::config::config::ShaiConfig;
+
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai = dir.path().join("shai");
+        let agents = shai.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let primary: ShaiConfig = serde_json::from_str(
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            shai.join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+        )
+        .unwrap();
+
+        std::fs::write(agents.join("broken.config.json"), "{ this is not json").unwrap();
+        let err = AgentConfig::try_own_resolved_auth("broken")
+            .expect_err("an unreadable agent file must be reported");
+        assert!(
+            err.contains("could not be loaded") && err.contains("broken.config.json"),
+            "got {err}"
+        );
+        let sit = deny_situation_for_agent(Some(&primary), Some("broken"));
+        let sit_err = sit.expect_err("deny classification must not hide a broken agent file");
+        assert!(
+            sit_err.contains("could not be loaded") && sit_err.contains("broken.config.json"),
+            "got {sit_err}"
+        );
+        assert!(
+            !sit_err.contains("No config found"),
+            "must not report a missing primary, got {sit_err}"
+        );
+
+        assert_eq!(
+            AgentConfig::try_own_resolved_auth("missing").unwrap(),
+            NamedAgentOwnAuth::InheritsPrimary
+        );
+        assert_eq!(
+            deny_situation_for_agent(Some(&primary), Some("missing")).unwrap(),
+            FallbackSituation::MissingConfig
+        );
     }
 }

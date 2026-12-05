@@ -20,9 +20,12 @@ use shai_core::agent::output::{
 };
 use shai_core::agent::{AgentCore, AgentEvent, Prewalk, PrewalkArmError};
 use shai_core::config::advisor::resolve_advisor;
+use shai_core::config::anonymous_fallback::{
+    env_anonymous_fallback, resolve_anonymous_fallback, AnonymousFallbackMode,
+};
 use shai_core::config::config::ShaiConfig;
 use shai_core::config::prewalk::resolve_prewalk;
-use shai_core::config::roles::{BoundModel, RoleError};
+use shai_core::config::roles::{BoundModel, PrimaryConfigError, RoleError};
 
 /// Why an agent gets no advisor when the session's one failed too often
 /// under an earlier agent.
@@ -31,6 +34,116 @@ const SWITCHED_OFF_EARLIER: &str = "it was switched off earlier, after its revie
 /// Why a headless agent run without `--yes` is not armed.
 const HEADLESS_WITHOUT_YES: &str = "headless mode without --yes denies write and edit, \
      so the edit that starts the handoff can never happen; pass --yes to arm it";
+
+/// Why a session could not start. The kind decides the process exit code:
+/// a refused start (missing or unusable auth config) is 2; any other
+/// failure is 1. The kind is structural, not derived from the message.
+#[derive(Debug)]
+pub struct SessionStartError {
+    kind: SessionStartKind,
+    message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionStartKind {
+    Refused,
+    Other,
+}
+
+impl SessionStartError {
+    pub fn other(message: impl Into<String>) -> Self {
+        Self {
+            kind: SessionStartKind::Other,
+            message: message.into(),
+        }
+    }
+
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self {
+            kind: SessionStartKind::Refused,
+            message: message.into(),
+        }
+    }
+
+    /// Classify a start-agent failure, preserving a refused-start kind even
+    /// when the display message is rewritten for the user.
+    pub fn from_start(agent_name: Option<&str>, err: Box<dyn std::error::Error>) -> Self {
+        let kind = start_kind(err.as_ref());
+        let message = match agent_name {
+            Some(name) => format!("could not start custom agent '{name}': {err}"),
+            None => err.to_string(),
+        };
+        Self { kind, message }
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match self.kind {
+            SessionStartKind::Refused => 2,
+            SessionStartKind::Other => 1,
+        }
+    }
+
+    pub fn is_refused(&self) -> bool {
+        matches!(self.kind, SessionStartKind::Refused)
+    }
+}
+
+fn start_kind(err: &(dyn std::error::Error + 'static)) -> SessionStartKind {
+    if err
+        .downcast_ref::<PrimaryConfigError>()
+        .is_some_and(|error| error.is_refused_start())
+    {
+        return SessionStartKind::Refused;
+    }
+    if let Some(error) = err.downcast_ref::<SessionStartError>() {
+        return error.kind;
+    }
+    let mut source = err.source();
+    while let Some(inner) = source {
+        if inner
+            .downcast_ref::<PrimaryConfigError>()
+            .is_some_and(|error| error.is_refused_start())
+        {
+            return SessionStartKind::Refused;
+        }
+        if inner
+            .downcast_ref::<SessionStartError>()
+            .is_some_and(|error| error.is_refused())
+        {
+            return SessionStartKind::Refused;
+        }
+        source = inner.source();
+    }
+    SessionStartKind::Other
+}
+
+impl std::fmt::Display for SessionStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SessionStartError {}
+
+impl From<PrimaryConfigError> for SessionStartError {
+    fn from(err: PrimaryConfigError) -> Self {
+        let kind = if err.is_refused_start() {
+            SessionStartKind::Refused
+        } else {
+            SessionStartKind::Other
+        };
+        Self {
+            kind,
+            message: err.to_string(),
+        }
+    }
+}
+
+impl From<std::io::Error> for SessionStartError {
+    fn from(err: std::io::Error) -> Self {
+        Self::other(err.to_string())
+    }
+}
 
 /// What a session was asked to do beyond running on the primary model.
 #[derive(Clone, Default)]
@@ -44,6 +157,9 @@ pub struct SessionOptions {
     announced: Option<String>,
     /// Where the session went, once the handoff has happened.
     handed_off: Option<String>,
+    /// Primary auth config resolved once during `prepare_session` so start-up
+    /// builds the primary model without re-reading disk after the gate.
+    startup_primary: Option<Result<ShaiConfig, PrimaryConfigError>>,
     /// Whether `--advisor` was given, kept for the same reason as the flag
     /// above.
     advisor_flag: bool,
@@ -55,16 +171,6 @@ pub struct SessionOptions {
 }
 
 impl SessionOptions {
-    /// Resolve the options of a session about to start.
-    ///
-    /// `prewalk_into` is the value of `--prewalk-into` and `advisor` is
-    /// `--advisor`. Nothing here performs network I/O.
-    pub fn resolve(prewalk_into: Option<&str>, advisor: bool) -> Result<Self, String> {
-        // The user's own config, never the built-in default.
-        let config = ShaiConfig::load_for_roles();
-        Self::resolve_from(prewalk_into, advisor, config.as_ref())
-    }
-
     fn resolve_from(
         prewalk_into: Option<&str>,
         advisor: bool,
@@ -84,10 +190,113 @@ impl SessionOptions {
             prewalk: prewalk.map(Prewalk::new),
             announced: None,
             handed_off: None,
+            startup_primary: None,
             advisor_flag: advisor,
             advisor: advisor_handle,
             advisor_announced: None,
         })
+    }
+
+    /// Resolve session options from an already-loaded (or provisioned)
+    /// startup config snapshot, without re-reading `auth.config.json`.
+    pub fn resolve_from_loaded(
+        prewalk_into: Option<&str>,
+        advisor: bool,
+        loaded: Result<&ShaiConfig, &RoleError>,
+        startup_primary: Result<ShaiConfig, PrimaryConfigError>,
+    ) -> Result<Self, String> {
+        let mut options = Self::resolve_from(prewalk_into, advisor, loaded)?;
+        options.startup_primary = Some(startup_primary);
+        Ok(options)
+    }
+
+    /// Like [`SessionOptions::resolve_from_loaded`], exiting with status 2 on
+    /// an invalid option or unreadable config.
+    pub fn resolve_from_loaded_or_exit(
+        prewalk_into: Option<&str>,
+        advisor: bool,
+        loaded: Result<&ShaiConfig, &RoleError>,
+        startup_primary: Result<ShaiConfig, PrimaryConfigError>,
+    ) -> Self {
+        match Self::resolve_from_loaded(prewalk_into, advisor, loaded, startup_primary) {
+            Ok(options) => options,
+            Err(error) => {
+                eprintln!("error: {}", error);
+                std::process::exit(2);
+            }
+        }
+    }
+
+    /// The startup primary config snapshot from `prepare_session`, or a fresh
+    /// [`SessionOptions::primary_config`] load when none was recorded.
+    pub fn startup_primary_config(&self) -> Result<ShaiConfig, PrimaryConfigError> {
+        match &self.startup_primary {
+            Some(result) => result.clone(),
+            None => Self::primary_config(),
+        }
+    }
+
+    /// Borrowed view of the startup primary config snapshot, if recorded.
+    pub fn startup_primary_ref(&self) -> Option<Result<&ShaiConfig, &PrimaryConfigError>> {
+        self.startup_primary.as_ref().map(Result::as_ref)
+    }
+
+    /// Re-read the auth config after `/auth` saved it, and use it as the
+    /// snapshot that later agent switches build from.
+    ///
+    /// Without a recorded snapshot there is nothing to refresh: every load
+    /// already reads the file. Returns the previous snapshot when a new one
+    /// was adopted, so a failed replacement can put it back with
+    /// [`SessionOptions::restore_startup_primary`].
+    pub fn refresh_startup_primary_from_disk(
+        &mut self,
+    ) -> Option<Result<ShaiConfig, PrimaryConfigError>> {
+        let env_setting = env_anonymous_fallback();
+        self.refresh_startup_primary_from(ShaiConfig::load_for_roles(), env_setting.as_deref())
+    }
+
+    /// [`SessionOptions::refresh_startup_primary_from_disk`] with the load
+    /// result and the `anonymous_fallback` environment value passed in.
+    ///
+    /// A missing or unreadable file keeps the current snapshot. A snapshot
+    /// that was `deny` stays `deny`: if the new file does not say `deny`
+    /// itself, the setting is carried over into the adopted snapshot. A
+    /// config that the policy refuses (an invalid setting, or anonymous OVH
+    /// under `deny`) is not adopted.
+    pub(crate) fn refresh_startup_primary_from(
+        &mut self,
+        fresh: Result<ShaiConfig, RoleError>,
+        env_setting: Option<&str>,
+    ) -> Option<Result<ShaiConfig, PrimaryConfigError>> {
+        let current = self.startup_primary.as_ref()?;
+        let Ok(mut candidate) = fresh else {
+            return None;
+        };
+        let was_deny = match current {
+            Ok(config) => {
+                resolve_anonymous_fallback(config.anonymous_fallback.as_deref(), env_setting).mode
+                    == AnonymousFallbackMode::Deny
+            }
+            // A snapshot that is an error exists only because the policy was
+            // `deny` (or invalid) when the session started.
+            Err(_) => true,
+        };
+        // Whether the file itself says `deny` (the environment is not part of
+        // the file, so it cannot be what keeps the adopted snapshot strict).
+        let file_denies = resolve_anonymous_fallback(candidate.anonymous_fallback.as_deref(), None)
+            .mode
+            == AnonymousFallbackMode::Deny;
+        if was_deny && !file_denies {
+            candidate.anonymous_fallback = Some("deny".to_string());
+        }
+        let adopted = ShaiConfig::primary_from_with_env(Ok(candidate), env_setting).ok()?;
+        self.startup_primary.replace(Ok(adopted))
+    }
+
+    /// Put back a snapshot returned by
+    /// [`SessionOptions::refresh_startup_primary_from_disk`].
+    pub fn restore_startup_primary(&mut self, previous: Result<ShaiConfig, PrimaryConfigError>) {
+        self.startup_primary = Some(previous);
     }
 
     /// A missing config file asks for nothing. One that is there and cannot
@@ -108,13 +317,16 @@ impl SessionOptions {
     /// file that is there and cannot be read is an error, as at start-up:
     /// the primary model is built from this same load, so the file cannot
     /// break between a check and the read that builds the client.
-    pub fn primary_config() -> Result<ShaiConfig, String> {
+    pub fn primary_config() -> Result<ShaiConfig, PrimaryConfigError> {
         ShaiConfig::primary()
     }
 
     #[cfg(test)]
-    fn primary_config_from(config: Result<ShaiConfig, RoleError>) -> Result<ShaiConfig, String> {
-        ShaiConfig::primary_from(config)
+    fn primary_config_from_with_env(
+        config: Result<ShaiConfig, RoleError>,
+        env_setting: Option<&str>,
+    ) -> Result<ShaiConfig, PrimaryConfigError> {
+        ShaiConfig::primary_from_with_env(config, env_setting)
     }
 
     /// The handoff target the session is asked for, as things are now.
@@ -158,20 +370,6 @@ impl SessionOptions {
         }
         .map(Some)
         .map_err(|e| e.to_string())
-    }
-
-    /// Like [`SessionOptions::resolve`], but a failure ends the process: the
-    /// reason goes to stderr and the exit code is 2. The callers of the
-    /// session entry points do not propagate errors, so this is where
-    /// "refuse to start" is enforced.
-    pub fn resolve_or_exit(prewalk_into: Option<&str>, advisor: bool) -> Self {
-        match Self::resolve(prewalk_into, advisor) {
-            Ok(options) => options,
-            Err(error) => {
-                eprintln!("error: {}", error);
-                std::process::exit(2);
-            }
-        }
     }
 
     /// Options with `prewalk` still to come, for tests of the front-ends.
@@ -847,26 +1045,44 @@ mod tests {
     }
 
     #[test]
-    fn the_primary_model_runs_on_the_default_only_without_a_config_file() {
+    fn the_primary_model_respects_anonymous_fallback_without_silently_ignoring_broken_files() {
         // The user's file, as loaded.
         let cfg = config(Some(URL_A), "");
-        let primary = SessionOptions::primary_config_from(Ok(cfg)).unwrap();
+        let primary = SessionOptions::primary_config_from_with_env(Ok(cfg), None).unwrap();
         assert_eq!(primary.providers[0].provider, "openai");
 
-        // No file at all: the built-in default, as before.
-        let primary = SessionOptions::primary_config_from(Err(RoleError::ConfigMissing)).unwrap();
+        // No file at all under default prompt mode: the built-in default.
+        let primary =
+            SessionOptions::primary_config_from_with_env(Err(RoleError::ConfigMissing), None)
+                .unwrap();
         assert_eq!(
             primary.providers[0].provider,
             ShaiConfig::default().providers[0].provider
         );
 
+        // No file at all under deny: refuse to start with PrimaryConfigError::Missing.
+        let error = SessionOptions::primary_config_from_with_env(
+            Err(RoleError::ConfigMissing),
+            Some("deny"),
+        )
+        .map(|_| ())
+        .expect_err("deny must refuse a missing file");
+        assert!(matches!(error, PrimaryConfigError::Missing), "{error:?}");
+        assert!(error.is_refused_start());
+
         // A file that is there and does not load is never replaced by the
         // default: the agent does not start, and the user is told why.
-        let error = SessionOptions::primary_config_from(Err(invalid()))
+        let error = SessionOptions::primary_config_from_with_env(Err(invalid()), None)
             .map(|_| ())
             .expect_err("no default for a broken file");
-        assert!(error.contains("auth.config.json"), "{error}");
-        assert!(error.contains("line 3 column 7"), "{error}");
+        assert!(
+            matches!(error, PrimaryConfigError::Invalid { .. }),
+            "{error:?}"
+        );
+        assert!(error.is_refused_start());
+        let message = error.to_string();
+        assert!(message.contains("auth.config.json"), "{message}");
+        assert!(message.contains("line 3 column 7"), "{message}");
     }
 
     #[test]
@@ -1456,5 +1672,106 @@ mod tests {
         // The write ran, but there is still no todo list in this conversation.
         assert!(!options.prewalk.as_ref().unwrap().trigger_is_due());
         assert!(!options.prewalk.as_ref().unwrap().is_spent());
+    }
+
+    fn openai_config(setting: Option<&str>, model: &str) -> ShaiConfig {
+        let setting = setting
+            .map(|value| format!(r#","anonymous_fallback":"{value}""#))
+            .unwrap_or_default();
+        serde_json::from_str(&format!(
+            r#"{{"providers":[{{"provider":"openai","env_vars":{{"OPENAI_API_KEY":"k"}},"model":"{model}","tool_method":"FunctionCall"}}],"selected_provider":0{setting}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn snapshot_options(snapshot: Result<ShaiConfig, PrimaryConfigError>) -> SessionOptions {
+        SessionOptions {
+            startup_primary: Some(snapshot),
+            ..SessionOptions::default()
+        }
+    }
+
+    fn snapshot_model(options: &SessionOptions) -> String {
+        options
+            .startup_primary_ref()
+            .and_then(Result::ok)
+            .and_then(|config| config.get_selected_provider())
+            .map(|provider| provider.model.clone())
+            .expect("a usable snapshot")
+    }
+
+    #[test]
+    fn refresh_adopts_a_readable_config_and_returns_the_previous_snapshot() {
+        let mut options = snapshot_options(Ok(openai_config(None, "old")));
+        let previous = options
+            .refresh_startup_primary_from(Ok(openai_config(None, "new")), None)
+            .expect("adopted");
+        assert_eq!(snapshot_model(&options), "new");
+        options.restore_startup_primary(previous);
+        assert_eq!(snapshot_model(&options), "old");
+    }
+
+    #[test]
+    fn refresh_without_a_snapshot_does_nothing() {
+        let mut options = SessionOptions::default();
+        assert!(options
+            .refresh_startup_primary_from(Ok(openai_config(None, "new")), None)
+            .is_none());
+        assert!(options.startup_primary_ref().is_none());
+    }
+
+    #[test]
+    fn refresh_keeps_the_snapshot_for_a_missing_or_unreadable_file() {
+        let mut options = snapshot_options(Ok(openai_config(Some("deny"), "old")));
+        for fresh in [
+            RoleError::ConfigMissing,
+            RoleError::ConfigInvalid {
+                path: "auth.config.json".into(),
+                reason: "JSON syntax error at line 1 column 2".into(),
+            },
+        ] {
+            assert!(options
+                .refresh_startup_primary_from(Err(fresh), None)
+                .is_none());
+            assert_eq!(snapshot_model(&options), "old");
+        }
+    }
+
+    #[test]
+    fn refresh_carries_deny_over_when_the_new_file_omits_it() {
+        let mut options = snapshot_options(Ok(openai_config(Some("deny"), "old")));
+        let _previous = options
+            .refresh_startup_primary_from(Ok(openai_config(None, "new")), None)
+            .expect("adopted");
+        let adopted = options.startup_primary_ref().unwrap().unwrap();
+        assert_eq!(adopted.anonymous_fallback.as_deref(), Some("deny"));
+        assert_eq!(snapshot_model(&options), "new");
+    }
+
+    #[test]
+    fn refresh_from_a_missing_primary_under_deny_adopts_the_new_file_as_deny() {
+        let mut options = snapshot_options(Err(PrimaryConfigError::Missing));
+        let _previous = options
+            .refresh_startup_primary_from(Ok(openai_config(None, "new")), Some("deny"))
+            .expect("adopted");
+        assert_eq!(snapshot_model(&options), "new");
+        let adopted = options.startup_primary_ref().unwrap().unwrap();
+        assert_eq!(adopted.anonymous_fallback.as_deref(), Some("deny"));
+    }
+
+    #[test]
+    fn refresh_does_not_adopt_anonymous_ovh_or_an_invalid_setting_under_deny() {
+        let mut options = snapshot_options(Ok(openai_config(Some("deny"), "old")));
+        let anon: ShaiConfig = serde_json::from_str(
+            r#"{"providers":[{"provider":"ovhcloud","env_vars":{},"model":"q","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        assert!(options
+            .refresh_startup_primary_from(Ok(anon), None)
+            .is_none());
+        assert!(options
+            .refresh_startup_primary_from(Ok(openai_config(Some("bogus"), "new")), None)
+            .is_none());
+        assert_eq!(snapshot_model(&options), "old");
     }
 }
