@@ -463,23 +463,11 @@ impl CommandRegistry {
                 auth.run().await;
                 app.resume_event_reader();
 
-                // Recreate the agent from a snapshot taken after the auth
-                // TUI, built before the live agent is torn down, so a later
-                // change on disk cannot leave the session without one.
-                let replaced = match app.swap_agent(agent_name.as_deref()).await {
-                    Ok(true) => {
-                        app.notify("Provider configuration updated", Duration::from_secs(2));
-                        true
-                    }
-                    Ok(false) => false,
-                    // Say why there is no agent, instead of reporting an
-                    // update that started nothing.
-                    Err(error) => {
-                        app.session_notices
-                            .push(format!("no agent was started: {error}"));
-                        false
-                    }
-                };
+                // Refresh the startup snapshot from what /auth saved and
+                // recreate the agent from it, built before the live agent is
+                // torn down, so a later change on disk cannot leave the
+                // session without one.
+                let replaced = app.replace_agent_after_auth(agent_name.as_deref()).await;
                 let held = app.stop_holding_events(hold).await;
                 if replaced {
                     app.show_held_advisor_notices(&held);

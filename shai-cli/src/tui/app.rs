@@ -178,9 +178,9 @@ impl App<'_> {
         &self,
         agent_name: Option<&str>,
     ) -> Result<PreparedAgent, Box<dyn std::error::Error>> {
-        // Mid-session switches use the same startup snapshot as first start,
-        // so a later missing auth file cannot replace a deny session with
-        // the built-in anonymous OVH default.
+        // Mid-session switches build from the same startup snapshot as first
+        // start (refreshed after `/auth`), so the policy and provider the
+        // session started with do not depend on the auth file staying put.
         Self::load_initial_prepared(agent_name, self.session_options.startup_primary_ref())
     }
 
@@ -471,6 +471,39 @@ impl App<'_> {
         agent_name: Option<&str>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         self.replace_running_agent(agent_name, true).await
+    }
+
+    /// The step after the auth view saved the config: refresh the startup
+    /// snapshot from the auth file, then replace the live agent from it.
+    ///
+    /// If the replacement is not installed, the previous snapshot is put
+    /// back, so a rejected provider does not change what later switches
+    /// build from. Returns whether the agent was replaced.
+    pub(crate) async fn replace_agent_after_auth(&mut self, agent_name: Option<&str>) -> bool {
+        let previous_snapshot = self.session_options.refresh_startup_primary_from_disk();
+        let replaced = match self.swap_agent(agent_name).await {
+            Ok(true) => {
+                self.notify(
+                    "Provider configuration updated",
+                    std::time::Duration::from_secs(2),
+                );
+                true
+            }
+            Ok(false) => false,
+            // Say why there is no agent, instead of reporting an update that
+            // started nothing.
+            Err(error) => {
+                self.session_notices
+                    .push(format!("no agent was started: {error}"));
+                false
+            }
+        };
+        if !replaced {
+            if let Some(previous) = previous_snapshot {
+                self.session_options.restore_startup_primary(previous);
+            }
+        }
+        replaced
     }
 
     /// Load the replacement once, then install it. The agent or auth file
@@ -1963,49 +1996,85 @@ pub(crate) mod tests {
         assert_no_http(mocks).await;
     }
 
+    fn inheriting_agent_json() -> &'static str {
+        r#"{"name": "inherit", "description": "no llm_provider of its own"}"#
+    }
+
+    fn app_with_snapshot(cfg: &shai_core::config::config::ShaiConfig) -> App<'static> {
+        let mut app = App::new();
+        app.session_options =
+            SessionOptions::resolve_from_loaded(None, false, Ok(cfg), Ok(cfg.clone()))
+                .expect("startup snapshot must resolve");
+        app
+    }
+
+    fn primary_provider(prepared: PreparedAgent) -> (String, String) {
+        match prepared {
+            PreparedAgent::Primary(config) => {
+                let selected = config
+                    .get_selected_provider()
+                    .expect("primary config must have a selected provider");
+                (selected.provider.clone(), selected.model.clone())
+            }
+            PreparedAgent::Named { name, .. } => {
+                panic!("expected the primary config, got named agent {name}")
+            }
+        }
+    }
+
+    fn auth_path(home: &std::path::Path) -> std::path::PathBuf {
+        home.join("shai").join("auth.config.json")
+    }
+
+    fn assert_refused_under_deny(app: &App<'_>, names: &[&str], context: &str) {
+        for name in names {
+            let err = match app.load_prepared(Some(name)) {
+                Err(err) => err,
+                Ok(_) => panic!("'{name}' must be refused under deny ({context})"),
+            };
+            assert!(
+                err.to_string().contains("Anonymous fallback is disabled"),
+                "'{name}' ({context}): expected the deny-policy error, got {err}"
+            );
+        }
+    }
+
     #[tokio::test]
-    async fn tui_agent_swap_to_primary_keeps_the_startup_deny_snapshot_when_the_auth_file_is_gone()
-    {
+    async fn tui_agent_swap_uses_the_startup_snapshot_when_the_auth_file_is_gone() {
         use shai_core::config::config::ShaiConfig;
 
         let _guard = CONFIG_HOME_LOCK.lock().await;
         let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
-        let (_server, mocks, _base_url) = no_http_mocks().await;
+        let _ollama = EnvVarGuard::unset("OLLAMA_API_KEY");
+        let (_server, mocks, base_url) = no_http_mocks().await;
 
         let auth = openai_auth("deny");
         let home = auth_home(&auth);
+        write_named_agent(home.path(), "local", &keyless_ollama_json(&base_url));
+        write_named_agent(home.path(), "inherit", inheriting_agent_json());
+        write_named_agent(home.path(), "reviewer", keyed_openai_agent_json());
         let _home = ConfigHomeGuard::set(home.path());
         let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
 
-        let mut app = App::new();
-        app.session_options =
-            SessionOptions::resolve_from_loaded(None, false, Ok(&cfg), Ok(cfg.clone()))
-                .expect("keyed deny snapshot must resolve");
+        let mut app = app_with_snapshot(&cfg);
         attach_live_agent(&mut app);
 
-        std::fs::remove_file(home.path().join("shai").join("auth.config.json")).unwrap();
+        std::fs::remove_file(auth_path(home.path())).unwrap();
 
-        match app
-            .load_prepared(None)
-            .expect("primary swap must reuse the startup snapshot")
-        {
-            PreparedAgent::Primary(loaded) => {
-                let selected = loaded
-                    .get_selected_provider()
-                    .expect("startup snapshot must keep a selected provider");
-                assert_eq!(
-                    selected.provider, "openai",
-                    "a missing auth file must not replace the deny snapshot with anonymous OVH"
-                );
-                assert!(
-                    !loaded.selected_is_anonymous_ovh(),
-                    "startup snapshot must stay non-anonymous"
-                );
-            }
-            PreparedAgent::Named { name, .. } => {
-                panic!("expected the startup primary, got named agent {name}")
-            }
-        }
+        // The primary comes from the snapshot, not from the built-in default.
+        let (provider, _) = primary_provider(
+            app.load_prepared(None)
+                .expect("primary swap must use the startup snapshot"),
+        );
+        assert_eq!(
+            provider, "openai",
+            "the primary must come from the startup snapshot while the auth file is absent"
+        );
+
+        // Named agents are still checked against the snapshot's policy.
+        assert_refused_under_deny(&app, &["local", "inherit"], "auth file absent");
+        app.load_prepared(Some("reviewer"))
+            .expect("a keyed named agent is allowed by the startup snapshot");
 
         let replaced = app.swap_agent(None).await.unwrap();
         assert!(replaced, "switch back to the startup primary must succeed");
@@ -2019,6 +2088,256 @@ pub(crate) mod tests {
         );
         terminate_live_agent(&mut app).await;
         assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn an_inheriting_agent_takes_the_startup_snapshot_when_the_auth_file_is_gone() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+
+        let auth = openai_auth("prompt");
+        let home = auth_home(&auth);
+        write_named_agent(home.path(), "inherit", inheriting_agent_json());
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+        let app = app_with_snapshot(&cfg);
+
+        std::fs::remove_file(auth_path(home.path())).unwrap();
+
+        match app
+            .load_prepared(Some("inherit"))
+            .expect("an inheriting agent loads from the startup snapshot")
+        {
+            PreparedAgent::Named { config, .. } => {
+                assert_eq!(
+                    config.llm_provider.provider, "openai",
+                    "the agent inherits the snapshot's provider, not the live (absent) file"
+                );
+                assert_eq!(config.llm_provider.model, "gpt-4o");
+            }
+            PreparedAgent::Primary(_) => panic!("expected a named agent"),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_run_auth_save_is_used_by_the_next_agent_switch() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let (_server, mocks, _base_url) = no_http_mocks().await;
+
+        // First run: no auth file, so the session started on the built-in
+        // default (anonymous OVH, prompt mode).
+        let home = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(home.path().join("shai")).unwrap();
+        let _home = ConfigHomeGuard::set(home.path());
+        let startup = ShaiConfig::primary().expect("prompt mode starts without an auth file");
+        assert!(startup.selected_is_anonymous_ovh());
+
+        let mut app = app_with_snapshot(&startup);
+        attach_live_agent(&mut app);
+
+        // /auth saves an openai key; the post-auth step runs.
+        std::fs::write(auth_path(home.path()), openai_auth("prompt")).unwrap();
+        assert!(
+            app.replace_agent_after_auth(None).await,
+            "the agent must be replaced from the saved config"
+        );
+        assert!(app.agent.is_some());
+
+        let (provider, _) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(
+            provider, "openai",
+            "later switches must use the provider /auth saved"
+        );
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn auth_restores_the_previous_snapshot_when_the_replacement_is_not_installed() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ollama = EnvVarGuard::unset("OLLAMA_API_KEY");
+        let (_server, mocks, base_url) = no_http_mocks().await;
+
+        let auth = openai_auth("deny");
+        let home = auth_home(&auth);
+        write_named_agent(home.path(), "local", &keyless_ollama_json(&base_url));
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+        let mut app = app_with_snapshot(&cfg);
+        attach_live_agent(&mut app);
+
+        // /auth saves a different model, but the agent this session runs
+        // cannot be replaced (a keyless agent is refused under deny).
+        std::fs::write(auth_path(home.path()), auth.replace("gpt-4o", "gpt-4.1")).unwrap();
+        assert!(
+            !app.replace_agent_after_auth(Some("local")).await,
+            "the keyless agent must not be installed under deny"
+        );
+        assert!(app.agent.is_some(), "the live agent is kept");
+
+        // The snapshot is back to what the session started with.
+        let (_, model) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(
+            model, "gpt-4o",
+            "a replacement that was not installed leaves the snapshot unchanged"
+        );
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn deny_session_uses_the_provider_auth_changed_and_stays_deny() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ollama = EnvVarGuard::unset("OLLAMA_API_KEY");
+        let (_server, mocks, base_url) = no_http_mocks().await;
+
+        let auth = openai_auth("deny");
+        let home = auth_home(&auth);
+        write_named_agent(home.path(), "local", &keyless_ollama_json(&base_url));
+        write_named_agent(home.path(), "inherit", inheriting_agent_json());
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+
+        let mut app = app_with_snapshot(&cfg);
+        attach_live_agent(&mut app);
+
+        // /auth changes the model and keeps `deny`.
+        std::fs::write(auth_path(home.path()), auth.replace("gpt-4o", "gpt-4.1")).unwrap();
+        assert!(app
+            .session_options
+            .refresh_startup_primary_from_disk()
+            .is_some());
+        let (provider, model) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!((provider.as_str(), model.as_str()), ("openai", "gpt-4.1"));
+
+        // /auth rewrites the file without the setting: `deny` is carried over.
+        let without_setting = r#"{
+            "providers": [{
+                "provider": "openai",
+                "env_vars": {"OPENAI_API_KEY": "k2"},
+                "model": "gpt-4.1-mini",
+                "tool_method": "FunctionCall"
+            }],
+            "selected_provider": 0
+        }"#;
+        std::fs::write(auth_path(home.path()), without_setting).unwrap();
+        assert!(app
+            .session_options
+            .refresh_startup_primary_from_disk()
+            .is_some());
+        let (_, model) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(model, "gpt-4.1-mini", "the saved provider is used");
+        assert_refused_under_deny(&app, &["local", "inherit"], "after /auth");
+
+        // A config that selects anonymous OVH under deny is not adopted.
+        let anon = r#"{
+            "providers": [{
+                "provider": "ovhcloud",
+                "env_vars": {},
+                "model": "qwen3-32b",
+                "tool_method": "FunctionCall"
+            }],
+            "selected_provider": 0,
+            "anonymous_fallback": "deny"
+        }"#;
+        std::fs::write(auth_path(home.path()), anon).unwrap();
+        assert!(app
+            .session_options
+            .refresh_startup_primary_from_disk()
+            .is_none());
+        let (provider, model) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(
+            (provider.as_str(), model.as_str()),
+            ("openai", "gpt-4.1-mini")
+        );
+
+        let replaced = app.swap_agent(None).await.unwrap();
+        assert!(replaced);
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn deny_session_adopts_a_different_provider_from_auth_and_stays_deny() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ollama = EnvVarGuard::unset("OLLAMA_API_KEY");
+        let (_server, _mocks, base_url) = no_http_mocks().await;
+
+        let auth = openai_auth("deny");
+        let home = auth_home(&auth);
+        write_named_agent(home.path(), "local", &keyless_ollama_json(&base_url));
+        write_named_agent(home.path(), "inherit", inheriting_agent_json());
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+        let mut app = app_with_snapshot(&cfg);
+
+        // /auth rewrites the file to an anthropic provider without the
+        // `anonymous_fallback` setting.
+        std::fs::write(
+            auth_path(home.path()),
+            r#"{
+                "providers": [{
+                    "provider": "anthropic",
+                    "env_vars": {"ANTHROPIC_API_KEY": "file-k"},
+                    "model": "claude-sonnet-4-20250514",
+                    "tool_method": "FunctionCall"
+                }],
+                "selected_provider": 0
+            }"#,
+        )
+        .unwrap();
+        assert!(app
+            .session_options
+            .refresh_startup_primary_from_disk()
+            .is_some());
+
+        let (provider, _) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(provider, "anthropic", "the provider /auth saved is adopted");
+        assert_refused_under_deny(&app, &["local", "inherit"], "after switching to anthropic");
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_unreadable_auth_file_after_auth_keeps_the_startup_snapshot() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+
+        let auth = openai_auth("deny");
+        let home = auth_home(&auth);
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+        let mut app = app_with_snapshot(&cfg);
+
+        std::fs::remove_file(auth_path(home.path())).unwrap();
+        assert!(app
+            .session_options
+            .refresh_startup_primary_from_disk()
+            .is_none());
+        let (_, model) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(model, "gpt-4o", "a missing file keeps the snapshot");
+
+        std::fs::write(auth_path(home.path()), "{ this is not json").unwrap();
+        assert!(app
+            .session_options
+            .refresh_startup_primary_from_disk()
+            .is_none());
+        let (_, model) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(model, "gpt-4o", "an unreadable file keeps the snapshot");
     }
 
     #[tokio::test]
