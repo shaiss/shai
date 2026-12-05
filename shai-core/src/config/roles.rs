@@ -38,7 +38,8 @@
 //! another model for it.
 
 use super::anonymous_fallback::{
-    deny_message, env_anonymous_fallback, resolve_anonymous_fallback, AnonymousFallbackMode,
+    deny_message, env_anonymous_fallback, evaluate_anonymous_fallback_gate,
+    resolve_anonymous_fallback, AnonymousFallbackMode, FallbackGate, FallbackInteraction,
     FallbackSituation,
 };
 use super::config::{ProviderConfig, ShaiConfig};
@@ -629,13 +630,15 @@ impl ShaiConfig {
         }
     }
 
-    /// Enforce `anonymous_fallback` policy for an explicit provider (e.g. from
-    /// a named agent config). Invalid policies always refuse; `deny` refuses
-    /// when the provider resolves to anonymous OVH; a broken auth config also
-    /// refuses anonymous OVH instead of failing open.
-    pub fn enforce_provider_anonymous_fallback(
-        provider: &str,
-        env_vars: &std::collections::HashMap<String, String>,
+    /// Enforce `anonymous_fallback` for a named agent's own-file situation.
+    ///
+    /// Invalid policies always refuse. Under `deny`, only a configured
+    /// (keyed) agent proceeds; a keyless or inherited agent is refused as
+    /// missing config, and anonymous OVH is refused as anonymous OVH. Prompt
+    /// mode is unchanged. A broken auth config still refuses anonymous OVH
+    /// instead of failing open.
+    pub fn enforce_fallback_situation(
+        situation: FallbackSituation,
         primary: Result<&ShaiConfig, &PrimaryConfigError>,
     ) -> Result<(), PrimaryConfigError> {
         let env_setting = env_anonymous_fallback();
@@ -647,19 +650,40 @@ impl ShaiConfig {
         if let Some(message) = resolution.invalid {
             return Err(PrimaryConfigError::Other(message));
         }
-        if Self::provider_is_anonymous_ovh(provider, env_vars) {
+        if situation == FallbackSituation::AnonymousOvh {
             if let Err(err) = primary {
                 if !matches!(err, PrimaryConfigError::Missing) {
                     return Err(err.clone());
                 }
             }
-            if resolution.mode == AnonymousFallbackMode::Deny {
-                return Err(PrimaryConfigError::Other(deny_message(
-                    FallbackSituation::AnonymousOvh,
-                )));
-            }
         }
-        Ok(())
+        match evaluate_anonymous_fallback_gate(
+            resolution,
+            situation,
+            FallbackInteraction::NonInteractive,
+        ) {
+            FallbackGate::Refuse { message, .. } => Err(PrimaryConfigError::Other(message)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Enforce `anonymous_fallback` policy for an explicit provider (e.g. from
+    /// a named agent config). Classification uses only the agent's own
+    /// `env_vars`, never process-environment keys, matching
+    /// [`crate::config::agent::AgentConfig::own_resolved_auth`].
+    pub fn enforce_provider_anonymous_fallback(
+        provider: &str,
+        env_vars: &std::collections::HashMap<String, String>,
+        primary: Result<&ShaiConfig, &PrimaryConfigError>,
+    ) -> Result<(), PrimaryConfigError> {
+        let situation = if crate::config::config::provider_env_has_own_api_key(provider, env_vars) {
+            FallbackSituation::Configured
+        } else if provider == "ovhcloud" {
+            FallbackSituation::AnonymousOvh
+        } else {
+            FallbackSituation::MissingConfig
+        };
+        Self::enforce_fallback_situation(situation, primary)
     }
 
     /// [`ShaiConfig::primary`] from an already-attempted load, reading the

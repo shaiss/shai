@@ -1,3 +1,4 @@
+use super::anonymous_fallback::FallbackSituation;
 use super::config::ShaiConfig;
 use crate::tools::mcp::McpConfig;
 use crate::tools::BashToolConfig;
@@ -242,7 +243,8 @@ fn default_llm_provider() -> AgentProviderConfig {
 
 /// Fill in `llm_provider` from the auth config when the agent file omits it,
 /// and enforce `anonymous_fallback` against both omitted and explicit
-/// providers (refusing keyless `ovhcloud` under `deny` or an invalid policy).
+/// providers. Under `deny`, this is the same own-key check
+/// [`deny_situation_for_agent`] uses at session start.
 pub(crate) fn agent_config_from_value(
     mut value: serde_json::Value,
     primary: Result<ShaiConfig, crate::config::roles::PrimaryConfigError>,
@@ -253,6 +255,10 @@ pub(crate) fn agent_config_from_value(
     }
     let has_explicit_provider = value.get("llm_provider").is_some();
     if !has_explicit_provider {
+        ShaiConfig::enforce_fallback_situation(
+            NamedAgentOwnAuth::InheritsPrimary.fallback_situation(),
+            primary.as_ref(),
+        )?;
         let config = ShaiConfig::primary_from(Ok(primary?))?;
         value["llm_provider"] = serde_json::to_value(llm_provider_from_config(&config))?;
         return Ok(serde_json::from_value(value)?);
@@ -332,6 +338,54 @@ pub enum NamedAgentOwnAuth {
     AnonymousOvh,
     /// The file names a non-OVH provider and has no own `*_API_KEY`.
     Keyless,
+}
+
+impl NamedAgentOwnAuth {
+    /// Classify credentials from the agent file itself.
+    ///
+    /// `explicit` is `None` when the file omits `llm_provider`. Process
+    /// environment keys and the primary auth config are not consulted.
+    pub fn from_own_file(
+        explicit: Option<(&str, &std::collections::HashMap<String, String>)>,
+    ) -> Self {
+        let Some((name, env_vars)) = explicit else {
+            return Self::InheritsPrimary;
+        };
+        if crate::config::config::provider_env_has_own_api_key(name, env_vars) {
+            Self::Keyed
+        } else if name == "ovhcloud" {
+            Self::AnonymousOvh
+        } else {
+            Self::Keyless
+        }
+    }
+
+    /// The fallback situation `prepare_session` uses for this classification
+    /// under deny.
+    pub fn fallback_situation(self) -> FallbackSituation {
+        match self {
+            Self::Keyed => FallbackSituation::Configured,
+            Self::AnonymousOvh => FallbackSituation::AnonymousOvh,
+            Self::Keyless | Self::InheritsPrimary => FallbackSituation::MissingConfig,
+        }
+    }
+}
+
+/// Classify a named agent under deny using only that agent's own file.
+/// Environment keys and the primary/starter config's keys are ignored.
+/// Without a named agent this falls back to the primary snapshot.
+pub fn deny_situation_for_agent(
+    loaded: Option<&ShaiConfig>,
+    agent_name: Option<&str>,
+) -> FallbackSituation {
+    if let Some(name) = agent_name {
+        return AgentConfig::own_resolved_auth(name).fallback_situation();
+    }
+    match loaded {
+        Some(config) if config.selected_is_anonymous_ovh() => FallbackSituation::AnonymousOvh,
+        Some(_) => FallbackSituation::Configured,
+        None => FallbackSituation::MissingConfig,
+    }
 }
 
 impl AgentConfig {
@@ -517,7 +571,7 @@ impl AgentConfig {
     /// consult the process environment or the primary auth config.
     pub fn own_resolved_auth(agent_name: &str) -> NamedAgentOwnAuth {
         let Some(provider) = Self::explicit_llm_provider(agent_name) else {
-            return NamedAgentOwnAuth::InheritsPrimary;
+            return NamedAgentOwnAuth::from_own_file(None);
         };
         let name = provider
             .get("provider")
@@ -532,14 +586,7 @@ impl AgentConfig {
         // Keyed. `provider_is_anonymous_ovh` cannot be used for this branch
         // because it merges the process environment; the ovhcloud name check
         // is the same first clause that function uses.
-        let has_own_key = crate::config::config::provider_env_has_own_api_key(name, &env_vars);
-        if has_own_key {
-            NamedAgentOwnAuth::Keyed
-        } else if name == "ovhcloud" {
-            NamedAgentOwnAuth::AnonymousOvh
-        } else {
-            NamedAgentOwnAuth::Keyless
-        }
+        NamedAgentOwnAuth::from_own_file(Some((name, &env_vars)))
     }
 
     /// Check if an agent config exists
@@ -1029,6 +1076,75 @@ mod broken_config_fallback_tests {
         match prev_fb {
             Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
             None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+        }
+    }
+
+    #[test]
+    fn from_bytes_refuses_a_keyless_ollama_agent_under_deny() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let prev_fb = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        let prev_key = std::env::var_os("OLLAMA_API_KEY");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+        std::env::set_var("OLLAMA_API_KEY", "env-k");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai_dir = dir.path().join("shai");
+        let agents_dir = shai_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        std::fs::write(
+            shai_dir.join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+        )
+        .unwrap();
+
+        let keyless = r#"{"name":"local","description":"x","llm_provider":{"provider":"ollama","env_vars":{"OLLAMA_BASE_URL":"http://127.0.0.1:9/v1"},"model":"llama3","tool_method":"FunctionCall"}}"#;
+        let inherit = r#"{"name":"helper","description":"no provider"}"#;
+        let keyed = r#"{"name":"keyed","description":"x","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#;
+        let keyless_path = agents_dir.join("local.config.json");
+        let inherit_path = agents_dir.join("helper.config.json");
+        let keyed_path = agents_dir.join("keyed.config.json");
+        std::fs::write(&keyless_path, keyless).unwrap();
+        std::fs::write(&inherit_path, inherit).unwrap();
+        std::fs::write(&keyed_path, keyed).unwrap();
+
+        let err = AgentConfig::from_bytes(keyless.as_bytes(), &keyless_path, None)
+            .map(|_| ())
+            .expect_err("from_bytes must refuse keyless ollama under deny");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "got {err}"
+        );
+        let err = AgentConfig::from_bytes(inherit.as_bytes(), &inherit_path, None)
+            .map(|_| ())
+            .expect_err("from_bytes must refuse an inherited provider under deny");
+        assert!(
+            err.to_string().contains("Anonymous fallback is disabled"),
+            "got {err}"
+        );
+        AgentConfig::from_bytes(keyed.as_bytes(), &keyed_path, None)
+            .expect("keyed agent must still load under deny");
+
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+        // Prompt mode still loads a keyless ollama agent.
+        std::fs::write(
+            shai_dir.join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"prompt"}"#,
+        )
+        .unwrap();
+        AgentConfig::from_bytes(keyless.as_bytes(), &keyless_path, None)
+            .expect("prompt mode must still load a keyless ollama agent");
+
+        match prev_fb {
+            Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
+            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+        }
+        match prev_key {
+            Some(v) => std::env::set_var("OLLAMA_API_KEY", v),
+            None => std::env::remove_var("OLLAMA_API_KEY"),
         }
     }
 }

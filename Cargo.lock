@@ -3600,6 +3600,7 @@ dependencies = [
  "futures 0.3.31",
  "jwalk",
  "libc",
+ "mockito",
  "openai_dive",
  "rand 0.9.1",
  "ratatui",

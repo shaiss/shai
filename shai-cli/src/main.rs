@@ -17,7 +17,7 @@ use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
 use ringbuffer::RingBuffer;
 use shai_core::agent::builder::AgentBuilder;
 use shai_core::agent::LoggingConfig;
-use shai_core::config::agent::{AgentConfig, NamedAgentOwnAuth};
+use shai_core::config::agent::{deny_situation_for_agent, AgentConfig, NamedAgentOwnAuth};
 use shai_core::config::anonymous_fallback::{
     confirm_anonymous_fallback, env_anonymous_fallback, evaluate_anonymous_fallback_gate,
     resolve_anonymous_fallback, AnonymousFallbackMode, FallbackGate, FallbackInteraction,
@@ -673,25 +673,6 @@ fn interactive_session_interaction() -> FallbackInteraction {
     } else {
         FallbackInteraction::NonInteractive
     }
-}
-
-/// Classify a named agent under deny using only that agent's own file.
-/// Environment keys and the primary/starter config's keys are ignored.
-/// Without a named agent this falls back to the primary snapshot.
-fn deny_situation_for_agent(
-    loaded: Option<&ShaiConfig>,
-    agent_name: Option<&str>,
-) -> FallbackSituation {
-    if let Some(name) = agent_name {
-        return match AgentConfig::own_resolved_auth(name) {
-            NamedAgentOwnAuth::Keyed => FallbackSituation::Configured,
-            NamedAgentOwnAuth::AnonymousOvh => FallbackSituation::AnonymousOvh,
-            NamedAgentOwnAuth::Keyless | NamedAgentOwnAuth::InheritsPrimary => {
-                FallbackSituation::MissingConfig
-            }
-        };
-    }
-    fallback_situation(loaded, None)
 }
 
 fn fallback_situation(loaded: Option<&ShaiConfig>, agent_name: Option<&str>) -> FallbackSituation {

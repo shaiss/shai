@@ -1666,6 +1666,284 @@ pub(crate) mod tests {
         }
     }
 
+    fn openai_auth(fallback: &str) -> String {
+        format!(
+            r#"{{
+                "providers": [{{
+                    "provider": "openai",
+                    "env_vars": {{"OPENAI_API_KEY": "k"}},
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }}],
+                "selected_provider": 0,
+                "anonymous_fallback": "{fallback}"
+            }}"#
+        )
+    }
+
+    fn keyless_ollama_json(base_url: &str) -> String {
+        format!(
+            r#"{{
+                "name": "local",
+                "description": "keyless ollama",
+                "llm_provider": {{
+                    "provider": "ollama",
+                    "env_vars": {{"OLLAMA_BASE_URL": "{base_url}"}},
+                    "model": "llama3",
+                    "tool_method": "FunctionCall"
+                }}
+            }}"#
+        )
+    }
+
+    fn keyed_openai_agent_json() -> &'static str {
+        r#"{
+            "name": "reviewer",
+            "description": "keyed openai",
+            "llm_provider": {
+                "provider": "openai",
+                "env_vars": {"OPENAI_API_KEY": "file-k"},
+                "model": "gpt-4o",
+                "tool_method": "FunctionCall"
+            }
+        }"#
+    }
+
+    fn write_named_agent(home: &std::path::Path, name: &str, json: &str) {
+        let agents = home.join("shai").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join(format!("{name}.config.json")), json).unwrap();
+    }
+
+    async fn no_http_mocks() -> (mockito::ServerGuard, Vec<mockito::Mock>, String) {
+        let mut server = mockito::Server::new_async().await;
+        let mut guards = Vec::new();
+        for method in ["GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "PATCH"] {
+            guards.push(
+                server
+                    .mock(method, mockito::Matcher::Any)
+                    .expect(0)
+                    .create_async()
+                    .await,
+            );
+        }
+        let base_url = format!("{}/v1", server.url());
+        (server, guards, base_url)
+    }
+
+    async fn assert_no_http(guards: Vec<mockito::Mock>) {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        for guard in guards {
+            guard.assert_async().await;
+        }
+    }
+
+    async fn terminate_live_agent(app: &mut App<'_>) {
+        if let Some(agent) = app.agent.take() {
+            let _ = agent.controller.terminate().await;
+            let _ = agent.handle.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn tui_agent_swap_refuses_keyless_ollama_under_deny_and_keeps_the_live_agent() {
+        use super::super::agent_picker::{AgentPicker, AgentPickerAction};
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ollama = EnvVarGuard::unset("OLLAMA_API_KEY");
+        let (_server, mocks, base_url) = no_http_mocks().await;
+
+        let home = auth_home(&openai_auth("deny"));
+        write_named_agent(home.path(), "local", &keyless_ollama_json(&base_url));
+        let _home = ConfigHomeGuard::set(home.path());
+
+        let mut picker = AgentPicker::new(App::new().status_bar.palette());
+        let picked = picker.handle_key_event(KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        assert!(
+            !matches!(picked, Some(AgentPickerAction::Selected(ref n)) if n == "local"),
+            "agent picker must not offer a keyless ollama agent under deny"
+        );
+
+        let mut app = App::new();
+        attach_live_agent(&mut app);
+        let load_err = match App::load_prepared(Some("local")) {
+            Err(err) => err,
+            Ok(_) => panic!("load_prepared must refuse keyless ollama under deny"),
+        };
+        assert!(
+            load_err
+                .to_string()
+                .contains("Anonymous fallback is disabled"),
+            "load_prepared must report the deny-policy error, got {load_err}"
+        );
+        let replaced = app.swap_agent(Some("local")).await.unwrap();
+        assert!(
+            !replaced,
+            "swap_agent must refuse keyless ollama under deny"
+        );
+        assert!(app.agent.is_some(), "live agent must stay active");
+        assert!(
+            app.session_notices
+                .iter()
+                .any(|notice| notice.contains("Anonymous fallback is disabled")),
+            "swap_agent must surface the deny-policy error, notices={:?}",
+            app.session_notices
+        );
+
+        let local_cfg: shai_core::config::agent::AgentConfig =
+            serde_json::from_str(&keyless_ollama_json(&base_url)).unwrap();
+        let built = app
+            .build_agent(PreparedAgent::Named {
+                name: "local".to_string(),
+                config: local_cfg,
+            })
+            .await;
+        let built_err = match built {
+            Err(err) => err,
+            Ok(_) => panic!("build_agent must refuse keyless ollama under deny"),
+        };
+        assert!(
+            built_err
+                .to_string()
+                .contains("Anonymous fallback is disabled"),
+            "build_agent must report the deny-policy error, got {built_err}"
+        );
+
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn tui_agent_swap_refuses_keyless_ollama_when_deny_is_set_after_startup() {
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ollama = EnvVarGuard::unset("OLLAMA_API_KEY");
+        let (_server, mocks, base_url) = no_http_mocks().await;
+
+        let home = auth_home(&openai_auth("prompt"));
+        write_named_agent(home.path(), "local", &keyless_ollama_json(&base_url));
+        let _home = ConfigHomeGuard::set(home.path());
+
+        let mut app = App::new();
+        attach_live_agent(&mut app);
+        let _deny = EnvVarGuard::set(
+            "SHAI_ANONYMOUS_FALLBACK",
+            Some(std::ffi::OsStr::new("deny")),
+        );
+        let replaced = app.swap_agent(Some("local")).await.unwrap();
+        assert!(
+            !replaced,
+            "swap_agent must refuse keyless ollama after deny is set"
+        );
+        assert!(app.agent.is_some(), "live agent must stay active");
+        assert!(
+            app.session_notices
+                .iter()
+                .any(|notice| notice.contains("Anonymous fallback is disabled")),
+            "notices={:?}",
+            app.session_notices
+        );
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn tui_agent_swap_refuses_keyless_ollama_when_the_env_key_is_removed_after_startup() {
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let (_server, mocks, base_url) = no_http_mocks().await;
+
+        let home = auth_home(&openai_auth("deny"));
+        write_named_agent(home.path(), "local", &keyless_ollama_json(&base_url));
+        let _home = ConfigHomeGuard::set(home.path());
+        let _ollama = EnvVarGuard::set("OLLAMA_API_KEY", Some(std::ffi::OsStr::new("env-k")));
+
+        let mut app = App::new();
+        attach_live_agent(&mut app);
+        // An env key must not allow the swap under deny, even before it is
+        // removed.
+        let replaced = app.swap_agent(Some("local")).await.unwrap();
+        assert!(
+            !replaced,
+            "swap_agent must refuse keyless ollama under deny even with an env key"
+        );
+        drop(_ollama);
+        let _cleared = EnvVarGuard::unset("OLLAMA_API_KEY");
+        app.session_notices.clear();
+        let replaced = app.swap_agent(Some("local")).await.unwrap();
+        assert!(
+            !replaced,
+            "swap_agent must refuse keyless ollama after the env key is removed"
+        );
+        assert!(app.agent.is_some(), "live agent must stay active");
+        assert!(
+            app.session_notices
+                .iter()
+                .any(|notice| notice.contains("Anonymous fallback is disabled")),
+            "notices={:?}",
+            app.session_notices
+        );
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn tui_agent_swap_allows_a_keyed_named_agent_under_deny() {
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let (_server, mocks, base_url) = no_http_mocks().await;
+
+        let home = auth_home(&openai_auth("deny"));
+        write_named_agent(home.path(), "reviewer", keyed_openai_agent_json());
+        // A keyless ollama entry is present only so a mistaken swap or
+        // client build would hit the mock server.
+        write_named_agent(home.path(), "local", &keyless_ollama_json(&base_url));
+        let _home = ConfigHomeGuard::set(home.path());
+
+        let mut app = App::new();
+        attach_live_agent(&mut app);
+        let replaced = app.swap_agent(Some("reviewer")).await.unwrap();
+        assert!(replaced, "keyed named agent must swap under deny");
+        assert!(app.agent.is_some(), "replacement agent must be installed");
+        assert!(
+            app.session_notices
+                .iter()
+                .all(|notice| !notice.contains("Anonymous fallback is disabled")),
+            "notices={:?}",
+            app.session_notices
+        );
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn tui_agent_swap_allows_keyless_ollama_under_prompt() {
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ollama = EnvVarGuard::unset("OLLAMA_API_KEY");
+        let (_server, mocks, base_url) = no_http_mocks().await;
+
+        let home = auth_home(&openai_auth("prompt"));
+        write_named_agent(home.path(), "local", &keyless_ollama_json(&base_url));
+        let _home = ConfigHomeGuard::set(home.path());
+
+        let mut app = App::new();
+        attach_live_agent(&mut app);
+        let replaced = app.swap_agent(Some("local")).await.unwrap();
+        assert!(
+            replaced,
+            "prompt mode must still allow a keyless ollama swap"
+        );
+        assert!(app.agent.is_some(), "replacement agent must be installed");
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
     #[tokio::test]
     async fn advisor_notices_buffered_during_a_successful_replacement_are_shown() {
         let home = broken_auth_home(
