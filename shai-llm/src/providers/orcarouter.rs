@@ -26,7 +26,8 @@ pub(crate) fn is_free_model_id(id: &str) -> bool {
 
 /// True when catalog pricing lists a prompt (input) price of zero.
 ///
-/// Missing or unparsable prompt prices are not treated as free.
+/// Missing, null, boolean, or otherwise unparsable prompt prices are
+/// not treated as free.
 pub(crate) fn is_zero_prompt_price(prompt: Option<&serde_json::Value>) -> bool {
     let Some(value) = prompt else {
         return false;
@@ -37,6 +38,7 @@ pub(crate) fn is_zero_prompt_price(prompt: Option<&serde_json::Value>) -> bool {
             let text = text.trim();
             !text.is_empty() && text.parse::<f64>().is_ok_and(|f| f == 0.0)
         }
+        serde_json::Value::Null | serde_json::Value::Bool(_) => false,
         _ => false,
     }
 }
@@ -52,8 +54,11 @@ pub(crate) fn is_orcarouter_router_alias(id: &str) -> bool {
 }
 
 /// OrcaRouter `/models` payload. Pricing is optional so a plain
-/// OpenAI-shaped list still parses; a `pricing.prompt` of zero marks
-/// the model as free.
+/// OpenAI-shaped list still parses. A `pricing.prompt` of zero marks
+/// a concrete model as free. Router aliases keep a listed zero
+/// prompt price because they have no fixed per-token rate of their
+/// own, so they stay in the list and remain selectable; the free
+/// router is still dropped by id.
 #[derive(Debug, Deserialize)]
 struct OrcaRouterModelsResponse {
     #[serde(default = "list_object")]
@@ -96,7 +101,8 @@ struct OrcaRouterPricing {
 impl OrcaRouterCatalogModel {
     fn is_free(&self) -> bool {
         is_free_model_id(&self.id)
-            || is_zero_prompt_price(self.pricing.as_ref().and_then(|p| p.prompt.as_ref()))
+            || (is_zero_prompt_price(self.pricing.as_ref().and_then(|p| p.prompt.as_ref()))
+                && !is_orcarouter_router_alias(&self.id))
     }
 
     fn into_openai_model(self) -> Model {
@@ -342,6 +348,9 @@ mod tests {
         assert!(!is_zero_prompt_price(Some(&serde_json::Value::String(
             "free".into()
         ))));
+        assert!(!is_zero_prompt_price(Some(&serde_json::Value::Null)));
+        assert!(!is_zero_prompt_price(Some(&serde_json::json!(false))));
+        assert!(!is_zero_prompt_price(Some(&serde_json::json!(true))));
     }
 
     #[test]
@@ -404,6 +413,68 @@ mod tests {
                 "google/gemini-2.5-flash"
             ]
         );
+    }
+
+    #[test]
+    fn exclude_free_models_keeps_zero_priced_router_aliases() {
+        let mut models = catalog(&[
+            "orcarouter/free",
+            "orcarouter/auto",
+            "orcarouter/fusion",
+            "orcarouter/fusion-flash",
+            "orcarouter/fusion-mini",
+            "openai/gpt-4o-mini:free",
+            "openai/gpt-4o-mini",
+            "anthropic/claude-sonnet-4.6",
+        ]);
+        // Aliases often list a $0 prompt price because they have no fixed
+        // per-token rate; that must not hide them from the picker.
+        for model in models
+            .data
+            .iter_mut()
+            .filter(|model| is_orcarouter_router_alias(&model.id))
+        {
+            model.pricing = Some(OrcaRouterPricing {
+                prompt: Some(serde_json::json!(0)),
+            });
+        }
+        // A concrete zero-priced model is still free and must be dropped.
+        let zero_priced = models
+            .data
+            .iter_mut()
+            .find(|model| model.id == "openai/gpt-4o-mini")
+            .expect("concrete model");
+        zero_priced.pricing = Some(OrcaRouterPricing {
+            prompt: Some(serde_json::json!("0")),
+        });
+        let filtered = exclude_free_models(models);
+        assert_eq!(
+            ids_of(&filtered),
+            [
+                "orcarouter/auto",
+                "orcarouter/fusion",
+                "orcarouter/fusion-flash",
+                "orcarouter/fusion-mini",
+                "anthropic/claude-sonnet-4.6",
+            ]
+        );
+        let default = first_concrete_paid_model(&filtered).expect("concrete paid default");
+        assert_eq!(default, "anthropic/claude-sonnet-4.6");
+        assert!(!is_orcarouter_router_alias(&default));
+        assert!(!is_free_model_id(&default));
+    }
+
+    #[test]
+    fn first_concrete_paid_model_errors_when_only_zero_priced_aliases_remain() {
+        let mut models = catalog(&["orcarouter/auto", "orcarouter/fusion", "orcarouter/free"]);
+        for model in &mut models.data {
+            model.pricing = Some(OrcaRouterPricing {
+                prompt: Some(serde_json::json!(0)),
+            });
+        }
+        let filtered = exclude_free_models(models);
+        assert_eq!(ids_of(&filtered), ["orcarouter/auto", "orcarouter/fusion"]);
+        assert!(first_concrete_paid_model(&filtered).is_none());
     }
 
     #[test]
@@ -511,6 +582,66 @@ mod tests {
         let default = provider.default_model().await.expect("default model");
         assert_eq!(default, "google/gemini-2.5-flash");
         assert!(!is_free_model_id(&default));
+    }
+
+    #[tokio::test]
+    async fn models_keeps_zero_priced_router_aliases_and_default_skips_them() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/models")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(models_body_priced(&[
+                ("orcarouter/free", Some("0")),
+                ("orcarouter/auto", Some("0")),
+                ("orcarouter/fusion", Some("0")),
+                ("openai/gpt-4o-mini:free", None),
+                ("openai/gpt-4o-mini", Some("0")),
+                ("anthropic/claude-sonnet-4.6", Some("0.000003")),
+            ]))
+            .create_async()
+            .await;
+
+        let provider = provider_against(&server).await;
+        let models = provider.models().await.expect("models");
+        assert_eq!(
+            ids_of(&models),
+            [
+                "orcarouter/auto",
+                "orcarouter/fusion",
+                "anthropic/claude-sonnet-4.6"
+            ]
+        );
+        let default = provider.default_model().await.expect("default model");
+        assert_eq!(default, "anthropic/claude-sonnet-4.6");
+        assert!(!is_orcarouter_router_alias(&default));
+        assert!(!is_free_model_id(&default));
+    }
+
+    #[tokio::test]
+    async fn default_model_errors_when_only_zero_priced_aliases_remain() {
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("GET", "/models")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(models_body_priced(&[
+                ("orcarouter/free", Some("0")),
+                ("orcarouter/auto", Some("0")),
+                ("orcarouter/fusion", Some("0")),
+            ]))
+            .create_async()
+            .await;
+
+        let provider = provider_against(&server).await;
+        let listed = provider.models().await.expect("models");
+        assert_eq!(ids_of(&listed), ["orcarouter/auto", "orcarouter/fusion"]);
+        let error = provider
+            .default_model()
+            .await
+            .expect_err("aliases must not become the default")
+            .to_string();
+        assert!(error.contains("no model available"), "{error}");
     }
 
     #[tokio::test]
