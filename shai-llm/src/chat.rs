@@ -178,7 +178,7 @@ pub struct NoHooks;
 impl JsonHooks for NoHooks {}
 
 /// Flexible chat client
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ChatClient {
     pub http_client: reqwest::Client,
     pub base_url: String,
@@ -186,6 +186,19 @@ pub struct ChatClient {
     pub headers: Option<HashMap<String, String>>,
     pub organization: Option<String>,
     pub project: Option<String>,
+}
+
+impl std::fmt::Debug for ChatClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatClient")
+            .field("http_client", &self.http_client)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"***")
+            .field("headers", &self.headers)
+            .field("organization", &self.organization)
+            .field("project", &self.project)
+            .finish()
+    }
 }
 
 impl ChatClient {
@@ -811,5 +824,20 @@ mod tests {
         let mut json = serde_json::json!({"error": {"code": 401, "message": "invalid key"}});
         let err = normalize_finish_reasons(&mut json).unwrap_err();
         assert!(matches!(err, APIError::AuthenticationError(_)), "{:?}", err);
+    }
+
+    #[test]
+    fn debug_redacts_the_api_key() {
+        let client = ChatClient::new(
+            "super-secret-test-key".into(),
+            "https://example.invalid/v1".into(),
+        );
+        let rendered = format!("{client:?}");
+        assert!(!rendered.contains("super-secret-test-key"), "{rendered}");
+        assert!(rendered.contains("***"), "{rendered}");
+        assert!(
+            rendered.contains("https://example.invalid/v1"),
+            "{rendered}"
+        );
     }
 }
