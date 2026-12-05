@@ -645,7 +645,8 @@ fn apply_provisioned_snapshot_policy(
     let env_setting = env_anonymous_fallback();
     let resolution =
         resolve_anonymous_fallback(config.anonymous_fallback.as_deref(), env_setting.as_deref());
-    let situation = deny_situation_for_agent(Some(&config), agent_name);
+    let situation =
+        deny_situation_for_agent(Some(&config), agent_name).map_err(PrimaryConfigError::Other)?;
     match evaluate_anonymous_fallback_gate(
         resolution,
         situation,
@@ -727,7 +728,10 @@ async fn prepare_session(
     let deny_mode = resolution.mode == AnonymousFallbackMode::Deny;
     let allow_fallback_provision = resolution.mode == AnonymousFallbackMode::Prompt;
     let situation = if deny_mode {
-        deny_situation_for_agent(loaded.as_ref(), agent_name)
+        match deny_situation_for_agent(loaded.as_ref(), agent_name) {
+            Ok(situation) => situation,
+            Err(message) => return Err(PrimaryConfigError::Other(message).into()),
+        }
     } else {
         fallback_situation(loaded.as_ref(), agent_name)
     };

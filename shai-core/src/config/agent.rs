@@ -374,18 +374,21 @@ impl NamedAgentOwnAuth {
 /// Classify a named agent under deny using only that agent's own file.
 /// Environment keys and the primary/starter config's keys are ignored.
 /// Without a named agent this falls back to the primary snapshot.
+///
+/// An existing agent file that cannot be read or parsed is reported as an
+/// error, not as [`NamedAgentOwnAuth::InheritsPrimary`].
 pub fn deny_situation_for_agent(
     loaded: Option<&ShaiConfig>,
     agent_name: Option<&str>,
-) -> FallbackSituation {
+) -> Result<FallbackSituation, String> {
     if let Some(name) = agent_name {
-        return AgentConfig::own_resolved_auth(name).fallback_situation();
+        return Ok(AgentConfig::try_own_resolved_auth(name)?.fallback_situation());
     }
-    match loaded {
+    Ok(match loaded {
         Some(config) if config.selected_is_anonymous_ovh() => FallbackSituation::AnonymousOvh,
         Some(_) => FallbackSituation::Configured,
         None => FallbackSituation::MissingConfig,
-    }
+    })
 }
 
 impl AgentConfig {
@@ -569,9 +572,38 @@ impl AgentConfig {
     ///
     /// This looks only at the agent's `llm_provider.env_vars`. It does not
     /// consult the process environment or the primary auth config.
-    pub fn own_resolved_auth(agent_name: &str) -> NamedAgentOwnAuth {
-        let Some(provider) = Self::explicit_llm_provider(agent_name) else {
-            return NamedAgentOwnAuth::from_own_file(None);
+    ///
+    /// An existing file that cannot be read or parsed is an error. A missing
+    /// file, or a readable file that omits `llm_provider`, is
+    /// [`NamedAgentOwnAuth::InheritsPrimary`].
+    pub fn try_own_resolved_auth(agent_name: &str) -> Result<NamedAgentOwnAuth, String> {
+        let path = match Self::agent_config_path(agent_name) {
+            Ok(path) if path.exists() => path,
+            _ => match Self::legacy_agent_config_path(agent_name) {
+                Ok(path) if path.exists() => path,
+                _ => return Ok(NamedAgentOwnAuth::from_own_file(None)),
+            },
+        };
+        let bytes = std::fs::read(&path).map_err(|error| {
+            format!(
+                "the config file {} could not be loaded ({})",
+                path.display(),
+                crate::config::roles::describe_load_error(&error)
+            )
+        })?;
+        let stripped = StripComments::new(&bytes[..]);
+        let value: serde_json::Value = serde_json::from_reader(stripped).map_err(|error| {
+            format!(
+                "the config file {} could not be loaded ({})",
+                path.display(),
+                crate::config::roles::describe_load_error(&error)
+            )
+        })?;
+        if !value.is_object() {
+            return Err(unreadable_agent_config(Some(&path), json_kind(&value)));
+        }
+        let Some(provider) = value.get("llm_provider") else {
+            return Ok(NamedAgentOwnAuth::from_own_file(None));
         };
         let name = provider
             .get("provider")
@@ -586,7 +618,14 @@ impl AgentConfig {
         // Keyed. `provider_is_anonymous_ovh` cannot be used for this branch
         // because it merges the process environment; the ovhcloud name check
         // is the same first clause that function uses.
-        NamedAgentOwnAuth::from_own_file(Some((name, &env_vars)))
+        Ok(NamedAgentOwnAuth::from_own_file(Some((name, &env_vars))))
+    }
+
+    /// How a named agent's own file supplies credentials when the file is
+    /// readable or missing. Prefer [`Self::try_own_resolved_auth`] when an
+    /// unreadable file must be reported instead of classified.
+    pub fn own_resolved_auth(agent_name: &str) -> NamedAgentOwnAuth {
+        Self::try_own_resolved_auth(agent_name).unwrap_or(NamedAgentOwnAuth::InheritsPrimary)
     }
 
     /// Check if an agent config exists
@@ -1146,5 +1185,59 @@ mod broken_config_fallback_tests {
             Some(v) => std::env::set_var("OLLAMA_API_KEY", v),
             None => std::env::remove_var("OLLAMA_API_KEY"),
         }
+    }
+
+    #[test]
+    fn try_own_resolved_auth_reports_an_unreadable_agent_file() {
+        use super::{deny_situation_for_agent, NamedAgentOwnAuth};
+        use crate::config::anonymous_fallback::FallbackSituation;
+        use crate::config::config::ShaiConfig;
+
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai = dir.path().join("shai");
+        let agents = shai.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let primary: ShaiConfig = serde_json::from_str(
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            shai.join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+        )
+        .unwrap();
+
+        std::fs::write(agents.join("broken.config.json"), "{ this is not json").unwrap();
+        let err = AgentConfig::try_own_resolved_auth("broken")
+            .expect_err("an unreadable agent file must be reported");
+        assert!(
+            err.contains("could not be loaded") && err.contains("broken.config.json"),
+            "got {err}"
+        );
+        let sit = deny_situation_for_agent(Some(&primary), Some("broken"));
+        let sit_err = sit.expect_err("deny classification must not hide a broken agent file");
+        assert!(
+            sit_err.contains("could not be loaded") && sit_err.contains("broken.config.json"),
+            "got {sit_err}"
+        );
+        assert!(
+            !sit_err.contains("No config found"),
+            "must not report a missing primary, got {sit_err}"
+        );
+
+        assert_eq!(
+            AgentConfig::try_own_resolved_auth("missing").unwrap(),
+            NamedAgentOwnAuth::InheritsPrimary
+        );
+        assert_eq!(
+            deny_situation_for_agent(Some(&primary), Some("missing")).unwrap(),
+            FallbackSituation::MissingConfig
+        );
     }
 }

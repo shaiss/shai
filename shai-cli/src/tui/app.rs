@@ -175,9 +175,13 @@ impl App<'_> {
     }
 
     pub(crate) fn load_prepared(
+        &self,
         agent_name: Option<&str>,
     ) -> Result<PreparedAgent, Box<dyn std::error::Error>> {
-        Self::load_initial_prepared(agent_name, None)
+        // Mid-session switches use the same startup snapshot as first start,
+        // so a later missing auth file cannot replace a deny session with
+        // the built-in anonymous OVH default.
+        Self::load_initial_prepared(agent_name, self.session_options.startup_primary_ref())
     }
 
     /// Load the replacement, or tell the user why the live agent is kept.
@@ -185,7 +189,7 @@ impl App<'_> {
         &mut self,
         agent_name: Option<&str>,
     ) -> Option<PreparedAgent> {
-        match Self::load_prepared(agent_name) {
+        match self.load_prepared(agent_name) {
             Ok(prepared) => Some(prepared),
             Err(error) => {
                 self.session_notices
@@ -1615,7 +1619,7 @@ pub(crate) mod tests {
         // 2) TUI /agent swap (`load_prepared` -> `prepared_replacement` -> `swap_agent`, app.rs:150)
         // must refuse `anon` and keep the live agent.
         attach_live_agent(&mut app);
-        let load_err = match App::load_prepared(Some("anon")) {
+        let load_err = match app.load_prepared(Some("anon")) {
             Err(err) => err,
             Ok(_) => panic!("load_prepared must refuse explicit anonymous OVH under deny"),
         };
@@ -1690,6 +1694,21 @@ pub(crate) mod tests {
                     "provider": "ollama",
                     "env_vars": {{"OLLAMA_BASE_URL": "{base_url}"}},
                     "model": "llama3",
+                    "tool_method": "FunctionCall"
+                }}
+            }}"#
+        )
+    }
+
+    fn orcarouter_agent_json(env_vars: &str) -> String {
+        format!(
+            r#"{{
+                "name": "orca",
+                "description": "orcarouter agent",
+                "llm_provider": {{
+                    "provider": "orcarouter",
+                    "env_vars": {{{env_vars}}},
+                    "model": "openai/gpt-4o-mini",
                     "tool_method": "FunctionCall"
                 }}
             }}"#
@@ -1771,7 +1790,7 @@ pub(crate) mod tests {
 
         let mut app = App::new();
         attach_live_agent(&mut app);
-        let load_err = match App::load_prepared(Some("local")) {
+        let load_err = match app.load_prepared(Some("local")) {
             Err(err) => err,
             Ok(_) => panic!("load_prepared must refuse keyless ollama under deny"),
         };
@@ -1940,6 +1959,142 @@ pub(crate) mod tests {
             "prompt mode must still allow a keyless ollama swap"
         );
         assert!(app.agent.is_some(), "replacement agent must be installed");
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn tui_agent_swap_to_primary_keeps_the_startup_deny_snapshot_when_the_auth_file_is_gone()
+    {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let (_server, mocks, _base_url) = no_http_mocks().await;
+
+        let auth = openai_auth("deny");
+        let home = auth_home(&auth);
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+
+        let mut app = App::new();
+        app.session_options =
+            SessionOptions::resolve_from_loaded(None, false, Ok(&cfg), Ok(cfg.clone()))
+                .expect("keyed deny snapshot must resolve");
+        attach_live_agent(&mut app);
+
+        std::fs::remove_file(home.path().join("shai").join("auth.config.json")).unwrap();
+
+        match app
+            .load_prepared(None)
+            .expect("primary swap must reuse the startup snapshot")
+        {
+            PreparedAgent::Primary(loaded) => {
+                let selected = loaded
+                    .get_selected_provider()
+                    .expect("startup snapshot must keep a selected provider");
+                assert_eq!(
+                    selected.provider, "openai",
+                    "a missing auth file must not replace the deny snapshot with anonymous OVH"
+                );
+                assert!(
+                    !loaded.selected_is_anonymous_ovh(),
+                    "startup snapshot must stay non-anonymous"
+                );
+            }
+            PreparedAgent::Named { name, .. } => {
+                panic!("expected the startup primary, got named agent {name}")
+            }
+        }
+
+        let replaced = app.swap_agent(None).await.unwrap();
+        assert!(replaced, "switch back to the startup primary must succeed");
+        assert!(app.agent.is_some(), "replacement agent must be installed");
+        assert!(
+            app.session_notices
+                .iter()
+                .all(|notice| !notice.contains("Anonymous fallback is disabled")),
+            "notices={:?}",
+            app.session_notices
+        );
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn tui_agent_swap_refuses_keyless_orcarouter_under_deny_even_with_an_env_key() {
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _orca = EnvVarGuard::set("ORCAROUTER_API_KEY", Some(std::ffi::OsStr::new("env-k")));
+        let (_server, mocks, _base_url) = no_http_mocks().await;
+
+        let home = auth_home(&openai_auth("deny"));
+        let _home = ConfigHomeGuard::set(home.path());
+
+        for (label, env_vars) in [
+            ("no key", ""),
+            ("blank key", r#""ORCAROUTER_API_KEY": """#),
+            ("whitespace-only key", r#""ORCAROUTER_API_KEY": "  ""#),
+            ("wrong-name key", r#""OPENAI_API_KEY": "file-k""#),
+        ] {
+            write_named_agent(home.path(), "orca", &orcarouter_agent_json(env_vars));
+            let mut app = App::new();
+            attach_live_agent(&mut app);
+            let load_err = match app.load_prepared(Some("orca")) {
+                Err(err) => err,
+                Ok(_) => panic!("load_prepared must refuse {label} orcarouter under deny"),
+            };
+            assert!(
+                load_err
+                    .to_string()
+                    .contains("Anonymous fallback is disabled"),
+                "{label}: load_prepared must report the deny-policy error, got {load_err}"
+            );
+            let replaced = app.swap_agent(Some("orca")).await.unwrap();
+            assert!(
+                !replaced,
+                "swap_agent must refuse {label} orcarouter under deny even with ORCAROUTER_API_KEY in the env"
+            );
+            assert!(app.agent.is_some(), "{label}: live agent must stay active");
+            assert!(
+                app.session_notices
+                    .iter()
+                    .any(|notice| notice.contains("Anonymous fallback is disabled")),
+                "{label}: notices={:?}",
+                app.session_notices
+            );
+            terminate_live_agent(&mut app).await;
+        }
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn tui_agent_swap_allows_a_keyed_orcarouter_agent_under_deny() {
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _orca = EnvVarGuard::unset("ORCAROUTER_API_KEY");
+        let (_server, mocks, _base_url) = no_http_mocks().await;
+
+        let home = auth_home(&openai_auth("deny"));
+        write_named_agent(
+            home.path(),
+            "orca",
+            &orcarouter_agent_json(r#""ORCAROUTER_API_KEY": "file-k""#),
+        );
+        let _home = ConfigHomeGuard::set(home.path());
+
+        let mut app = App::new();
+        attach_live_agent(&mut app);
+        let replaced = app.swap_agent(Some("orca")).await.unwrap();
+        assert!(replaced, "keyed orcarouter agent must swap under deny");
+        assert!(app.agent.is_some(), "replacement agent must be installed");
+        assert!(
+            app.session_notices
+                .iter()
+                .all(|notice| !notice.contains("Anonymous fallback is disabled")),
+            "notices={:?}",
+            app.session_notices
+        );
         terminate_live_agent(&mut app).await;
         assert_no_http(mocks).await;
     }

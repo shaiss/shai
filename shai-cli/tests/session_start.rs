@@ -447,6 +447,29 @@ fn anonymous_fallback_deny_stops_missing_config_and_headless_agent_without_provi
 }
 
 #[test]
+fn a_broken_named_agent_file_is_reported_even_under_deny() {
+    let openai_deny_cfg = r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
+    let (outcome, _) = shai_with_env(
+        Some(openai_deny_cfg),
+        Some(("helper", "{ this is not json")),
+        &[],
+        &["-p", "hello", "--agent", "helper"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("could not be loaded")
+            && outcome.stderr.contains("helper.config.json"),
+        "stderr={}",
+        outcome.stderr
+    );
+    assert!(
+        !outcome.stderr.contains("No config found"),
+        "must not mask a broken agent file as a missing primary, stderr={}",
+        outcome.stderr
+    );
+}
+
+#[test]
 fn an_advisor_that_cannot_be_set_up_stops_the_session_with_status_2() {
     for (config, args, expected) in [
         // Asked for, and there is no role for it to run on.

@@ -720,7 +720,7 @@ enum Origin<'a> {
 ///
 /// The parser's own message can quote the offending value, and a config file
 /// holds credentials; the position is enough to find the mistake.
-fn describe_load_error(error: &(dyn std::error::Error + 'static)) -> String {
+pub(crate) fn describe_load_error(error: &(dyn std::error::Error + 'static)) -> String {
     if let Some(json) = error.downcast_ref::<serde_json::Error>() {
         let kind = match json.classify() {
             serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
