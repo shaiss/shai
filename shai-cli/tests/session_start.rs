@@ -470,6 +470,42 @@ fn a_broken_named_agent_file_is_reported_even_under_deny() {
 }
 
 #[test]
+fn a_named_agent_file_with_a_malformed_provider_reports_its_load_error_under_deny() {
+    // No primary config and `deny`: an agent read as inheriting would be
+    // refused with "No config found". A malformed `llm_provider` is the
+    // agent file's own load error.
+    for (label, body) in [
+        (
+            "a number",
+            r#"{"name":"helper","description":"d","llm_provider":5}"#,
+        ),
+        (
+            "a provider without a model",
+            r#"{"name":"helper","description":"d","llm_provider":{"provider":"openai","env_vars":{},"tool_method":"FunctionCall"}}"#,
+        ),
+    ] {
+        let (outcome, _) = shai_with_env(
+            None,
+            Some(("helper", body)),
+            &[("SHAI_ANONYMOUS_FALLBACK", "deny")],
+            &["-p", "hello", "--agent", "helper"],
+        );
+        assert_eq!(outcome.status, 2, "{label}: stderr={}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains("could not be loaded")
+                && outcome.stderr.contains("helper.config.json"),
+            "{label}: stderr={}",
+            outcome.stderr
+        );
+        assert!(
+            !outcome.stderr.contains("No config found"),
+            "{label}: must report the agent file, stderr={}",
+            outcome.stderr
+        );
+    }
+}
+
+#[test]
 fn an_advisor_that_cannot_be_set_up_stops_the_session_with_status_2() {
     for (config, args, expected) in [
         // Asked for, and there is no role for it to run on.

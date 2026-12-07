@@ -145,6 +145,22 @@ impl From<std::io::Error> for SessionStartError {
     }
 }
 
+/// What [`SessionOptions::refresh_startup_primary_from_disk`] did with the
+/// config file `/auth` saved.
+#[derive(Debug)]
+pub enum StartupRefresh {
+    /// The saved config is now the snapshot. Holds the previous snapshot,
+    /// so a replacement that is not installed can put it back with
+    /// [`SessionOptions::restore_startup_primary`].
+    Adopted(Result<ShaiConfig, PrimaryConfigError>),
+    /// The snapshot is kept: there is none recorded, or the file is missing
+    /// or unreadable.
+    Unchanged,
+    /// The saved config was refused, so the snapshot is kept. The caller
+    /// keeps the live agent and shows the reason.
+    Rejected(PrimaryConfigError),
+}
+
 /// What a session was asked to do beyond running on the primary model.
 #[derive(Clone, Default)]
 pub struct SessionOptions {
@@ -245,12 +261,9 @@ impl SessionOptions {
     /// snapshot that later agent switches build from.
     ///
     /// Without a recorded snapshot there is nothing to refresh: every load
-    /// already reads the file. Returns the previous snapshot when a new one
-    /// was adopted, so a failed replacement can put it back with
-    /// [`SessionOptions::restore_startup_primary`].
-    pub fn refresh_startup_primary_from_disk(
-        &mut self,
-    ) -> Option<Result<ShaiConfig, PrimaryConfigError>> {
+    /// already reads the file. See [`StartupRefresh`] for what the caller
+    /// gets back.
+    pub fn refresh_startup_primary_from_disk(&mut self) -> StartupRefresh {
         let env_setting = env_anonymous_fallback();
         self.refresh_startup_primary_from(ShaiConfig::load_for_roles(), env_setting.as_deref())
     }
@@ -258,19 +271,22 @@ impl SessionOptions {
     /// [`SessionOptions::refresh_startup_primary_from_disk`] with the load
     /// result and the `anonymous_fallback` environment value passed in.
     ///
-    /// A missing or unreadable file keeps the current snapshot. A snapshot
-    /// that was `deny` stays `deny`: if the new file does not say `deny`
-    /// itself, the setting is carried over into the adopted snapshot. A
-    /// config that the policy refuses (an invalid setting, or anonymous OVH
-    /// under `deny`) is not adopted.
+    /// A missing or unreadable file keeps the current snapshot
+    /// ([`StartupRefresh::Unchanged`]). A snapshot that was `deny` stays
+    /// `deny`: if the new file does not say `deny` itself, the setting is
+    /// carried over into the adopted snapshot. A config that the policy
+    /// refuses (an invalid setting, or anonymous OVH under `deny`) is not
+    /// adopted, and the reason is returned in [`StartupRefresh::Rejected`].
     pub(crate) fn refresh_startup_primary_from(
         &mut self,
         fresh: Result<ShaiConfig, RoleError>,
         env_setting: Option<&str>,
-    ) -> Option<Result<ShaiConfig, PrimaryConfigError>> {
-        let current = self.startup_primary.as_ref()?;
+    ) -> StartupRefresh {
+        let Some(current) = self.startup_primary.as_ref() else {
+            return StartupRefresh::Unchanged;
+        };
         let Ok(mut candidate) = fresh else {
-            return None;
+            return StartupRefresh::Unchanged;
         };
         let was_deny = match current {
             Ok(config) => {
@@ -289,8 +305,14 @@ impl SessionOptions {
         if was_deny && !file_denies {
             candidate.anonymous_fallback = Some("deny".to_string());
         }
-        let adopted = ShaiConfig::primary_from_with_env(Ok(candidate), env_setting).ok()?;
-        self.startup_primary.replace(Ok(adopted))
+        match ShaiConfig::primary_from_with_env(Ok(candidate), env_setting) {
+            Ok(adopted) => match self.startup_primary.replace(Ok(adopted)) {
+                Some(previous) => StartupRefresh::Adopted(previous),
+                // Unreachable: `current` above was `Some`.
+                None => StartupRefresh::Unchanged,
+            },
+            Err(error) => StartupRefresh::Rejected(error),
+        }
     }
 
     /// Put back a snapshot returned by
@@ -1691,6 +1713,13 @@ mod tests {
         }
     }
 
+    fn adopted(refresh: StartupRefresh) -> Result<ShaiConfig, PrimaryConfigError> {
+        match refresh {
+            StartupRefresh::Adopted(previous) => previous,
+            other => panic!("expected the config to be adopted, got {other:?}"),
+        }
+    }
+
     fn snapshot_model(options: &SessionOptions) -> String {
         options
             .startup_primary_ref()
@@ -1703,9 +1732,8 @@ mod tests {
     #[test]
     fn refresh_adopts_a_readable_config_and_returns_the_previous_snapshot() {
         let mut options = snapshot_options(Ok(openai_config(None, "old")));
-        let previous = options
-            .refresh_startup_primary_from(Ok(openai_config(None, "new")), None)
-            .expect("adopted");
+        let previous =
+            adopted(options.refresh_startup_primary_from(Ok(openai_config(None, "new")), None));
         assert_eq!(snapshot_model(&options), "new");
         options.restore_startup_primary(previous);
         assert_eq!(snapshot_model(&options), "old");
@@ -1714,9 +1742,10 @@ mod tests {
     #[test]
     fn refresh_without_a_snapshot_does_nothing() {
         let mut options = SessionOptions::default();
-        assert!(options
-            .refresh_startup_primary_from(Ok(openai_config(None, "new")), None)
-            .is_none());
+        assert!(matches!(
+            options.refresh_startup_primary_from(Ok(openai_config(None, "new")), None),
+            StartupRefresh::Unchanged
+        ));
         assert!(options.startup_primary_ref().is_none());
     }
 
@@ -1730,9 +1759,10 @@ mod tests {
                 reason: "JSON syntax error at line 1 column 2".into(),
             },
         ] {
-            assert!(options
-                .refresh_startup_primary_from(Err(fresh), None)
-                .is_none());
+            assert!(matches!(
+                options.refresh_startup_primary_from(Err(fresh), None),
+                StartupRefresh::Unchanged
+            ));
             assert_eq!(snapshot_model(&options), "old");
         }
     }
@@ -1740,9 +1770,8 @@ mod tests {
     #[test]
     fn refresh_carries_deny_over_when_the_new_file_omits_it() {
         let mut options = snapshot_options(Ok(openai_config(Some("deny"), "old")));
-        let _previous = options
-            .refresh_startup_primary_from(Ok(openai_config(None, "new")), None)
-            .expect("adopted");
+        let _previous =
+            adopted(options.refresh_startup_primary_from(Ok(openai_config(None, "new")), None));
         let adopted = options.startup_primary_ref().unwrap().unwrap();
         assert_eq!(adopted.anonymous_fallback.as_deref(), Some("deny"));
         assert_eq!(snapshot_model(&options), "new");
@@ -1751,9 +1780,9 @@ mod tests {
     #[test]
     fn refresh_from_a_missing_primary_under_deny_adopts_the_new_file_as_deny() {
         let mut options = snapshot_options(Err(PrimaryConfigError::Missing));
-        let _previous = options
-            .refresh_startup_primary_from(Ok(openai_config(None, "new")), Some("deny"))
-            .expect("adopted");
+        let _previous = adopted(
+            options.refresh_startup_primary_from(Ok(openai_config(None, "new")), Some("deny")),
+        );
         assert_eq!(snapshot_model(&options), "new");
         let adopted = options.startup_primary_ref().unwrap().unwrap();
         assert_eq!(adopted.anonymous_fallback.as_deref(), Some("deny"));
@@ -1766,12 +1795,20 @@ mod tests {
             r#"{"providers":[{"provider":"ovhcloud","env_vars":{},"model":"q","tool_method":"FunctionCall"}],"selected_provider":0}"#,
         )
         .unwrap();
-        assert!(options
-            .refresh_startup_primary_from(Ok(anon), None)
-            .is_none());
-        assert!(options
-            .refresh_startup_primary_from(Ok(openai_config(Some("bogus"), "new")), None)
-            .is_none());
+        match options.refresh_startup_primary_from(Ok(anon), None) {
+            StartupRefresh::Rejected(error) => assert!(
+                error.to_string().contains("Anonymous fallback is disabled"),
+                "the refusal names its reason, got {error}"
+            ),
+            other => panic!("anonymous OVH under deny must be rejected, got {other:?}"),
+        }
+        match options.refresh_startup_primary_from(Ok(openai_config(Some("bogus"), "new")), None) {
+            StartupRefresh::Rejected(error) => assert!(
+                error.to_string().contains("Invalid anonymous_fallback"),
+                "the refusal names the invalid setting, got {error}"
+            ),
+            other => panic!("an invalid setting must be rejected, got {other:?}"),
+        }
         assert_eq!(snapshot_model(&options), "old");
     }
 }

@@ -272,6 +272,27 @@ pub(crate) fn agent_config_from_value(
     Ok(agent)
 }
 
+/// Check that an agent file deserializes as an [`AgentConfig`], without
+/// filling an omitted `llm_provider` from the auth config (a placeholder
+/// stands in for it, so no file is read).
+fn validate_agent_shape(value: &serde_json::Value) -> Result<(), serde_json::Error> {
+    let mut value = value.clone();
+    if let Some(object) = value.as_object_mut() {
+        if !object.contains_key("llm_provider") {
+            object.insert(
+                "llm_provider".to_string(),
+                serde_json::to_value(AgentProviderConfig {
+                    provider: String::new(),
+                    env_vars: HashMap::new(),
+                    model: String::new(),
+                    tool_method: ToolCallMethod::FunctionCall,
+                })?,
+            );
+        }
+    }
+    serde_json::from_value::<AgentConfig>(value).map(|_| ())
+}
+
 fn json_kind(value: &serde_json::Value) -> &'static str {
     match value {
         serde_json::Value::Null => "null",
@@ -602,6 +623,15 @@ impl AgentConfig {
         if !value.is_object() {
             return Err(unreadable_agent_config(Some(&path), json_kind(&value)));
         }
+        // Classify only a file that would load: a schema error (a missing
+        // field, or an `llm_provider` that is not a provider object) is the
+        // file's load error, not a keyless or inheriting agent.
+        validate_agent_shape(&value).map_err(|error| {
+            format!(
+                "the config file {} could not be loaded ({error})",
+                path.display()
+            )
+        })?;
         let Some(provider) = value.get("llm_provider") else {
             return Ok(NamedAgentOwnAuth::from_own_file(None));
         };
@@ -1229,6 +1259,48 @@ mod broken_config_fallback_tests {
         assert!(
             !sit_err.contains("No config found"),
             "must not report a missing primary, got {sit_err}"
+        );
+
+        // A file that parses as JSON but would not load as an agent is
+        // reported the same way, not read as keyless or inheriting.
+        for (label, body) in [
+            (
+                "a number",
+                r#"{"name":"shape","description":"d","llm_provider":5}"#,
+            ),
+            (
+                "a provider without a model",
+                r#"{"name":"shape","description":"d","llm_provider":{"provider":"ollama","env_vars":{},"tool_method":"FunctionCall"}}"#,
+            ),
+            (
+                "env_vars that are not strings",
+                r#"{"name":"shape","description":"d","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":1},"model":"m","tool_method":"FunctionCall"}}"#,
+            ),
+            ("no description", r#"{"name":"shape"}"#),
+        ] {
+            std::fs::write(agents.join("shape.config.json"), body).unwrap();
+            let err = AgentConfig::try_own_resolved_auth("shape")
+                .expect_err("a schema-invalid agent file must be reported");
+            assert!(
+                err.contains("could not be loaded") && err.contains("shape.config.json"),
+                "{label}: got {err}"
+            );
+            let sit_err = deny_situation_for_agent(None, Some("shape"))
+                .expect_err("deny classification must report the load error");
+            assert!(
+                !sit_err.contains("No config found"),
+                "{label}: got {sit_err}"
+            );
+        }
+        // Well-formed files still classify.
+        std::fs::write(
+            agents.join("inherits.config.json"),
+            r#"{"name":"inherits","description":"d"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            AgentConfig::try_own_resolved_auth("inherits").unwrap(),
+            NamedAgentOwnAuth::InheritsPrimary
         );
 
         assert_eq!(

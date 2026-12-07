@@ -466,15 +466,10 @@ impl CommandRegistry {
                 // Refresh the startup snapshot from what /auth saved and
                 // recreate the agent from it, built before the live agent is
                 // torn down, so a later change on disk cannot leave the
-                // session without one.
-                let replaced = app.replace_agent_after_auth(agent_name.as_deref()).await;
-                let held = app.stop_holding_events(hold).await;
-                if replaced {
-                    app.show_held_advisor_notices(&held);
-                } else {
-                    shai_core::config::config::ShaiConfig::restore_applied_env(&env_snapshot);
-                    app.replay_held_events(held).await?;
-                }
+                // session without one. A refused config keeps the live
+                // agent and puts the previous env back.
+                app.finish_auth(agent_name.as_deref(), &env_snapshot, hold)
+                    .await?;
             }
             "/agent" => {
                 app.ui_state.agent_picker = Some(super::agent_picker::AgentPicker::new(

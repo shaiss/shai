@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 
 use super::agent_meta::AgentMeta;
 use super::agent_state::AgentState;
-use crate::session_options::{SessionOptions, SessionStartError};
+use crate::session_options::{SessionOptions, SessionStartError, StartupRefresh};
 
 use super::handler::AgentHandler;
 use super::input::InputArea;
@@ -476,11 +476,23 @@ impl App<'_> {
     /// The step after the auth view saved the config: refresh the startup
     /// snapshot from the auth file, then replace the live agent from it.
     ///
-    /// If the replacement is not installed, the previous snapshot is put
-    /// back, so a rejected provider does not change what later switches
-    /// build from. Returns whether the agent was replaced.
+    /// A saved config that the policy refuses is not used: the live agent
+    /// and the snapshot are kept, the reason is shown as a notice, and no
+    /// update is reported. If the replacement is not installed, the previous
+    /// snapshot is put back, so a provider that did not start does not
+    /// change what later switches build from. Returns whether the agent was
+    /// replaced.
     pub(crate) async fn replace_agent_after_auth(&mut self, agent_name: Option<&str>) -> bool {
-        let previous_snapshot = self.session_options.refresh_startup_primary_from_disk();
+        let previous_snapshot = match self.session_options.refresh_startup_primary_from_disk() {
+            StartupRefresh::Adopted(previous) => Some(previous),
+            StartupRefresh::Unchanged => None,
+            StartupRefresh::Rejected(error) => {
+                self.session_notices.push(format!(
+                    "the saved provider configuration was not applied: {error}"
+                ));
+                return false;
+            }
+        };
         let replaced = match self.swap_agent(agent_name).await {
             Ok(true) => {
                 self.notify(
@@ -504,6 +516,30 @@ impl App<'_> {
             }
         }
         replaced
+    }
+
+    /// What `/auth` does once its view has closed: replace the agent from
+    /// the saved config, then stop holding events. When the agent was not
+    /// replaced (the saved config was refused, or the replacement did not
+    /// start), the process environment the live agent was using is put
+    /// back, so a provider the auth view exported does not stay in place,
+    /// and the prompts held meanwhile are replayed. Returns whether the
+    /// agent was replaced.
+    pub(crate) async fn finish_auth(
+        &mut self,
+        agent_name: Option<&str>,
+        env_snapshot: &shai_core::config::config::AppliedEnvSnapshot,
+        hold: Option<EventPump>,
+    ) -> io::Result<bool> {
+        let replaced = self.replace_agent_after_auth(agent_name).await;
+        let held = self.stop_holding_events(hold).await;
+        if replaced {
+            self.show_held_advisor_notices(&held);
+        } else {
+            shai_core::config::config::ShaiConfig::restore_applied_env(env_snapshot);
+            self.replay_held_events(held).await?;
+        }
+        Ok(replaced)
     }
 
     /// Load the replacement once, then install it. The agent or auth file
@@ -2193,6 +2229,169 @@ pub(crate) mod tests {
         assert_no_http(mocks).await;
     }
 
+    fn anonymous_ovh_auth(extra_env: &str) -> String {
+        format!(
+            r#"{{
+                "providers": [{{
+                    "provider": "ovhcloud",
+                    "env_vars": {{{extra_env}}},
+                    "model": "qwen3-32b",
+                    "tool_method": "FunctionCall"
+                }}],
+                "selected_provider": 0,
+                "anonymous_fallback": "deny"
+            }}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn a_refused_auth_save_keeps_the_live_agent_and_says_why() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = EnvVarGuard::unset("OVH_API_KEY");
+        let (_server, mocks, _base_url) = no_http_mocks().await;
+
+        let auth = openai_auth("deny");
+        let home = auth_home(&auth);
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+
+        for (label, saved, reason) in [
+            (
+                "anonymous OVH",
+                anonymous_ovh_auth(""),
+                "Anonymous fallback is disabled",
+            ),
+            (
+                "an invalid setting",
+                openai_auth("bogus").replace("gpt-4o", "gpt-4.1"),
+                "Invalid anonymous_fallback",
+            ),
+        ] {
+            let mut app = app_with_snapshot(&cfg);
+            attach_live_agent(&mut app);
+            let live = std::sync::Arc::clone(&app.agent.as_ref().unwrap().identity);
+
+            std::fs::write(auth_path(home.path()), &saved).unwrap();
+            assert!(
+                !app.replace_agent_after_auth(None).await,
+                "{label}: a refused save must not replace the agent"
+            );
+            let kept = app.agent.as_ref().expect("the live agent is kept");
+            assert!(
+                std::sync::Arc::ptr_eq(&kept.identity, &live),
+                "{label}: the same agent keeps running"
+            );
+            assert_ne!(
+                app.status_bar.notification(),
+                Some("Provider configuration updated"),
+                "{label}: no update is reported"
+            );
+            assert!(
+                app.session_notices.iter().any(|notice| notice
+                    .contains("the saved provider configuration was not applied")
+                    && notice.contains(reason)),
+                "{label}: notices={:?}",
+                app.session_notices
+            );
+            let (provider, model) = primary_provider(app.load_prepared(None).unwrap());
+            assert_eq!(
+                (provider.as_str(), model.as_str()),
+                ("openai", "gpt-4o"),
+                "{label}: the snapshot is unchanged"
+            );
+            terminate_live_agent(&mut app).await;
+            std::fs::write(auth_path(home.path()), &auth).unwrap();
+        }
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
+    async fn auth_puts_back_the_env_when_a_named_agents_saved_config_is_refused() {
+        use shai_core::config::config::ShaiConfig;
+        const KEY: &str = "SHAI_TEST_AUTH_REFUSED_ENV";
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = EnvVarGuard::unset("OVH_API_KEY");
+        let _openai = EnvVarGuard::unset("OPENAI_API_KEY");
+        let _key = EnvVarGuard::unset(KEY);
+        let (_server, mocks, _base_url) = no_http_mocks().await;
+
+        let auth = openai_auth("deny").replace(
+            r#""OPENAI_API_KEY": "k""#,
+            &format!(r#""OPENAI_API_KEY": "k", "{KEY}": "live-value""#),
+        );
+        let home = auth_home(&auth);
+        // A keyed agent, which this session could switch to: only the
+        // refused save keeps it from being rebuilt.
+        write_named_agent(
+            home.path(),
+            "keyed",
+            r#"{
+                "name": "keyed",
+                "description": "own openai key",
+                "llm_provider": {
+                    "provider": "openai",
+                    "env_vars": {"OPENAI_API_KEY": "agent-k"},
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }
+            }"#,
+        );
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+        let mut app = app_with_snapshot(&cfg);
+        attach_live_agent(&mut app);
+        let live = std::sync::Arc::clone(&app.agent.as_ref().unwrap().identity);
+
+        // The live agent's provider env, as `/auth` snapshots it.
+        let baseline = ShaiConfig::snapshot_applied_env();
+        cfg.set_env_vars();
+        let env_snapshot = ShaiConfig::snapshot_applied_env();
+        let hold = app.start_holding_events().await;
+
+        // The auth view saves anonymous OVH and exports its env.
+        let saved = anonymous_ovh_auth(&format!(r#""{KEY}": "refused-value""#));
+        std::fs::write(auth_path(home.path()), &saved).unwrap();
+        serde_json::from_str::<ShaiConfig>(&saved)
+            .unwrap()
+            .set_env_vars();
+        assert_eq!(std::env::var(KEY).as_deref(), Ok("refused-value"));
+
+        let replaced = app
+            .finish_auth(Some("keyed"), &env_snapshot, hold)
+            .await
+            .expect("finishing /auth does not fail");
+        let env_after = std::env::var(KEY).ok();
+        ShaiConfig::restore_applied_env(&baseline);
+
+        assert!(!replaced, "a refused save must not replace the agent");
+        assert_eq!(
+            env_after.as_deref(),
+            Some("live-value"),
+            "the env the live agent was using is put back"
+        );
+        let kept = app.agent.as_ref().expect("the live agent is kept");
+        assert!(std::sync::Arc::ptr_eq(&kept.identity, &live));
+        assert_eq!(app.event_hold_depth, 0, "events are no longer held");
+        assert_ne!(
+            app.status_bar.notification(),
+            Some("Provider configuration updated")
+        );
+        assert!(
+            app.session_notices
+                .iter()
+                .any(|notice| notice.contains("the saved provider configuration was not applied")),
+            "notices={:?}",
+            app.session_notices
+        );
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
+    }
+
     #[tokio::test]
     async fn deny_session_uses_the_provider_auth_changed_and_stays_deny() {
         use shai_core::config::config::ShaiConfig;
@@ -2214,10 +2413,10 @@ pub(crate) mod tests {
 
         // /auth changes the model and keeps `deny`.
         std::fs::write(auth_path(home.path()), auth.replace("gpt-4o", "gpt-4.1")).unwrap();
-        assert!(app
-            .session_options
-            .refresh_startup_primary_from_disk()
-            .is_some());
+        assert!(matches!(
+            app.session_options.refresh_startup_primary_from_disk(),
+            StartupRefresh::Adopted(_)
+        ));
         let (provider, model) = primary_provider(app.load_prepared(None).unwrap());
         assert_eq!((provider.as_str(), model.as_str()), ("openai", "gpt-4.1"));
 
@@ -2232,10 +2431,10 @@ pub(crate) mod tests {
             "selected_provider": 0
         }"#;
         std::fs::write(auth_path(home.path()), without_setting).unwrap();
-        assert!(app
-            .session_options
-            .refresh_startup_primary_from_disk()
-            .is_some());
+        assert!(matches!(
+            app.session_options.refresh_startup_primary_from_disk(),
+            StartupRefresh::Adopted(_)
+        ));
         let (_, model) = primary_provider(app.load_prepared(None).unwrap());
         assert_eq!(model, "gpt-4.1-mini", "the saved provider is used");
         assert_refused_under_deny(&app, &["local", "inherit"], "after /auth");
@@ -2252,10 +2451,10 @@ pub(crate) mod tests {
             "anonymous_fallback": "deny"
         }"#;
         std::fs::write(auth_path(home.path()), anon).unwrap();
-        assert!(app
-            .session_options
-            .refresh_startup_primary_from_disk()
-            .is_none());
+        assert!(matches!(
+            app.session_options.refresh_startup_primary_from_disk(),
+            StartupRefresh::Rejected(_)
+        ));
         let (provider, model) = primary_provider(app.load_prepared(None).unwrap());
         assert_eq!(
             (provider.as_str(), model.as_str()),
@@ -2300,10 +2499,10 @@ pub(crate) mod tests {
             }"#,
         )
         .unwrap();
-        assert!(app
-            .session_options
-            .refresh_startup_primary_from_disk()
-            .is_some());
+        assert!(matches!(
+            app.session_options.refresh_startup_primary_from_disk(),
+            StartupRefresh::Adopted(_)
+        ));
 
         let (provider, _) = primary_provider(app.load_prepared(None).unwrap());
         assert_eq!(provider, "anthropic", "the provider /auth saved is adopted");
@@ -2324,18 +2523,18 @@ pub(crate) mod tests {
         let mut app = app_with_snapshot(&cfg);
 
         std::fs::remove_file(auth_path(home.path())).unwrap();
-        assert!(app
-            .session_options
-            .refresh_startup_primary_from_disk()
-            .is_none());
+        assert!(matches!(
+            app.session_options.refresh_startup_primary_from_disk(),
+            StartupRefresh::Unchanged
+        ));
         let (_, model) = primary_provider(app.load_prepared(None).unwrap());
         assert_eq!(model, "gpt-4o", "a missing file keeps the snapshot");
 
         std::fs::write(auth_path(home.path()), "{ this is not json").unwrap();
-        assert!(app
-            .session_options
-            .refresh_startup_primary_from_disk()
-            .is_none());
+        assert!(matches!(
+            app.session_options.refresh_startup_primary_from_disk(),
+            StartupRefresh::Unchanged
+        ));
         let (_, model) = primary_provider(app.load_prepared(None).unwrap());
         assert_eq!(model, "gpt-4o", "an unreadable file keeps the snapshot");
     }
