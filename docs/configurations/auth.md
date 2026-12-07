@@ -95,10 +95,16 @@ The starter is whatever that URL returns; it enables anonymous access only if it
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `provider` | string | Provider identifier (e.g. `"ovhcloud"`, `"openai"`, `"anthropic"`) |
+| `provider` | string | Provider identifier (e.g. `"ovhcloud"`, `"openai"`, `"anthropic"`, `"orcarouter"`) |
 | `env_vars` | object&lt;string, string&gt; | Environment variables passed to the provider (API keys, base URLs) |
 | `model` | string | Model identifier |
 | `tool_method` | string | Tool call method (`"Auto"`, `"FunctionCall"`, `"FunctionCallRequired"`, `"StructuredOutput"`) |
+
+### OrcaRouter
+
+OrcaRouter is a first-class, OpenAI-compatible provider. Add it with `shai auth` and choose **OrcaRouter**, or put an entry in `auth.config.json` like the example in [`docs/examples/orcarouter.json`](../examples/orcarouter.json). The only required variable is `ORCAROUTER_API_KEY`. The base URL (`https://api.orcarouter.ai/v1`) is built in.
+
+Model ids are provider-prefixed (`anthropic/claude-sonnet-4.6`, `openai/gpt-4o-mini`, `orcarouter/auto`). Shai omits OrcaRouter's free catalog entries from the model list and will not use one as the default: `orcarouter/free`, any id ending in `-free` or `:free`, and any concrete model whose catalog `pricing.prompt` is zero. Router aliases such as `orcarouter/auto` and `orcarouter/fusion` stay in the list even if their listed prompt price is zero, so they can still be chosen explicitly; they are never used as the implicit default.
 
 ## Roles
 
@@ -129,7 +135,7 @@ The rules are strict on purpose, so that a mistake does not quietly send a conve
 - Roles only come from your own config file. Shai does not download a starter config on first run unless you pass `--default-shai-config-url`; that flag has no default URL, and a failed pull writes nothing. A starter you opt into is not a source of roles unless you add them.
 - A role is a string. It cannot hold credentials of its own; an object is rejected.
 - A role that names a provider with no entry in `providers`, or whose reference is malformed, is an error when a feature tries to use it. Shai does not substitute the primary model, another provider, or the built-in default configuration.
-- A role only reads the provider entry it names. Unlike the primary model, it does not pick a missing key or base URL up from your shell environment. Concretely, an entry of a provider that needs an API key must hold its own to back a role (so an `ovhcloud` entry without `OVH_API_KEY`, which uses anonymous access, cannot), and an `ollama` entry must hold its `OLLAMA_BASE_URL`; its `OLLAMA_API_KEY` stays optional.
+- A role reads the provider entry it names first. For `openai`, `anthropic`, `mistral` and `openrouter` — the providers with a fixed official endpoint — if that entry has no API key and does not set a base URL or endpoint override, the role may use that provider's own standard environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `MISTRAL_API_KEY`, or `OPENROUTER_API_KEY`). The value is taken from the environment as it was before Shai exported a provider's values, never from those exported values, and a value in the entry always wins. The environment is never used for a different provider's variable, for an entry that overrides the URL, or for `openai_compatible`, `ollama`, or `ovhcloud` (including a keyless OVHcloud entry, which cannot back a role). A configured OVHcloud entry with an API key can back a role, including one that sets `OVH_BASE_URL`; it just cannot take the key from the environment. An `ollama` entry must hold its `OLLAMA_BASE_URL`; its `OLLAMA_API_KEY` stays optional.
 - The reference must single out one way to reach the model. If entries of that provider are configured for exactly that model, one of those is used: they must be usable and agree with each other. Otherwise every entry of that provider must be usable and hold the same settings. If an entry of the provider you name cannot back a role, or two of them point at different endpoints, the reference is rejected rather than routed to whichever entry happens to work. In practice: if the keyless starter `ovhcloud` entry is still next to your own, remove it with `shai auth`, or name the model your own entry is configured for.
 - If the `roles` section is not an object, if one of its keys is not a valid role name or appears twice, or if the file has two `roles` sections, every role is rejected until that is fixed.
 
