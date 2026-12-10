@@ -188,6 +188,8 @@ jobs:
     name: Test install.sh on ${{ matrix.platform }}
     needs: build
     runs-on: ${{ matrix.os }}
+    # Only a leg that sets `optional: true` may fail without failing the run.
+    continue-on-error: ${{ matrix.optional == true }}
     strategy:
       fail-fast: false
       matrix:
@@ -196,8 +198,12 @@ jobs:
             platform: linux-x86_64
           - os: ubuntu-24.04-arm
             platform: linux-aarch64
+          # Hosted macOS arm64 runners are often unavailable, and the job is
+          # then cancelled before any step runs. This leg still runs and
+          # reports its result, but it does not block the run.
           - os: macos-latest
             platform: macos-aarch64
+            optional: true
 
     steps:
       - name: Checkout code
