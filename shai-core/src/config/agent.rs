@@ -261,9 +261,9 @@ pub(crate) fn agent_config_from_value(
         )?;
         let config = ShaiConfig::primary_from(Ok(primary?))?;
         value["llm_provider"] = serde_json::to_value(llm_provider_from_config(&config))?;
-        return Ok(serde_json::from_value(value)?);
+        return deserialize_agent_shape(&value, path);
     }
-    let agent: AgentConfig = serde_json::from_value(value)?;
+    let agent = deserialize_agent_shape(&value, path)?;
     ShaiConfig::enforce_provider_anonymous_fallback(
         &agent.llm_provider.provider,
         &agent.llm_provider.env_vars,
@@ -272,25 +272,209 @@ pub(crate) fn agent_config_from_value(
     Ok(agent)
 }
 
+/// Deserialize an agent file, reporting a schema error as the file's load
+/// error with the field path and the kind of problem, never a value from
+/// the file (see [`describe_shape_error`]).
+fn deserialize_agent_shape(
+    value: &serde_json::Value,
+    path: Option<&Path>,
+) -> Result<AgentConfig, Box<dyn std::error::Error>> {
+    serde_path_to_error::deserialize::<_, AgentConfig>(value).map_err(|error| {
+        let reason = describe_shape_error(value, &error);
+        match path {
+            Some(path) => format!(
+                "the config file {} could not be loaded ({reason})",
+                path.display()
+            ),
+            None => format!("the agent config could not be loaded ({reason})"),
+        }
+        .into()
+    })
+}
+
 /// Check that an agent file deserializes as an [`AgentConfig`], without
 /// filling an omitted `llm_provider` from the auth config (a placeholder
 /// stands in for it, so no file is read).
-fn validate_agent_shape(value: &serde_json::Value) -> Result<(), serde_json::Error> {
+fn validate_agent_shape(value: &serde_json::Value) -> Result<(), String> {
     let mut value = value.clone();
     if let Some(object) = value.as_object_mut() {
         if !object.contains_key("llm_provider") {
-            object.insert(
-                "llm_provider".to_string(),
-                serde_json::to_value(AgentProviderConfig {
-                    provider: String::new(),
-                    env_vars: HashMap::new(),
-                    model: String::new(),
-                    tool_method: ToolCallMethod::FunctionCall,
-                })?,
-            );
+            let placeholder = serde_json::to_value(AgentProviderConfig {
+                provider: String::new(),
+                env_vars: HashMap::new(),
+                model: String::new(),
+                tool_method: ToolCallMethod::FunctionCall,
+            })
+            .map_err(|error| crate::config::roles::describe_load_error(&error))?;
+            object.insert("llm_provider".to_string(), placeholder);
         }
     }
-    serde_json::from_value::<AgentConfig>(value).map(|_| ())
+    serde_path_to_error::deserialize::<_, AgentConfig>(&value)
+        .map(|_| ())
+        .map_err(|error| describe_shape_error(&value, &error))
+}
+
+/// Field names of [`AgentConfig`] and of the structs and enums nested in it.
+/// A path segment that is not one of these is a key from the file (an
+/// `env_vars` name, an MCP server name), which is not repeated.
+const AGENT_SCHEMA_FIELDS: &[&str] = &[
+    "name",
+    "description",
+    "llm_provider",
+    "tools",
+    "system_prompt",
+    "max_tokens",
+    "temperature",
+    "compaction",
+    "verification",
+    "provider",
+    "env_vars",
+    "model",
+    "tool_method",
+    "builtin",
+    "builtin_excluded",
+    "mcp",
+    "bash",
+    "enabled",
+    "max_output_chars",
+    "max_tool_calls_per_turn",
+    "max_cached_commands",
+    "max_trace_chars",
+    "max_cached_reads",
+    "find_exclude_patterns",
+    "timeout_secs",
+    "commands",
+    "default_timeout_secs",
+    "max_timeout_secs",
+    "config",
+    "enabled_tools",
+    "excluded_tools",
+    "required",
+    "type",
+    "command",
+    "args",
+    "url",
+    "access_token",
+    "expires_at",
+];
+
+/// The path of a shape error, naming schema fields only.
+fn describe_shape_path(path: &serde_path_to_error::Path) -> String {
+    use serde_path_to_error::Segment;
+    let mut out = String::new();
+    for segment in path.iter() {
+        match segment {
+            Segment::Seq { index } => out.push_str(&format!("[{index}]")),
+            Segment::Map { key } | Segment::Enum { variant: key } => {
+                let name = if AGENT_SCHEMA_FIELDS.contains(&key.as_str()) {
+                    key.as_str()
+                } else {
+                    "<entry>"
+                };
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(name);
+            }
+            Segment::Unknown => {}
+        }
+    }
+    out
+}
+
+/// The JSON value at `path`, when it can be followed.
+fn value_at_path<'a>(
+    value: &'a serde_json::Value,
+    path: &serde_path_to_error::Path,
+) -> Option<&'a serde_json::Value> {
+    use serde_path_to_error::Segment;
+    let mut current = value;
+    for segment in path.iter() {
+        current = match segment {
+            Segment::Seq { index } => current.get(index)?,
+            Segment::Map { key } | Segment::Enum { variant: key } => current.get(key)?,
+            Segment::Unknown => return None,
+        };
+    }
+    Some(current)
+}
+
+/// How serde renders the offending value in an `invalid type` or `invalid
+/// value` message, rebuilt from the value at the error path so it can be
+/// removed without parsing the message.
+fn unexpected_rendering(node: &serde_json::Value) -> Option<String> {
+    Some(match node {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Bool(b) => format!("boolean `{b}`"),
+        serde_json::Value::Number(n) => {
+            if n.is_f64() && !n.is_i64() && !n.is_u64() {
+                return None;
+            }
+            format!("integer `{n}`")
+        }
+        serde_json::Value::String(s) => format!("string {s:?}"),
+        serde_json::Value::Array(_) => "sequence".to_string(),
+        serde_json::Value::Object(_) => "map".to_string(),
+    })
+}
+
+/// Say why an agent file does not match the agent schema: the field path
+/// and the kind of problem, never a value or key from the file. serde's own
+/// message quotes the offending value (`invalid type: string "..."`,
+/// `unknown variant \`...\``), and an agent file can hold credentials.
+fn describe_shape_error(
+    value: &serde_json::Value,
+    error: &serde_path_to_error::Error<serde_json::Error>,
+) -> String {
+    let inner = error.inner();
+    if inner.classify() != serde_json::error::Category::Data {
+        return crate::config::roles::describe_load_error(inner);
+    }
+    let message = inner.to_string();
+    let node = value_at_path(value, error.path());
+    // The text after the separator serde puts between the offending value
+    // and what it expected. `None` when the offending text, rebuilt from the
+    // file, is not exactly where serde would put it.
+    let expected_after = |head: &str, offending: Option<String>| -> Option<&str> {
+        let offending = offending?;
+        // The offending text is rebuilt from the value at the error path, so
+        // an exact prefix match removes it even when it contains the
+        // separator.
+        message
+            .strip_prefix(&format!("{head}{offending}"))?
+            .strip_prefix(", expected ")
+    };
+    let problem = if let Some(rest) = message.strip_prefix("missing field ") {
+        // The missing field is a schema field name.
+        format!("missing field {rest}")
+    } else if message.starts_with("invalid type: ") || message.starts_with("invalid value: ") {
+        let prefix = if message.starts_with("invalid type: ") {
+            "invalid type"
+        } else {
+            "invalid value"
+        };
+        let offending = node.and_then(unexpected_rendering);
+        match expected_after(&format!("{prefix}: "), offending) {
+            Some(expected) => format!("{prefix}: expected {expected}"),
+            None => prefix.to_string(),
+        }
+    } else if message.starts_with("unknown variant ") {
+        let offending = node
+            .and_then(|n| n.as_str())
+            .map(|variant| format!("`{variant}`"));
+        match expected_after("unknown variant ", offending) {
+            Some(expected) => format!("unknown variant, expected {expected}"),
+            None => "unknown variant".to_string(),
+        }
+    } else {
+        "unexpected value".to_string()
+    };
+    let path = describe_shape_path(error.path());
+    if path.is_empty() {
+        problem
+    } else {
+        format!("{path}: {problem}")
+    }
 }
 
 fn json_kind(value: &serde_json::Value) -> &'static str {
@@ -626,9 +810,9 @@ impl AgentConfig {
         // Classify only a file that would load: a schema error (a missing
         // field, or an `llm_provider` that is not a provider object) is the
         // file's load error, not a keyless or inheriting agent.
-        validate_agent_shape(&value).map_err(|error| {
+        validate_agent_shape(&value).map_err(|reason| {
             format!(
-                "the config file {} could not be loaded ({error})",
+                "the config file {} could not be loaded ({reason})",
                 path.display()
             )
         })?;
@@ -1311,5 +1495,74 @@ mod broken_config_fallback_tests {
             deny_situation_for_agent(Some(&primary), Some("missing")).unwrap(),
             FallbackSituation::MissingConfig
         );
+    }
+
+    #[test]
+    fn shape_errors_name_the_file_and_field_without_quoting_values() {
+        use super::{deny_situation_for_agent, AgentConfig};
+
+        const FAKE: &str = "sk-test-FAKE-0000";
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let agents = dir.path().join("shai").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+
+        for (label, body, field) in [
+            (
+                "llm_provider is a string",
+                r#"{"name":"leak","description":"d","llm_provider":"sk-test-FAKE-0000"}"#,
+                "llm_provider: invalid type: expected struct AgentProviderConfig",
+            ),
+            (
+                "env_vars is a string",
+                r#"{"name":"leak","description":"d","llm_provider":{"provider":"openai","env_vars":"sk-test-FAKE-0000","model":"m","tool_method":"FunctionCall"}}"#,
+                "llm_provider.env_vars: invalid type: expected a map",
+            ),
+            (
+                "tool_method is an unknown variant",
+                r#"{"name":"leak","description":"d","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"m","tool_method":"sk-test-FAKE-0000"}}"#,
+                "llm_provider.tool_method: unknown variant, expected",
+            ),
+            (
+                "tool_method variant contains the separator",
+                r#"{"name":"leak","description":"d","llm_provider":{"provider":"openai","env_vars":{},"model":"m","tool_method":"sk-test-FAKE-0000, expected `x`"}}"#,
+                "llm_provider.tool_method: unknown variant",
+            ),
+            (
+                "an env_vars key that looks like a secret",
+                r#"{"name":"leak","description":"d","llm_provider":{"provider":"openai","env_vars":{"sk-test-FAKE-0000":5},"model":"m","tool_method":"FunctionCall"}}"#,
+                "llm_provider.env_vars.<entry>: invalid type: expected a string",
+            ),
+        ] {
+            std::fs::write(agents.join("leak.config.json"), body).unwrap();
+            let err = AgentConfig::try_own_resolved_auth("leak")
+                .expect_err("a schema-invalid agent file must be reported");
+            let sit_err = deny_situation_for_agent(None, Some("leak"))
+                .expect_err("deny classification must report the load error");
+            for (which, text) in [
+                ("Display", err.to_string()),
+                ("Debug", format!("{err:?}")),
+                ("classification Display", sit_err.to_string()),
+                ("classification Debug", format!("{sit_err:?}")),
+            ] {
+                assert!(
+                    !text.contains(FAKE),
+                    "{label}: {which} must not quote the file's value, got {text}"
+                );
+                assert!(
+                    text.contains("leak.config.json") && text.contains("could not be loaded"),
+                    "{label}: {which} names the file, got {text}"
+                );
+                assert!(
+                    text.contains(field),
+                    "{label}: {which} names the field and the problem ({field}), got {text}"
+                );
+            }
+        }
     }
 }

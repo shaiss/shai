@@ -2309,6 +2309,57 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_malformed_named_agent_notice_does_not_quote_config_values() {
+        use shai_core::config::config::ShaiConfig;
+        const FAKE: &str = "sk-test-FAKE-0000";
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = EnvVarGuard::unset("OVH_API_KEY");
+        let (_server, mocks, _base_url) = no_http_mocks().await;
+
+        let auth = openai_auth("deny");
+        let home = auth_home(&auth);
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+
+        for (label, body, field) in [
+            (
+                "llm_provider is a string",
+                r#"{"name":"leak","description":"d","llm_provider":"sk-test-FAKE-0000"}"#,
+                "llm_provider",
+            ),
+            (
+                "env_vars is a string",
+                r#"{"name":"leak","description":"d","llm_provider":{"provider":"openai","env_vars":"sk-test-FAKE-0000","model":"m","tool_method":"FunctionCall"}}"#,
+                "llm_provider.env_vars",
+            ),
+        ] {
+            write_named_agent(home.path(), "leak", body);
+            let mut app = app_with_snapshot(&cfg);
+            attach_live_agent(&mut app);
+            assert!(
+                app.prepared_replacement(Some("leak")).is_none(),
+                "{label}: a malformed agent file is not loaded"
+            );
+            let notices = app.session_notices.join("\n");
+            assert!(
+                !notices.contains(FAKE),
+                "{label}: the notice must not quote the file's value, notices={notices}"
+            );
+            assert!(
+                notices.contains("the agent was not replaced")
+                    && notices.contains("leak.config.json")
+                    && notices.contains("could not be loaded")
+                    && notices.contains(field),
+                "{label}: the notice names the file and the field, notices={notices}"
+            );
+            terminate_live_agent(&mut app).await;
+        }
+        assert_no_http(mocks).await;
+    }
+
+    #[tokio::test]
     async fn auth_puts_back_the_env_when_a_named_agents_saved_config_is_refused() {
         use shai_core::config::config::ShaiConfig;
         const KEY: &str = "SHAI_TEST_AUTH_REFUSED_ENV";
