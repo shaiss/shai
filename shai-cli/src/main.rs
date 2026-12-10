@@ -613,10 +613,15 @@ async fn fetch_and_save_default_config(default_config_url: Option<String>) -> Sh
         ShaiConfig::default()
     };
 
-    if let Some(warning) = starter_save_warning(config.save()) {
-        eprintln!("{warning}");
-    }
+    report_starter_save(config.save(), &mut io::stderr());
     config
+}
+
+/// Write the warning for a starter that could not be saved, if it was not.
+fn report_starter_save(saved: Result<(), Box<dyn std::error::Error>>, out: &mut dyn Write) {
+    if let Some(warning) = starter_save_warning(saved) {
+        let _ = writeln!(out, "{warning}");
+    }
 }
 
 /// What to tell the user when the downloaded starter could not be written:
@@ -1181,7 +1186,6 @@ async fn handle_serve(
 
     // Keep "missing at startup" apart from "no snapshot", so sessions are
     // checked against the same result as this pre-bind check.
-    let primary_missing = primary.is_none();
     let missing = PrimaryConfigError::Missing;
     let startup = match primary.as_ref() {
         Some(config) => Ok(config),
@@ -1211,7 +1215,7 @@ async fn handle_serve(
         .with_default_agent(agent);
     if let Some(primary) = primary {
         config = config.with_primary_config(primary);
-    } else if primary_missing {
+    } else {
         config = config.with_missing_primary();
     }
 
@@ -1314,15 +1318,21 @@ mod cli_tests {
 
     #[test]
     fn a_starter_that_could_not_be_saved_is_reported() {
-        assert_eq!(starter_save_warning(Ok(())), None);
+        let mut out = Vec::new();
+        report_starter_save(Ok(()), &mut out);
+        assert!(out.is_empty(), "a saved starter prints nothing");
+
         let failed: Result<(), Box<dyn std::error::Error>> = Err(Box::new(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "permission denied",
         )));
-        let warning = starter_save_warning(failed).expect("a failed save is reported");
+        let mut out = Vec::new();
+        report_starter_save(failed, &mut out);
+        let warning = String::from_utf8(out).unwrap();
         assert!(warning.contains("could not be saved"), "{warning}");
         assert!(warning.contains("permission denied"), "{warning}");
         assert!(warning.contains("this run only"), "{warning}");
+        assert!(warning.ends_with('\n'), "{warning:?}");
     }
 
     #[test]
@@ -1631,6 +1641,61 @@ mod cli_tests {
             other => panic!("expected the keyless primary snapshot to be kept, got {other:?}"),
         };
         assert_eq!(config.get_selected_provider().unwrap().provider, "ovhcloud");
+    }
+
+    /// A keyed named agent may start under deny while the primary config
+    /// selects anonymous OVH. That primary is kept as the startup snapshot,
+    /// but switching to it later (TUI) or running it (headless) must still
+    /// be refused.
+    #[tokio::test]
+    async fn the_anonymous_primary_kept_for_a_keyed_named_agent_is_refused_later_under_deny() {
+        let _lock = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let _openai = tui::app::tests::EnvVarGuard::unset("OPENAI_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("shai")).unwrap();
+        std::fs::write(
+            dir.path().join("shai").join("auth.config.json"),
+            KEYLESS_PRIMARY,
+        )
+        .unwrap();
+        write_agent(dir.path(), "reviewer", KEYED_OPENAI_AGENT);
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let options = prepare_and_resolve_or_exit(
+            FallbackInteraction::NonInteractive,
+            Some("reviewer"),
+            None,
+            None,
+            false,
+        )
+        .await;
+
+        // The keyed agent itself still starts.
+        match tui::app::App::load_initial_prepared(Some("reviewer"), options.startup_primary_ref())
+        {
+            Ok(tui::app::PreparedAgent::Named { name, .. }) => assert_eq!(name, "reviewer"),
+            Ok(_) => panic!("expected the named agent"),
+            Err(error) => panic!("the keyed agent must start, got {error}"),
+        }
+
+        // A later switch to the primary agent is refused.
+        let error = match tui::app::App::load_initial_prepared(None, options.startup_primary_ref())
+        {
+            Ok(_) => panic!("anonymous OVH primary under deny must be refused on switch"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("Anonymous fallback is disabled"), "{error}");
+
+        // The headless primary path is refused the same way.
+        let error = options
+            .startup_primary_config()
+            .expect_err("anonymous OVH primary under deny must be refused headless");
+        assert!(
+            error.to_string().contains("Anonymous fallback is disabled"),
+            "{error}"
+        );
     }
 
     /// A named OpenAI agent with no key in its file must be refused under

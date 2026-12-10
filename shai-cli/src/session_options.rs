@@ -246,8 +246,23 @@ impl SessionOptions {
     /// The startup primary config snapshot from `prepare_session`, or a fresh
     /// [`SessionOptions::primary_config`] load when none was recorded.
     pub fn startup_primary_config(&self) -> Result<ShaiConfig, PrimaryConfigError> {
-        match &self.startup_primary {
-            Some(result) => result.clone(),
+        Self::primary_from_snapshot(self.startup_primary_ref())
+    }
+
+    /// The primary model's config from a startup snapshot, or a fresh
+    /// [`SessionOptions::primary_config`] load when there is none.
+    ///
+    /// A snapshot can be kept for a keyed named agent even when the primary
+    /// it holds is refused by `anonymous_fallback` (anonymous OVH under
+    /// `deny`). Every path that builds the primary model from the snapshot
+    /// goes through here, so it gets the same check as a fresh load
+    /// ([`ShaiConfig::from_snapshot_or_primary`]) and fails closed.
+    pub fn primary_from_snapshot(
+        snapshot: Option<Result<&ShaiConfig, &PrimaryConfigError>>,
+    ) -> Result<ShaiConfig, PrimaryConfigError> {
+        match snapshot {
+            Some(Ok(config)) => ShaiConfig::from_snapshot_or_primary(Some(config)),
+            Some(Err(error)) => Err(error.clone()),
             None => Self::primary_config(),
         }
     }
@@ -274,9 +289,9 @@ impl SessionOptions {
     /// A missing file keeps the current snapshot
     /// ([`StartupRefresh::Unchanged`]). A file that is there and cannot be
     /// read is [`StartupRefresh::Rejected`], so the caller keeps the live
-    /// agent instead of rebuilding it and reporting an update. A snapshot that was `deny` stays
-    /// `deny`: if the new file does not say `deny` itself, the setting is
-    /// carried over into the adopted snapshot. A config that the policy
+    /// agent instead of rebuilding it and reporting an update. A snapshot
+    /// that was `deny` stays `deny`: if the new file does not say `deny`
+    /// itself, the setting is carried over into the adopted snapshot. A config that the policy
     /// refuses (an invalid setting, or anonymous OVH under `deny`) is not
     /// adopted, and the reason is returned in [`StartupRefresh::Rejected`].
     pub(crate) fn refresh_startup_primary_from(
@@ -1804,6 +1819,62 @@ mod tests {
         assert_eq!(snapshot_model(&options), "new");
         let adopted = options.startup_primary_ref().unwrap().unwrap();
         assert_eq!(adopted.anonymous_fallback.as_deref(), Some("deny"));
+    }
+
+    #[test]
+    fn the_primary_built_from_a_snapshot_follows_deny() {
+        let _guard = crate::tui::app::tests::CONFIG_HOME_LOCK.blocking_lock();
+        let _ovh = crate::tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let anon = |setting: &str| -> ShaiConfig {
+            serde_json::from_str(&format!(
+                r#"{{"providers":[{{"provider":"ovhcloud","env_vars":{{}},"model":"q","tool_method":"FunctionCall"}}],"selected_provider":0{setting}}}"#
+            ))
+            .unwrap()
+        };
+
+        // Deny from the file.
+        {
+            let _fb = crate::tui::app::tests::EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+            let options = snapshot_options(Ok(anon(r#","anonymous_fallback":"deny""#)));
+            let error = options.startup_primary_config().unwrap_err();
+            assert!(
+                error.to_string().contains("Anonymous fallback is disabled"),
+                "{error}"
+            );
+            let error =
+                crate::tui::app::App::load_initial_prepared(None, options.startup_primary_ref())
+                    .err()
+                    .expect("the TUI primary is refused too")
+                    .to_string();
+            assert!(error.contains("Anonymous fallback is disabled"), "{error}");
+        }
+
+        // Deny from the environment only.
+        {
+            let _fb = crate::tui::app::tests::EnvVarGuard::set(
+                "SHAI_ANONYMOUS_FALLBACK",
+                Some(std::ffi::OsStr::new("deny")),
+            );
+            let options = snapshot_options(Ok(anon("")));
+            assert!(options.startup_primary_config().is_err());
+            assert!(crate::tui::app::App::load_initial_prepared(
+                None,
+                options.startup_primary_ref()
+            )
+            .is_err());
+        }
+
+        // Prompt mode keeps the snapshot as it is.
+        {
+            let _fb = crate::tui::app::tests::EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+            let options = snapshot_options(Ok(anon("")));
+            assert!(options.startup_primary_config().is_ok());
+            assert!(crate::tui::app::App::load_initial_prepared(
+                None,
+                options.startup_primary_ref()
+            )
+            .is_ok());
+        }
     }
 
     #[test]

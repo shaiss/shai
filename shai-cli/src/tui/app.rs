@@ -164,11 +164,10 @@ impl App<'_> {
                 })
             }
             None => {
-                let primary = match startup_primary {
-                    Some(Ok(config)) => config.clone(),
-                    Some(Err(err)) => return Err(err.clone().into()),
-                    None => SessionOptions::primary_config()?,
-                };
+                // The snapshot may have been kept for a keyed named agent
+                // while the primary itself is refused by the policy, so it
+                // goes through the same check as any other primary load.
+                let primary = SessionOptions::primary_from_snapshot(startup_primary)?;
                 Ok(PreparedAgent::Primary(primary))
             }
         }

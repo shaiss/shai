@@ -501,18 +501,39 @@ impl ShaiConfig {
 
     /// True when this provider entry would talk to OVHcloud anonymously.
     pub fn provider_is_anonymous_ovh(provider: &str, env_vars: &HashMap<String, String>) -> bool {
-        if provider != "ovhcloud" {
-            return false;
-        }
-        // Two spellings of one key with different values could leave the
-        // client with either value: count that as no key.
-        if env_spelling_conflict(env_vars).is_some() {
+        provider_is_anonymous_ovh_by(provider, env_vars, |name| env_map_key(name).into_owned())
+    }
+}
+
+/// [`ShaiConfig::provider_is_anonymous_ovh`] with the name folding passed in.
+///
+/// Only conflicting spellings of `OVH_API_KEY` itself count as no key. A
+/// conflict on another variable says nothing about the key: building the
+/// client still refuses it ([`check_env_spellings`]), but it does not make
+/// a keyed entry anonymous.
+fn provider_is_anonymous_ovh_by(
+    provider: &str,
+    env_vars: &HashMap<String, String>,
+    fold: impl Fn(&str) -> String,
+) -> bool {
+    if provider != "ovhcloud" {
+        return false;
+    }
+    // Two spellings of the key with different values could leave the client
+    // with either value: count that as no key.
+    let key = fold("OVH_API_KEY");
+    let mut values = env_vars
+        .iter()
+        .filter(|(name, _)| fold(name) == key)
+        .map(|(_, value)| value.as_str());
+    if let Some(first) = values.next() {
+        if values.any(|value| value != first) {
             return true;
         }
-        let env = Self::env_vars_for_llm(env_vars);
-        !env.get(env_map_key("OVH_API_KEY").as_ref())
-            .is_some_and(|value| !value.trim().is_empty())
     }
+    let env = ShaiConfig::env_vars_for_llm(env_vars);
+    !env.get(env_map_key("OVH_API_KEY").as_ref())
+        .is_some_and(|value| !value.trim().is_empty())
 }
 
 /// The first variable name that two entries of `env_vars` both stand for
@@ -522,10 +543,6 @@ impl ShaiConfig {
 ///
 /// Such an entry is refused instead of picking one of the values, so the
 /// own-key check and the client that is built always see the same key.
-pub(crate) fn env_spelling_conflict(env_vars: &HashMap<String, String>) -> Option<String> {
-    env_spelling_conflict_by(env_vars, |name| env_map_key(name).into_owned())
-}
-
 fn env_spelling_conflict_by(
     env_vars: &HashMap<String, String>,
     fold: impl Fn(&str) -> String,
@@ -548,7 +565,7 @@ fn env_spelling_conflict_by(
 }
 
 /// Refuse an entry whose `env_vars` spell one variable more than one way
-/// with different values (see [`env_spelling_conflict`]).
+/// with different values (see [`env_spelling_conflict_by`]).
 pub(crate) fn check_env_spellings(env_vars: &HashMap<String, String>) -> Result<(), String> {
     check_env_spellings_by(env_vars, |name| env_map_key(name).into_owned())
 }
@@ -1328,6 +1345,50 @@ mod tests {
             assert!(message.contains("OVH_API_KEY"), "{message}");
             assert!(!message.contains("sk-test-FAKE"), "{message}");
         }
+    }
+
+    #[test]
+    fn only_a_conflict_on_the_ovh_key_makes_an_ovh_entry_anonymous() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        // Fold names the way Windows does, so this runs on every platform.
+        let fold = |name: &str| name.to_ascii_uppercase();
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+
+        // A valid key plus a conflict on another variable: still keyed, but
+        // the client is still refused because of the other variable.
+        let unrelated = env(&[
+            ("OVH_API_KEY", "sk-test-FAKE-0000"),
+            ("OVH_BASE_URL", "https://a.example.invalid/v1"),
+            ("ovh_base_url", "https://b.example.invalid/v1"),
+        ]);
+        assert!(!provider_is_anonymous_ovh_by("ovhcloud", &unrelated, fold));
+        let message = check_env_spellings_by(&unrelated, fold).unwrap_err();
+        assert!(message.contains("OVH_BASE_URL"), "{message}");
+
+        // A conflict on the key itself is still no key.
+        let on_key = env(&[
+            ("OVH_API_KEY", "sk-test-FAKE-0000"),
+            ("ovh_api_key", "sk-test-FAKE-0001"),
+            ("OVH_BASE_URL", "https://a.example.invalid/v1"),
+        ]);
+        assert!(provider_is_anonymous_ovh_by("ovhcloud", &on_key, fold));
+
+        // Both: the key conflict still counts, whatever sorts first.
+        let both = env(&[
+            ("AAA_OTHER", "1"),
+            ("aaa_other", "2"),
+            ("OVH_API_KEY", "sk-test-FAKE-0000"),
+            ("ovh_api_key", ""),
+        ]);
+        assert!(provider_is_anonymous_ovh_by("ovhcloud", &both, fold));
+
+        // Not OVH: never anonymous OVH.
+        assert!(!provider_is_anonymous_ovh_by("openai", &on_key, fold));
     }
 
     #[tokio::test]
