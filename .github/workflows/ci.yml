@@ -46,11 +46,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             binary_name: shai.exe
             asset_name: shai-windows-x86_64.exe
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             binary_name: shai
             asset_name: shai-macos-x86_64
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             binary_name: shai
             asset_name: shai-macos-aarch64
