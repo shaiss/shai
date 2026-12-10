@@ -188,6 +188,9 @@ impl ShaiConfig {
         config.roles = RolesConfig::default();
         config.prewalk = Lenient::unset();
         config.advisor = Lenient::unset();
+        // The same selection fix a load from disk applies, so a starter is
+        // used the same way on the run that downloads it as on later runs.
+        config.validate_provider();
         Ok(config)
     }
 
@@ -501,9 +504,64 @@ impl ShaiConfig {
         if provider != "ovhcloud" {
             return false;
         }
+        // Two spellings of one key with different values could leave the
+        // client with either value: count that as no key.
+        if env_spelling_conflict(env_vars).is_some() {
+            return true;
+        }
         let env = Self::env_vars_for_llm(env_vars);
         !env.get(env_map_key("OVH_API_KEY").as_ref())
             .is_some_and(|value| !value.trim().is_empty())
+    }
+}
+
+/// The first variable name that two entries of `env_vars` both stand for
+/// with different values, once names are compared the way the client map
+/// compares them ([`env_map_key`]: case-insensitive on Windows). Only the
+/// variable name is returned, never a value.
+///
+/// Such an entry is refused instead of picking one of the values, so the
+/// own-key check and the client that is built always see the same key.
+pub(crate) fn env_spelling_conflict(env_vars: &HashMap<String, String>) -> Option<String> {
+    env_spelling_conflict_by(env_vars, |name| env_map_key(name).into_owned())
+}
+
+fn env_spelling_conflict_by(
+    env_vars: &HashMap<String, String>,
+    fold: impl Fn(&str) -> String,
+) -> Option<String> {
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    let mut names: Vec<&String> = env_vars.keys().collect();
+    names.sort();
+    for name in names {
+        let value = env_vars[name].as_str();
+        let key = fold(name);
+        match seen.get(&key) {
+            Some(previous) if *previous != value => return Some(key),
+            Some(_) => {}
+            None => {
+                seen.insert(key, value);
+            }
+        }
+    }
+    None
+}
+
+/// Refuse an entry whose `env_vars` spell one variable more than one way
+/// with different values (see [`env_spelling_conflict`]).
+pub(crate) fn check_env_spellings(env_vars: &HashMap<String, String>) -> Result<(), String> {
+    check_env_spellings_by(env_vars, |name| env_map_key(name).into_owned())
+}
+
+fn check_env_spellings_by(
+    env_vars: &HashMap<String, String>,
+    fold: impl Fn(&str) -> String,
+) -> Result<(), String> {
+    match env_spelling_conflict_by(env_vars, fold) {
+        Some(name) => Err(format!(
+            "env_vars sets {name} more than once with different values; keep one spelling"
+        )),
+        None => Ok(()),
     }
 }
 
@@ -513,7 +571,19 @@ impl ShaiConfig {
 /// Only the agent or provider entry is consulted: process environment keys
 /// are ignored. A key that belongs to a different provider, or a blank
 /// value, does not count. Names are compared with [`env_map_key`].
+///
+/// When several names stand for the declared key (different case on
+/// Windows), every one of them must hold the same non-blank value: a blank
+/// or different spelling could be the one the client ends up using.
 pub fn provider_env_has_own_api_key(provider: &str, env_vars: &HashMap<String, String>) -> bool {
+    provider_env_has_own_api_key_by(provider, env_vars, |name| env_map_key(name).into_owned())
+}
+
+fn provider_env_has_own_api_key_by(
+    provider: &str,
+    env_vars: &HashMap<String, String>,
+    fold: impl Fn(&str) -> String,
+) -> bool {
     let Some(info) = LlmClient::list_providers()
         .into_iter()
         .find(|info| info.name == provider)
@@ -521,10 +591,18 @@ pub fn provider_env_has_own_api_key(provider: &str, env_vars: &HashMap<String, S
         return false;
     };
     info.env_vars.iter().any(|var| {
-        var.name.ends_with("_API_KEY")
-            && env_vars.iter().any(|(name, value)| {
-                env_map_key(name) == env_map_key(&var.name) && !value.trim().is_empty()
-            })
+        if !var.name.ends_with("_API_KEY") {
+            return false;
+        }
+        let key = fold(&var.name);
+        let mut values = env_vars
+            .iter()
+            .filter(|(name, _)| fold(name) == key)
+            .map(|(_, value)| value.as_str());
+        let Some(first) = values.next() else {
+            return false;
+        };
+        !first.trim().is_empty() && values.all(|value| value == first)
     })
 }
 
@@ -612,6 +690,8 @@ impl ShaiConfig {
         env_vars: &HashMap<String, String>,
         model: &str,
     ) -> Result<(LlmClient, String), Box<dyn std::error::Error>> {
+        check_env_spellings(env_vars)
+            .map_err(|e| format!("Failed to create {provider} client: {e}"))?;
         let env = Self::env_vars_for_llm(env_vars);
         let llm = LlmClient::create_provider_from_map(provider, &env)
             .map_err(|e| format!("Failed to create {provider} client: {e}"))?;
@@ -1190,6 +1270,63 @@ mod tests {
         match previous_openai {
             Some(value) => std::env::set_var("OPENAI_API_KEY", value),
             None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn a_downloaded_starter_selects_a_provider_that_exists() {
+        let pulled = ShaiConfig::from_pulled_json(
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"sk-test-FAKE-0000"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":1}"#,
+        )
+        .unwrap();
+        assert_eq!(pulled.selected_provider, 0);
+        assert_eq!(
+            pulled.get_selected_provider().map(|p| p.model.as_str()),
+            Some("gpt-4o")
+        );
+    }
+
+    #[test]
+    fn a_blank_or_different_spelling_of_the_provider_key_is_not_an_own_key() {
+        // Fold names the way Windows does, so this runs on every platform.
+        let fold = |name: &str| name.to_ascii_uppercase();
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let single = env(&[("OVH_API_KEY", "sk-test-FAKE-0000")]);
+        assert!(provider_env_has_own_api_key_by("ovhcloud", &single, fold));
+        assert!(check_env_spellings_by(&single, fold).is_ok());
+
+        let same = env(&[
+            ("OVH_API_KEY", "sk-test-FAKE-0000"),
+            ("ovh_api_key", "sk-test-FAKE-0000"),
+        ]);
+        assert!(provider_env_has_own_api_key_by("ovhcloud", &same, fold));
+        assert!(check_env_spellings_by(&same, fold).is_ok());
+
+        for conflicting in [
+            env(&[("OVH_API_KEY", "sk-test-FAKE-0000"), ("ovh_api_key", "")]),
+            env(&[("OVH_API_KEY", "sk-test-FAKE-0000"), ("Ovh_Api_Key", "  ")]),
+            env(&[("OVH_API_KEY", ""), ("ovh_api_key", "sk-test-FAKE-0000")]),
+            env(&[
+                ("OVH_API_KEY", "sk-test-FAKE-0000"),
+                ("ovh_api_key", "sk-test-FAKE-0001"),
+            ]),
+        ] {
+            assert!(
+                !provider_env_has_own_api_key_by("ovhcloud", &conflicting, fold),
+                "conflicting spellings must not count as an own key"
+            );
+            assert_eq!(
+                env_spelling_conflict_by(&conflicting, fold).as_deref(),
+                Some("OVH_API_KEY")
+            );
+            let message = check_env_spellings_by(&conflicting, fold).unwrap_err();
+            assert!(message.contains("OVH_API_KEY"), "{message}");
+            assert!(!message.contains("sk-test-FAKE"), "{message}");
         }
     }
 

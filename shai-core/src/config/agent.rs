@@ -212,31 +212,37 @@ fn default_max_trace_chars() -> usize {
     85000
 }
 
-fn llm_provider_from_config(shai_config: &ShaiConfig) -> AgentProviderConfig {
-    let provider_config = shai_config
-        .get_selected_provider()
-        .expect("No provider configured in default config");
-
-    AgentProviderConfig {
+/// The selected provider of `shai_config` as an agent provider, or `None`
+/// when the config selects no provider (an empty `providers` list).
+fn llm_provider_from_config(shai_config: &ShaiConfig) -> Option<AgentProviderConfig> {
+    let provider_config = shai_config.get_selected_provider()?;
+    Some(AgentProviderConfig {
         provider: provider_config.provider.clone(),
         env_vars: provider_config.env_vars.clone(),
         model: provider_config.model.clone(),
         tool_method: provider_config.tool_method,
-    }
+    })
 }
 
 fn default_llm_provider() -> AgentProviderConfig {
     // Used when an agent file omits `llm_provider` and is deserialized
     // without going through [`AgentConfig::load`]. `load` refuses a broken
     // auth config before this is called.
+    let builtin = || {
+        llm_provider_from_config(&ShaiConfig::default())
+            .expect("the built-in default config selects a provider")
+    };
     match ShaiConfig::primary() {
-        Ok(config) => llm_provider_from_config(&config),
+        Ok(config) => llm_provider_from_config(&config).unwrap_or_else(|| {
+            tracing::error!("auth config selects no provider while defaulting an agent's provider");
+            builtin()
+        }),
         Err(error) => {
             tracing::error!(
                 "broken auth config while defaulting an agent's provider: {}",
                 error
             );
-            llm_provider_from_config(&ShaiConfig::default())
+            builtin()
         }
     }
 }
@@ -260,7 +266,18 @@ pub(crate) fn agent_config_from_value(
             primary.as_ref(),
         )?;
         let config = ShaiConfig::primary_from(Ok(primary?))?;
-        value["llm_provider"] = serde_json::to_value(llm_provider_from_config(&config))?;
+        // An auth config with no provider has nothing for this agent to
+        // inherit: refuse it as a load error instead of panicking.
+        let Some(inherited) = llm_provider_from_config(&config) else {
+            return Err(crate::config::roles::PrimaryConfigError::Other(
+                "the agent has no llm_provider of its own and the auth config selects no \
+                 provider to inherit. Run `shai auth` to configure one, or give the agent \
+                 its own llm_provider"
+                    .to_string(),
+            )
+            .into());
+        };
+        value["llm_provider"] = serde_json::to_value(inherited)?;
         return deserialize_agent_shape(&value, path);
     }
     let agent = deserialize_agent_shape(&value, path)?;
@@ -626,6 +643,33 @@ impl AgentConfig {
         Ok(Self::agents_dir_path()?.join(format!("{}.config", agent_name)))
     }
 
+    /// The agent file that counts for `agent_name`: the `.config.json` file
+    /// when there is any entry at that path, and the legacy `.config` file
+    /// only when there is none. An entry that is there but cannot be read
+    /// (a link to nothing, say) still counts, so reading it reports the
+    /// error instead of loading a different file. `None` when neither is
+    /// there.
+    fn agent_file_path(agent_name: &str) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+        for path in [
+            Self::agent_config_path(agent_name)?,
+            Self::legacy_agent_config_path(agent_name)?,
+        ] {
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "the config file {} could not be loaded (read error: {})",
+                        path.display(),
+                        error.kind()
+                    )
+                    .into())
+                }
+                Ok(_) => return Ok(Some(path)),
+            }
+        }
+        Ok(None)
+    }
+
     /// Load an agent config from file
     pub fn load(agent_name: &str) -> Result<Self, Box<dyn std::error::Error>> {
         Self::load_with_primary(agent_name, None)
@@ -647,20 +691,17 @@ impl AgentConfig {
         agent_name: &str,
         primary: Option<Result<&ShaiConfig, &crate::config::roles::PrimaryConfigError>>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let config_path = Self::agent_config_path(agent_name)?;
-
-        if config_path.exists() {
-            let content_bytes = std::fs::read(&config_path)?;
-            return Self::from_bytes_with_primary_result(&content_bytes, &config_path, primary);
-        }
-
-        let legacy_path = Self::legacy_agent_config_path(agent_name)?;
-        if legacy_path.exists() {
-            let content_bytes = std::fs::read(&legacy_path)?;
-            return Self::from_bytes_with_primary_result(&content_bytes, &legacy_path, primary);
-        }
-
-        Err(format!("Agent config '{}' does not exist", agent_name).into())
+        let Some(path) = Self::agent_file_path(agent_name)? else {
+            return Err(format!("Agent config '{}' does not exist", agent_name).into());
+        };
+        let content_bytes = std::fs::read(&path).map_err(|error| {
+            format!(
+                "the config file {} could not be loaded ({})",
+                path.display(),
+                crate::config::roles::describe_load_error(&error)
+            )
+        })?;
+        Self::from_bytes_with_primary_result(&content_bytes, &path, primary)
     }
 
     #[cfg(test)]
@@ -692,7 +733,7 @@ impl AgentConfig {
             None => {
                 let raw = ShaiConfig::load_for_roles();
                 if has_explicit_provider {
-                    raw.map_err(crate::config::roles::PrimaryConfigError::from_role_error)
+                    crate::config::roles::PrimaryConfigError::policy_source(raw)
                 } else {
                     ShaiConfig::primary_from(raw)
                 }
@@ -747,13 +788,7 @@ impl AgentConfig {
     /// The explicit `llm_provider` object from the named agent's file, if any.
     /// Does not fill an omitted field from the global auth config.
     fn explicit_llm_provider(agent_name: &str) -> Option<serde_json::Value> {
-        let path = match Self::agent_config_path(agent_name) {
-            Ok(path) if path.exists() => path,
-            _ => match Self::legacy_agent_config_path(agent_name) {
-                Ok(path) if path.exists() => path,
-                _ => return None,
-            },
-        };
+        let path = Self::agent_file_path(agent_name).ok()??;
         let bytes = std::fs::read(&path).ok()?;
         let stripped = StripComments::new(&bytes[..]);
         let value = serde_json::from_reader::<_, serde_json::Value>(stripped).ok()?;
@@ -765,12 +800,13 @@ impl AgentConfig {
     /// `None` when the file omits `llm_provider` or cannot be read.
     pub fn explicit_provider_is_anonymous_ovh(agent_name: &str) -> Option<bool> {
         let provider = Self::explicit_llm_provider(agent_name)?;
-        let name = provider.get("provider")?.as_str()?;
-        let env_vars = provider
-            .get("env_vars")
-            .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value.clone()).ok())
-            .unwrap_or_default();
-        Some(ShaiConfig::provider_is_anonymous_ovh(name, &env_vars))
+        // Read the provider the way the loader does, so every form serde
+        // accepts is classified by what it says.
+        let provider = serde_json::from_value::<AgentProviderConfig>(provider).ok()?;
+        Some(ShaiConfig::provider_is_anonymous_ovh(
+            &provider.provider,
+            &provider.env_vars,
+        ))
     }
 
     /// How a named agent's own file supplies credentials.
@@ -782,12 +818,18 @@ impl AgentConfig {
     /// file, or a readable file that omits `llm_provider`, is
     /// [`NamedAgentOwnAuth::InheritsPrimary`].
     pub fn try_own_resolved_auth(agent_name: &str) -> Result<NamedAgentOwnAuth, String> {
-        let path = match Self::agent_config_path(agent_name) {
-            Ok(path) if path.exists() => path,
-            _ => match Self::legacy_agent_config_path(agent_name) {
-                Ok(path) if path.exists() => path,
-                _ => return Ok(NamedAgentOwnAuth::from_own_file(None)),
-            },
+        let path = match Self::agent_file_path(agent_name) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(NamedAgentOwnAuth::from_own_file(None)),
+            Err(error) => {
+                // No agents directory can be found (no home directory):
+                // there is no file, as before. An entry that cannot be
+                // inspected is reported.
+                if Self::agents_dir_path().is_err() {
+                    return Ok(NamedAgentOwnAuth::from_own_file(None));
+                }
+                return Err(error.to_string());
+            }
         };
         let bytes = std::fs::read(&path).map_err(|error| {
             format!(
@@ -819,20 +861,24 @@ impl AgentConfig {
         let Some(provider) = value.get("llm_provider") else {
             return Ok(NamedAgentOwnAuth::from_own_file(None));
         };
-        let name = provider
-            .get("provider")
-            .and_then(|value| value.as_str())
-            .unwrap_or("");
-        let env_vars = provider
-            .get("env_vars")
-            .and_then(|value| serde_json::from_value::<HashMap<String, String>>(value.clone()).ok())
-            .unwrap_or_default();
+        // Classify the provider deserialization accepted (an object or any
+        // other form serde takes for it), not raw object fields.
+        let provider =
+            serde_json::from_value::<AgentProviderConfig>(provider.clone()).map_err(|error| {
+                format!(
+                    "the config file {} could not be loaded ({})",
+                    path.display(),
+                    crate::config::roles::describe_load_error(&error)
+                )
+            })?;
+        let name = provider.provider.as_str();
+        let env_vars = &provider.env_vars;
         // File-only: a key in the process environment, or a *_API_KEY that
         // belongs to a different provider, must not classify this agent as
         // Keyed. `provider_is_anonymous_ovh` cannot be used for this branch
         // because it merges the process environment; the ovhcloud name check
         // is the same first clause that function uses.
-        Ok(NamedAgentOwnAuth::from_own_file(Some((name, &env_vars))))
+        Ok(NamedAgentOwnAuth::from_own_file(Some((name, env_vars))))
     }
 
     /// How a named agent's own file supplies credentials when the file is
@@ -960,6 +1006,33 @@ mod broken_config_fallback_tests {
         .unwrap()
     }
 
+    /// Holds the env lock with `SHAI_ANONYMOUS_FALLBACK` unset, restoring
+    /// it on drop (also on panic), so a test that expects `prompt` does not
+    /// depend on the live environment or on a parallel test.
+    struct PromptEnv {
+        previous: Option<std::ffi::OsString>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for PromptEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", value),
+                None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+            }
+        }
+    }
+
+    fn prompt_env() -> PromptEnv {
+        let lock = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+        PromptEnv {
+            previous,
+            _lock: lock,
+        }
+    }
+
     fn broken() -> Result<ShaiConfig, crate::config::roles::PrimaryConfigError> {
         ShaiConfig::primary_from_with_env(
             Err(RoleError::ConfigInvalid {
@@ -984,6 +1057,7 @@ mod broken_config_fallback_tests {
     #[test]
     fn a_named_agent_without_its_own_provider_uses_the_auth_config_or_the_default_if_it_is_missing()
     {
+        let _env = prompt_env();
         let cfg: ShaiConfig = serde_json::from_str(
             r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
         )
@@ -1018,9 +1092,114 @@ mod broken_config_fallback_tests {
 
     #[test]
     fn a_named_agent_that_names_its_own_provider_loads_even_if_the_auth_config_is_broken() {
+        let _env = prompt_env();
         let loaded = agent_config_from_value(agent_json(true), broken(), None).unwrap();
         assert_eq!(loaded.llm_provider.provider, "openai");
         assert_eq!(loaded.llm_provider.model, "gpt-4o");
+    }
+
+    #[test]
+    fn an_inheriting_agent_with_no_selected_provider_is_an_error_not_a_panic() {
+        let _env = prompt_env();
+        let empty: ShaiConfig =
+            serde_json::from_str(r#"{"providers":[],"selected_provider":0}"#).unwrap();
+        let error = agent_config_from_value(agent_json(false), Ok(empty.clone()), None)
+            .map(|_| ())
+            .expect_err("an auth config with no provider has nothing to inherit");
+        assert!(
+            error
+                .downcast_ref::<crate::config::roles::PrimaryConfigError>()
+                .is_some(),
+            "a typed refusal, got {error}"
+        );
+        assert!(error.to_string().contains("selects no provider"), "{error}");
+
+        // An agent with its own provider does not use the primary provider.
+        let loaded = agent_config_from_value(agent_json(true), Ok(empty), None).unwrap();
+        assert_eq!(loaded.llm_provider.provider, "openai");
+    }
+
+    fn agents_home() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agents = dir.path().join("shai").join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        (dir, agents)
+    }
+
+    #[test]
+    fn a_provider_written_as_a_positional_array_is_classified_by_its_contents() {
+        use super::NamedAgentOwnAuth;
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = prompt_env();
+        let (dir, agents) = agents_home();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        std::fs::write(
+            agents.join("arr.config.json"),
+            r#"{"name":"arr","description":"x","llm_provider":["openai",{"OPENAI_API_KEY":"sk-test-FAKE-0000"},"gpt-4o","FunctionCall"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            agents.join("anonarr.config.json"),
+            r#"{"name":"anonarr","description":"x","llm_provider":["ovhcloud",{},"qwen","FunctionCall"]}"#,
+        )
+        .unwrap();
+
+        // The loader accepts this form, so the classification must agree.
+        let loaded = AgentConfig::load_with_primary("arr", Some(&ShaiConfig::default())).unwrap();
+        assert_eq!(loaded.llm_provider.provider, "openai");
+        assert_eq!(
+            AgentConfig::try_own_resolved_auth("arr"),
+            Ok(NamedAgentOwnAuth::Keyed)
+        );
+        assert_eq!(
+            AgentConfig::explicit_provider_is_anonymous_ovh("arr"),
+            Some(false)
+        );
+        assert_eq!(
+            AgentConfig::try_own_resolved_auth("anonarr"),
+            Ok(NamedAgentOwnAuth::AnonymousOvh)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_modern_agent_file_is_an_error_not_the_legacy_file() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = prompt_env();
+        let (dir, agents) = agents_home();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        std::os::unix::fs::symlink(
+            agents.join("nowhere.json"),
+            agents.join("reviewer.config.json"),
+        )
+        .unwrap();
+        std::fs::write(
+            agents.join("reviewer.config"),
+            r#"{"name":"reviewer","description":"legacy","llm_provider":{"provider":"openai","env_vars":{"OPENAI_API_KEY":"sk-test-FAKE-0000"},"model":"gpt-4o","tool_method":"FunctionCall"}}"#,
+        )
+        .unwrap();
+
+        let load = AgentConfig::load_with_primary("reviewer", Some(&ShaiConfig::default()));
+        let message = load
+            .map(|_| ())
+            .expect_err("must not load the legacy file")
+            .to_string();
+        assert!(message.contains("reviewer.config.json"), "{message}");
+        let classified = AgentConfig::try_own_resolved_auth("reviewer")
+            .expect_err("must not classify the legacy file");
+        assert!(classified.contains("reviewer.config.json"), "{classified}");
+        assert_eq!(
+            AgentConfig::explicit_provider_is_anonymous_ovh("reviewer"),
+            None
+        );
+
+        // With no modern entry at all, the legacy file is used.
+        std::fs::remove_file(agents.join("reviewer.config.json")).unwrap();
+        assert!(AgentConfig::load_with_primary("reviewer", Some(&ShaiConfig::default())).is_ok());
     }
 
     #[test]
@@ -1053,6 +1232,7 @@ mod broken_config_fallback_tests {
         let _guard = crate::config::test_env::XDG_CONFIG_HOME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = prompt_env();
         let dir = tempfile::TempDir::new().unwrap();
         let shai = dir.path().join("shai");
         std::fs::create_dir_all(shai.join("agents")).unwrap();

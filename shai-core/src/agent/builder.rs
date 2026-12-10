@@ -72,6 +72,39 @@ impl AgentBuilder {
         }
     }
 
+    /// [`AgentBuilder::create_with_primary`] with the startup result the
+    /// caller recorded, which may be a primary that was missing under
+    /// `deny`. That result is used for both loading and construction, so the
+    /// auth file is not read again. `None` reads it.
+    pub async fn create_with_primary_result(
+        config_name: Option<String>,
+        primary: Option<Result<&ShaiConfig, &crate::config::roles::PrimaryConfigError>>,
+    ) -> Result<Self, AgentError> {
+        let primary = match primary {
+            Some(Ok(config)) => return Self::create_with_primary(config_name, Some(config)).await,
+            Some(Err(error)) => error,
+            None => return Self::create_with_primary(config_name, None).await,
+        };
+        let Some(name) = config_name else {
+            // No agent of its own: the primary it would run on was refused.
+            return Err(AgentError::PrimaryConfig(primary.clone()));
+        };
+        let config =
+            AgentConfig::load_with_primary_result(&name, Some(Err(primary))).map_err(|e| {
+                if let Some(primary_err) =
+                    e.downcast_ref::<crate::config::roles::PrimaryConfigError>()
+                {
+                    AgentError::PrimaryConfig(primary_err.clone())
+                } else {
+                    AgentError::ConfigurationError(format!(
+                        "Failed to load agent '{}': {}",
+                        name, e
+                    ))
+                }
+            })?;
+        Self::from_config_with_primary_result(config, Some(Err(primary))).await
+    }
+
     /// Create a default AgentBuilder using ShaiConfig LLM and default tools
     pub async fn default() -> Result<Self, AgentError> {
         Self::default_from(None).await
@@ -270,15 +303,27 @@ impl AgentBuilder {
     }
 
     async fn from_config_with_primary(
-        mut config: AgentConfig,
+        config: AgentConfig,
         primary: Option<&ShaiConfig>,
+    ) -> Result<Self, AgentError> {
+        Self::from_config_with_primary_result(config, primary.map(Ok)).await
+    }
+
+    /// [`AgentBuilder::from_config`], checking `anonymous_fallback` against a
+    /// startup snapshot the caller already resolved (including a primary
+    /// that was recorded as missing) instead of reading the auth config
+    /// again. `None` reads it, as [`AgentBuilder::from_config`] does.
+    pub async fn from_config_with_primary_result(
+        mut config: AgentConfig,
+        primary: Option<Result<&ShaiConfig, &crate::config::roles::PrimaryConfigError>>,
     ) -> Result<Self, AgentError> {
         let loaded;
         let primary_res = match primary {
-            Some(cfg) => Ok(cfg),
+            Some(snapshot) => snapshot,
             None => {
-                loaded = ShaiConfig::load_for_roles()
-                    .map_err(crate::config::roles::PrimaryConfigError::from_role_error);
+                loaded = crate::config::roles::PrimaryConfigError::policy_source(
+                    ShaiConfig::load_for_roles(),
+                );
                 loaded.as_ref()
             }
         };
@@ -291,6 +336,12 @@ impl AgentBuilder {
         // Same resolution as a primary replacement: original user env, then
         // this agent's env_vars, and the model from the agent file. Do not
         // use create_provider, which would inherit a live primary's export.
+        crate::config::config::check_env_spellings(&config.llm_provider.env_vars).map_err(|e| {
+            AgentError::LlmError(format!(
+                "Failed to create {} client: {e}",
+                config.llm_provider.provider
+            ))
+        })?;
         let resolved_env = ShaiConfig::env_vars_for_llm(&config.llm_provider.env_vars);
         let llm_client =
             LlmClient::create_provider_from_map(&config.llm_provider.provider, &resolved_env)
@@ -798,6 +849,96 @@ mod tests {
             Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
             None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
         }
+    }
+
+    #[test]
+    fn from_config_with_primary_result_uses_the_snapshot_not_the_auth_file() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = ENV_TEST_LOCK.blocking_lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let prev_fb = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai_dir = dir.path().join("shai");
+        std::fs::create_dir_all(&shai_dir).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let keyed = || -> AgentConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "keyed",
+                "description": "own key",
+                "llm_provider": {
+                    "provider": "openai",
+                    "env_vars": {"OPENAI_API_KEY": "sk-test-FAKE-0000"},
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }
+            }))
+            .unwrap()
+        };
+        let keyless_ollama = || -> AgentConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "local",
+                "description": "keyless",
+                "llm_provider": {
+                    "provider": "ollama",
+                    "env_vars": {"OLLAMA_BASE_URL": "http://127.0.0.1:9/v1"},
+                    "model": "llama3",
+                    "tool_method": "FunctionCall"
+                }
+            }))
+            .unwrap()
+        };
+
+        // No auth file and no policy anywhere: a keyless local agent still
+        // builds (a missing file is not a `deny` decision).
+        let no_file = rt.block_on(AgentBuilder::from_config(keyless_ollama()));
+
+        // A readable auth file whose policy is invalid replaced the one the
+        // session started with.
+        std::fs::write(
+            shai_dir.join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"sk-test-FAKE-0000"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"bogus"}"#,
+        )
+        .unwrap();
+        let from_disk = rt.block_on(AgentBuilder::from_config(keyed()));
+        let missing = crate::config::roles::PrimaryConfigError::Missing;
+        let from_missing = rt.block_on(AgentBuilder::from_config_with_primary_result(
+            keyed(),
+            Some(Err(&missing)),
+        ));
+        let keyless_missing = rt.block_on(AgentBuilder::from_config_with_primary_result(
+            keyless_ollama(),
+            Some(Err(&missing)),
+        ));
+
+        match prev_fb {
+            Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
+            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+        }
+        assert!(
+            no_file.is_ok(),
+            "{:?}",
+            no_file.err().map(|e| e.to_string())
+        );
+        assert!(
+            from_disk.is_err(),
+            "reading the file sees the invalid policy"
+        );
+        assert!(
+            from_missing.is_ok(),
+            "a keyed agent builds from a recorded missing primary: {:?}",
+            from_missing.err().map(|e| e.to_string())
+        );
+        assert!(
+            keyless_missing.is_err(),
+            "a recorded missing primary is a deny decision for a keyless agent"
+        );
     }
 
     #[test]

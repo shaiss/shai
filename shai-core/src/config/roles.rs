@@ -768,6 +768,25 @@ impl PrimaryConfigError {
         }
     }
 
+    /// A raw auth-config load for checking an explicit provider's own
+    /// credentials. Unlike [`Self::from_role_error`], a missing file is not
+    /// turned into [`Self::Missing`], which stands for a `deny` decision: no
+    /// file says nothing about the policy, so an empty config with no
+    /// `anonymous_fallback` key stands in for it. Only use the result for
+    /// [`ShaiConfig::enforce_provider_anonymous_fallback`].
+    pub fn policy_source(
+        raw: Result<ShaiConfig, RoleError>,
+    ) -> Result<ShaiConfig, PrimaryConfigError> {
+        match raw {
+            Ok(config) => Ok(config),
+            Err(RoleError::ConfigMissing) => Ok(ShaiConfig {
+                providers: Vec::new(),
+                ..ShaiConfig::default()
+            }),
+            Err(error) => Err(Self::from_role_error(error)),
+        }
+    }
+
     /// A missing/refused or unusable auth config is a refused start (exit 2).
     pub fn is_refused_start(&self) -> bool {
         true
@@ -823,9 +842,15 @@ impl ShaiConfig {
             .as_ref()
             .ok()
             .and_then(|config| config.anonymous_fallback.as_deref());
-        let resolution = resolve_anonymous_fallback(config_setting, env_setting.as_deref());
+        let mut resolution = resolve_anonymous_fallback(config_setting, env_setting.as_deref());
         if let Some(message) = resolution.invalid {
             return Err(PrimaryConfigError::Other(message));
+        }
+        // `Missing` is only ever produced by a `deny` decision (see
+        // `primary_from_with_env`). Keep that decision even if the
+        // environment no longer says `deny` when this check runs.
+        if matches!(primary, Err(PrimaryConfigError::Missing)) {
+            resolution.mode = AnonymousFallbackMode::Deny;
         }
         if situation == FallbackSituation::AnonymousOvh {
             if let Err(err) = primary {
@@ -2724,5 +2749,46 @@ mod tests {
             "openai_compatible must stay ConfigOnly: {message}"
         );
         assert!(!message.contains(USER_KEY), "{message}");
+    }
+
+    #[test]
+    fn a_missing_primary_keeps_deny_for_named_agents_when_the_env_is_unset() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+
+        let missing =
+            ShaiConfig::primary_from_with_env(Err(RoleError::ConfigMissing), Some("deny"))
+                .unwrap_err();
+        assert_eq!(missing, PrimaryConfigError::Missing);
+
+        let keyless = std::collections::HashMap::from([(
+            "OLLAMA_BASE_URL".to_string(),
+            "http://127.0.0.1:9/v1".to_string(),
+        )]);
+        let keyless_result =
+            ShaiConfig::enforce_provider_anonymous_fallback("ollama", &keyless, Err(&missing));
+        let inherits =
+            ShaiConfig::enforce_fallback_situation(FallbackSituation::MissingConfig, Err(&missing));
+        let keyed = std::collections::HashMap::from([(
+            "OPENAI_API_KEY".to_string(),
+            "sk-test-FAKE-0000".to_string(),
+        )]);
+        let keyed_result =
+            ShaiConfig::enforce_provider_anonymous_fallback("openai", &keyed, Err(&missing));
+
+        match previous {
+            Some(value) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", value),
+            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+        }
+        assert!(
+            keyless_result.is_err(),
+            "a keyless named agent must be refused when the primary was refused as missing"
+        );
+        assert!(inherits.is_err(), "an inheriting agent must be refused too");
+        assert!(
+            keyed_result.is_ok(),
+            "an agent with its own key still loads: {keyed_result:?}"
+        );
     }
 }

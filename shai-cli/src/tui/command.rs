@@ -472,8 +472,9 @@ impl CommandRegistry {
                     .await?;
             }
             "/agent" => {
-                app.ui_state.agent_picker = Some(super::agent_picker::AgentPicker::new(
+                app.ui_state.agent_picker = Some(super::agent_picker::AgentPicker::with_primary(
                     app.status_bar.palette(),
+                    app.session_options.startup_primary_ref(),
                 ));
             }
             _ => {

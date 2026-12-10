@@ -93,9 +93,12 @@ impl AppHeadless {
                 self.session_options.startup_primary_ref(),
             )
             .map_err(|e| SessionStartError::from_start(Some(&agent_name), e))?;
-            let mut builder = AgentBuilder::from_config(config)
-                .await
-                .map_err(|e| SessionStartError::from_start(Some(&agent_name), e.into()))?;
+            let mut builder = AgentBuilder::from_config_with_primary_result(
+                config,
+                self.session_options.startup_primary_ref(),
+            )
+            .await
+            .map_err(|e| SessionStartError::from_start(Some(&agent_name), e.into()))?;
 
             // --tools / --remove narrow the agent's own tools, never widen them
             if tools.is_some() || remove.is_some() {

@@ -27,6 +27,11 @@ pub struct SessionManagerConfig {
     /// Auth config loaded at serve startup. Sessions build default agents
     /// from this snapshot instead of reading the file again.
     pub primary: Option<Arc<ShaiConfig>>,
+    /// The auth config was missing at serve startup under `deny`, so only
+    /// a default agent with its own key could start the server. When set
+    /// (and `primary` is `None`), sessions are built against that recorded
+    /// result instead of reading the auth file again.
+    pub primary_missing: bool,
     /// Default agent name used when requests omit an agent or pass `"default"`.
     pub default_agent: Option<String>,
 }
@@ -38,6 +43,7 @@ impl Default for SessionManagerConfig {
             ephemeral: false,
             allow_all_tools: false,
             primary: None,
+            primary_missing: false,
             default_agent: None,
         }
     }
@@ -50,6 +56,7 @@ impl std::fmt::Debug for SessionManagerConfig {
             .field("ephemeral", &self.ephemeral)
             .field("allow_all_tools", &self.allow_all_tools)
             .field("primary", &self.primary.as_ref().map(|_| "<redacted>"))
+            .field("primary_missing", &self.primary_missing)
             .field("default_agent", &self.default_agent)
             .finish()
     }
@@ -63,6 +70,7 @@ pub struct SessionManager {
     ephemeral: bool,
     allow_all_tools: bool,
     primary: Option<Arc<ShaiConfig>>,
+    primary_missing: bool,
     default_agent: Option<String>,
 }
 
@@ -74,6 +82,7 @@ impl SessionManager {
             ephemeral: config.ephemeral,
             allow_all_tools: config.allow_all_tools,
             primary: config.primary,
+            primary_missing: config.primary_missing,
             default_agent: config.default_agent,
         }
     }
@@ -125,12 +134,15 @@ impl SessionManager {
 
         // Build the agent from the startup config snapshot so a later edit
         // of the auth file cannot change credentials mid-server.
-        let builder =
-            AgentBuilder::create_with_primary(agent_name.clone(), self.primary.as_deref())
-                .await
-                .map_err(|e| {
-                    AgentError::ExecutionError(format!("Failed to create agent: {}", e))
-                })?;
+        let missing = shai_core::config::roles::PrimaryConfigError::Missing;
+        let startup = match (self.primary.as_deref(), self.primary_missing) {
+            (Some(config), _) => Some(Ok(config)),
+            (None, true) => Some(Err(&missing)),
+            (None, false) => None,
+        };
+        let builder = AgentBuilder::create_with_primary_result(agent_name.clone(), startup)
+            .await
+            .map_err(|e| AgentError::ExecutionError(format!("Failed to create agent: {}", e)))?;
 
         let mut agent = self.prepare_agent(builder, trace).build();
 
@@ -860,6 +872,105 @@ mod tests {
 
         restore();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_primary_recorded_missing_at_startup_is_used_instead_of_the_auth_file() {
+        let _guard = ENV_LOCK.lock().await;
+
+        let dir = scratch_dir();
+        let shai_dir = dir.join("config").join("shai");
+        let agents_dir = shai_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        std::fs::write(
+            agents_dir.join("keyed.config.json"),
+            r#"{
+                "name": "keyed",
+                "description": "own key",
+                "llm_provider": {
+                    "provider": "openai",
+                    "env_vars": {"OPENAI_API_KEY": "sk-test-FAKE-0000"},
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }
+            }"#,
+        )
+        .unwrap();
+        // After the server started with no auth file, one appears whose
+        // policy is invalid.
+        std::fs::write(
+            shai_dir.join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"sk-test-FAKE-0000"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"bogus"}"#,
+        )
+        .unwrap();
+
+        let keys = [
+            "XDG_CONFIG_HOME",
+            "HOME",
+            "SHAI_SESSION_PERSIST_ENABLE",
+            "SHAI_ANONYMOUS_FALLBACK",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+        ];
+        let prev: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        std::env::set_var("XDG_CONFIG_HOME", dir.join("config"));
+        std::env::set_var("HOME", dir.join("home"));
+        std::env::set_var("SHAI_SESSION_PERSIST_ENABLE", "false");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+        std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:9");
+        std::env::set_var("HTTP_PROXY", "http://127.0.0.1:9");
+
+        let manager = |primary_missing| {
+            SessionManager::new(SessionManagerConfig {
+                primary: None,
+                primary_missing,
+                default_agent: Some("keyed".to_string()),
+                ..SessionManagerConfig::default()
+            })
+        };
+        let recorded = manager(true);
+        let with_record = recorded
+            .create_new_session("req-missing", "sess-missing", None, true)
+            .await
+            .map(|session| session.agent_name.clone());
+        let _ = recorded
+            .cancel_session(&"req-missing".to_string(), "sess-missing")
+            .await;
+        let unrecorded = manager(false);
+        let without_record = unrecorded
+            .create_new_session("req-disk", "sess-disk", None, true)
+            .await
+            .map(|_| ());
+        let no_agent = SessionManager::new(SessionManagerConfig {
+            primary: None,
+            primary_missing: true,
+            default_agent: None,
+            ..SessionManagerConfig::default()
+        })
+        .create_new_session("req-none", "sess-none", None, true)
+        .await
+        .map(|_| ());
+
+        for (k, v) in keys.iter().zip(prev) {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        match &with_record {
+            Ok(name) => assert_eq!(name, "keyed"),
+            Err(error) => panic!("the keyed default agent keeps working: {error}"),
+        }
+        assert!(
+            without_record.is_err(),
+            "reading the file sees the invalid policy"
+        );
+        assert!(
+            no_agent.is_err(),
+            "without an agent of its own, a recorded missing primary is refused"
+        );
     }
 
     #[tokio::test]

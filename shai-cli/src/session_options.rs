@@ -153,11 +153,11 @@ pub enum StartupRefresh {
     /// so a replacement that is not installed can put it back with
     /// [`SessionOptions::restore_startup_primary`].
     Adopted(Result<ShaiConfig, PrimaryConfigError>),
-    /// The snapshot is kept: there is none recorded, or the file is missing
-    /// or unreadable.
+    /// The snapshot is kept: there is none recorded, or the file is missing.
     Unchanged,
-    /// The saved config was refused, so the snapshot is kept. The caller
-    /// keeps the live agent and shows the reason.
+    /// The saved config was refused, or the file is there and could not be
+    /// read, so the snapshot is kept. The caller keeps the live agent and
+    /// shows the reason.
     Rejected(PrimaryConfigError),
 }
 
@@ -271,8 +271,10 @@ impl SessionOptions {
     /// [`SessionOptions::refresh_startup_primary_from_disk`] with the load
     /// result and the `anonymous_fallback` environment value passed in.
     ///
-    /// A missing or unreadable file keeps the current snapshot
-    /// ([`StartupRefresh::Unchanged`]). A snapshot that was `deny` stays
+    /// A missing file keeps the current snapshot
+    /// ([`StartupRefresh::Unchanged`]). A file that is there and cannot be
+    /// read is [`StartupRefresh::Rejected`], so the caller keeps the live
+    /// agent instead of rebuilding it and reporting an update. A snapshot that was `deny` stays
     /// `deny`: if the new file does not say `deny` itself, the setting is
     /// carried over into the adopted snapshot. A config that the policy
     /// refuses (an invalid setting, or anonymous OVH under `deny`) is not
@@ -285,8 +287,12 @@ impl SessionOptions {
         let Some(current) = self.startup_primary.as_ref() else {
             return StartupRefresh::Unchanged;
         };
-        let Ok(mut candidate) = fresh else {
-            return StartupRefresh::Unchanged;
+        let mut candidate = match fresh {
+            Ok(candidate) => candidate,
+            Err(RoleError::ConfigMissing) => return StartupRefresh::Unchanged,
+            Err(error) => {
+                return StartupRefresh::Rejected(PrimaryConfigError::from_role_error(error))
+            }
         };
         let was_deny = match current {
             Ok(config) => {
@@ -1750,21 +1756,33 @@ mod tests {
     }
 
     #[test]
-    fn refresh_keeps_the_snapshot_for_a_missing_or_unreadable_file() {
+    fn refresh_keeps_the_snapshot_for_a_missing_file() {
         let mut options = snapshot_options(Ok(openai_config(Some("deny"), "old")));
-        for fresh in [
-            RoleError::ConfigMissing,
-            RoleError::ConfigInvalid {
+        assert!(matches!(
+            options.refresh_startup_primary_from(Err(RoleError::ConfigMissing), None),
+            StartupRefresh::Unchanged
+        ));
+        assert_eq!(snapshot_model(&options), "old");
+    }
+
+    #[test]
+    fn refresh_rejects_an_unreadable_file_and_keeps_the_snapshot() {
+        let mut options = snapshot_options(Ok(openai_config(Some("deny"), "old")));
+        match options.refresh_startup_primary_from(
+            Err(RoleError::ConfigInvalid {
                 path: "auth.config.json".into(),
                 reason: "JSON syntax error at line 1 column 2".into(),
-            },
-        ] {
-            assert!(matches!(
-                options.refresh_startup_primary_from(Err(fresh), None),
-                StartupRefresh::Unchanged
-            ));
-            assert_eq!(snapshot_model(&options), "old");
+            }),
+            None,
+        ) {
+            StartupRefresh::Rejected(error) => {
+                let message = error.to_string();
+                assert!(message.contains("auth.config.json"), "{message}");
+                assert!(message.contains("could not be loaded"), "{message}");
+            }
+            other => panic!("an unreadable file must be rejected, got {other:?}"),
         }
+        assert_eq!(snapshot_model(&options), "old");
     }
 
     #[test]

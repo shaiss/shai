@@ -613,8 +613,21 @@ async fn fetch_and_save_default_config(default_config_url: Option<String>) -> Sh
         ShaiConfig::default()
     };
 
-    let _ = config.save();
+    if let Some(warning) = starter_save_warning(config.save()) {
+        eprintln!("{warning}");
+    }
     config
+}
+
+/// What to tell the user when the downloaded starter could not be written:
+/// it is still used for this run, but is not there for the next one.
+fn starter_save_warning(saved: Result<(), Box<dyn std::error::Error>>) -> Option<String> {
+    saved.err().map(|error| {
+        format!(
+            "Warning: the starter config could not be saved ({error}). It is used for this run \
+             only, and the next run will set it up again."
+        )
+    })
 }
 
 async fn provision_default_config(
@@ -1166,8 +1179,16 @@ async fn handle_serve(
         }
     };
 
+    // Keep "missing at startup" apart from "no snapshot", so sessions are
+    // checked against the same result as this pre-bind check.
+    let primary_missing = primary.is_none();
+    let missing = PrimaryConfigError::Missing;
+    let startup = match primary.as_ref() {
+        Some(config) => Ok(config),
+        None => Err(&missing),
+    };
     if let Some(ref agent_name) = agent {
-        if let Err(error) = AgentConfig::load_with_primary(agent_name, primary.as_ref()) {
+        if let Err(error) = AgentConfig::load_with_primary_result(agent_name, Some(startup)) {
             eprintln!("error: {}", error);
             std::process::exit(2);
         }
@@ -1190,6 +1211,8 @@ async fn handle_serve(
         .with_default_agent(agent);
     if let Some(primary) = primary {
         config = config.with_primary_config(primary);
+    } else if primary_missing {
+        config = config.with_missing_primary();
     }
 
     shai_http::start_server(config).await?;
@@ -1288,6 +1311,19 @@ fn list_skills() {
 mod cli_tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn a_starter_that_could_not_be_saved_is_reported() {
+        assert_eq!(starter_save_warning(Ok(())), None);
+        let failed: Result<(), Box<dyn std::error::Error>> = Err(Box::new(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "permission denied",
+        )));
+        let warning = starter_save_warning(failed).expect("a failed save is reported");
+        assert!(warning.contains("could not be saved"), "{warning}");
+        assert!(warning.contains("permission denied"), "{warning}");
+        assert!(warning.contains("this run only"), "{warning}");
+    }
 
     #[test]
     fn cli_definition_is_consistent() {
