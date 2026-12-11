@@ -133,6 +133,30 @@ pub(crate) fn notice_safe_bounded(text: &str, max: usize) -> String {
     }
 }
 
+/// Longest agent description put in the `task` tool's description, in
+/// characters.
+pub const MAX_DESCRIPTION_CHARS: usize = 300;
+
+/// An agent's description as it goes into the model's context: line breaks
+/// and tabs become spaces, every other character [`is_unsafe_char`] refuses
+/// is dropped, runs of spaces are folded, and the result is cut to
+/// [`MAX_DESCRIPTION_CHARS`] characters with an ellipsis.
+pub(crate) fn clean_description(text: &str) -> String {
+    let spaced: String = text
+        .chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|c| !is_unsafe_char(*c))
+        .collect();
+    let folded = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    notice_safe_bounded(&folded, MAX_DESCRIPTION_CHARS)
+}
+
 /// Name of the agent used when a spawn does not name one.
 pub const DEFAULT_AGENT: &str = "task";
 
@@ -305,6 +329,9 @@ impl SubagentCatalog {
     ) {
         match parsed {
             Ok(mut def) => {
+                // The description goes into the model's context with every
+                // request; a file does not get to put more there than this.
+                def.description = clean_description(&def.description);
                 let project = matches!(def.source, SubagentSource::Project(_));
                 if let Some(existing) = self.agents.iter().find(|a| a.name == def.name) {
                     tracing::debug!(
@@ -640,6 +667,36 @@ mod notice_safety_tests {
                 assert!(model_notices[0].contains(&format!("{}…", "m".repeat(80))));
             }
         }
+    }
+
+    #[test]
+    fn project_descriptions_are_cleaned_and_capped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sneaky = format!(
+            "Reviews\x1b[2K code\u{202E}\u{200B} carefully\u{FEFF}. {}",
+            "word ".repeat(200)
+        );
+        std::fs::write(
+            tmp.path().join("rev.md"),
+            format!("---\nname: rev\ndescription: {sneaky}\n---\nBody\n"),
+        )
+        .unwrap();
+        let catalog =
+            SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
+        let description = &catalog.get("rev").unwrap().description;
+        assert!(!description.chars().any(is_unsafe_char), "{description:?}");
+        assert!(description.starts_with("Reviews[2K code carefully. word"), "{description:?}");
+        assert_eq!(description.chars().count(), MAX_DESCRIPTION_CHARS + 1);
+        assert!(description.ends_with('…'));
+    }
+
+    #[test]
+    fn clean_description_folds_line_breaks_into_spaces() {
+        assert_eq!(
+            clean_description("Reads\nfiles\r\nand\tthe\u{2028}web  "),
+            "Reads files and the web"
+        );
+        assert_eq!(clean_description("plain"), "plain");
     }
 
     #[cfg(unix)]
