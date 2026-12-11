@@ -78,7 +78,7 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
 | `provider` | string | Provider identifier |
 | `env_vars` | object&lt;string, string&gt; | Environment variables for the provider |
 | `model` | string | Model identifier |
-| `tool_method` | string | Tool call method (`"Auto"`, `"FunctionCall"`, `"FunctionCallRequired"`, `"StructuredOutput"`, or `"Parsing"`) — only `"Parsing"` is accepted in config but not implemented yet; selecting it makes tool calls fail with `method not supported` |
+| `tool_method` | string | Tool call method (`"Auto"`, `"FunctionCall"`, `"FunctionCallRequired"`, `"StructuredOutput"`, or `"Parsing"`) — `"Parsing"` is accepted by the config parser but not implemented, so if it is ever the active method, tool calls fail with `method not supported` |
 
 **Note:** The configured `tool_method` is currently ignored when an agent starts; the runtime defaults to `"FunctionCall"`. You can switch the active method in the TUI with `/tc auto`, `/tc fc`, `/tc fc2`, or `/tc so`.
 
