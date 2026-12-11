@@ -369,11 +369,14 @@ impl ShaiConfig {
     /// (e.g. an `OLLAMA_API_KEY`) behind for the env fallback to pick up.
     /// Variables the user exported themselves are left as they were.
     pub fn set_env_vars(&self) {
-        self.apply_secret_scrubbing();
         super::user_env::capture_user_env();
         let mut applied = APPLIED_ENV_VARS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Under the lock, so that a snapshot sees the scrub setting and the
+        // variables of the same call, never one call's setting with
+        // another's variables.
+        self.apply_secret_scrubbing();
         restore_env_vars(&mut applied);
         if let Some(provider_config) = self.get_selected_provider() {
             let mut set = |name: &str, value: &str| {
@@ -440,10 +443,12 @@ impl ShaiConfig {
 
     /// Capture the provider variables currently exported to the process.
     pub fn snapshot_applied_env() -> AppliedEnvSnapshot {
-        let applied = APPLIED_ENV_VARS
+        // Everything is read under the lock that `set_env_vars` holds while
+        // it changes the variables and the scrub setting.
+        let guard = APPLIED_ENV_VARS
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let applied = guard.clone();
         let current = applied
             .iter()
             .map(|(name, _)| (name.clone(), std::env::var_os(name)))
@@ -1702,6 +1707,37 @@ mod tests {
     }
 
     #[test]
+    fn the_base_url_of_the_selected_provider_is_the_one_that_is_hidden_not_the_first() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let first_token = format!("frst{}", "Bd5Nq7Wx".repeat(2));
+        let second_token = format!("scnd{}", "Cf8Mt2Hv".repeat(2));
+        let mut config = config_with(
+            "ollama",
+            &[(
+                "OLLAMA_BASE_URL",
+                &format!("http://first.example.test:11434/v1?api_key={first_token}"),
+            )],
+        );
+        config.add_provider(
+            "ollama".to_string(),
+            [(
+                "OLLAMA_BASE_URL".to_string(),
+                format!("http://second.example.test:11434/v1?api_key={second_token}"),
+            )]
+            .into_iter()
+            .collect(),
+            "test-model".to_string(),
+        );
+        config.selected_provider = 1;
+        config.apply_secret_scrubbing();
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(scrubber.is_enabled(), "scrubbing is off");
+        let scrubbed = scrubber.scrub_text(&format!("key {second_token}"));
+        assert!(!scrubbed.contains(&second_token), "{scrubbed}");
+    }
+
+    #[test]
     fn a_plain_base_url_of_the_primary_provider_stays_readable() {
         let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
         let _scrub = ScrubSettingGuard::capture();
@@ -1728,11 +1764,14 @@ mod tests {
         for name in ["SHAI_SECRET_SCRUB", "shai_secret_scrub"] {
             let mut cfg = config_with("openai", &[("OPENAI_API_KEY", "k")]);
             cfg.providers[0].env_vars.insert(name.into(), "off".into());
+            // What the process held under that name before: the entry must
+            // leave it as it was, whatever it was.
+            let before = std::env::var_os(name);
             cfg.set_env_vars();
+            assert_eq!(std::env::var_os(name), before, "{name} was exported");
             assert!(
-                std::env::var_os(shai_llm::secrets::DISABLE_ENV).is_none()
-                    && std::env::var_os(name).is_none(),
-                "{name} was exported"
+                std::env::var_os(shai_llm::secrets::DISABLE_ENV).is_none(),
+                "{name} turned scrubbing off through the environment"
             );
             assert!(
                 shai_llm::secrets::SecretScrubber::new().is_enabled(),
