@@ -305,7 +305,9 @@ pub fn address_secret_forms(address: &str) -> Vec<String> {
     for pair in query.into_iter().flat_map(|query| query.split('&')) {
         let (name, written) = pair.split_once('=').unwrap_or(("", pair));
         let decoded = percent_decoded(&written.replace('+', " "));
-        if query_name_is_secret(name) || !is_plain_query_value(&decoded) {
+        // The name is read as the server reads it: a name written with
+        // percent escapes is the name it decodes to.
+        if query_name_is_secret(&percent_decoded(name)) || !is_plain_query_value(&decoded) {
             forms.push(written.to_string());
             forms.push(decoded);
         }
@@ -1163,7 +1165,7 @@ impl State {
                 // A secret found by its shape can hold a known one that was
                 // already replaced: it stands for the whole, with the real
                 // values in it, so that it is put back as it was.
-                let whole = self.unescaped(self.expanded_at(&text, secret.start(), secret.end()));
+                let whole = self.expanded_at(&text, secret.start(), secret.end());
                 let placeholder = self.placeholder(&whole, shape.name);
                 spans.push((secret.start(), secret.end(), placeholder.clone()));
                 out.push_str(&placeholder);
@@ -1176,7 +1178,7 @@ impl State {
         // Private key blocks whose end is missing, from their start to the
         // end of the text.
         if let Some(start) = first_cut_short_pem_start(&text) {
-            let whole = self.unescaped(self.expanded_at(&text, start, text.len()));
+            let whole = self.expanded_at(&text, start, text.len());
             let placeholder = self.placeholder(&whole, "PEM private key (cut short)");
             self.replaced(&[(start, text.len(), placeholder.clone())]);
             text = format!("{}{placeholder}", &text[..start]);
@@ -1201,6 +1203,11 @@ impl State {
     /// (an example, or one handed out for an earlier request), stays as it
     /// is, even when this request wrote the same placeholder elsewhere: the
     /// text is not given the value of a secret it did not hold.
+    ///
+    /// In JSON text the pieces between the placeholders are decoded (their
+    /// escapes undone, so that putting the value back, which escapes it,
+    /// gives the text as it was), and the secrets are put in as they are: a
+    /// secret holding a backslash and an `n` must not become a line break.
     fn expanded_at(&self, text: &str, start: usize, end: usize) -> String {
         let mut out = String::with_capacity(end - start);
         let mut last = start;
@@ -1212,11 +1219,11 @@ impl State {
             let Some(secret) = self.by_placeholder.get(placeholder) else {
                 continue;
             };
-            out.push_str(&text[last..*at]);
+            out.push_str(&self.unescaped(text[last..*at].to_string()));
             out.push_str(secret);
             last = stop;
         }
-        out.push_str(&text[last..end]);
+        out.push_str(&self.unescaped(text[last..end].to_string()));
         out
     }
 
@@ -1334,6 +1341,9 @@ impl State {
     /// that the arguments stay valid JSON. Malformed arguments get the first
     /// pass only.
     fn scrub_arguments(&mut self, arguments: &str) -> String {
+        // What the first pass wrote down about its placeholders, so that it
+        // can be taken back if the text it made is not the one that is sent.
+        let before = (self.written.clone(), self.emitted.clone());
         self.in_json = true;
         let raw = self.scrub(arguments);
         self.in_json = false;
@@ -1352,8 +1362,13 @@ impl State {
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
             return raw;
         };
+        // From here on the first pass's text is not sent: a placeholder it
+        // wrote is not one the provider is given, and is not allowed back.
+        let after_raw = (self.written.clone(), self.emitted.clone());
+        (self.written, self.emitted) = before;
         self.scrub_value(&mut value);
         let Ok(decoded) = serde_json::to_string(&value) else {
+            (self.written, self.emitted) = after_raw;
             return raw;
         };
         self.in_json = true;
@@ -1546,6 +1561,14 @@ impl SecretScrubber {
             }
             for form in url_password_forms(trimmed) {
                 add(&form, &format!("{name} (password of a URL)"));
+            }
+            // A base URL the user exported is an address like any other:
+            // hidden whole when it has to be, with its user name and secret
+            // query values on their own.
+            if name.to_ascii_uppercase().ends_with("_BASE_URL") {
+                for form in address_secret_forms(trimmed) {
+                    add(&form, &format!("{name} (address)"));
+                }
             }
         }
         for value in remembered {

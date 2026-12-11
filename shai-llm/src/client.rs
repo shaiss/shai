@@ -42,10 +42,15 @@ fn scrubber_knowing(keys: &[&str], addresses: &[&str]) -> std::sync::Arc<SecretS
     for address in addresses {
         for password in super::secrets::url_password_forms(address) {
             scrubber.remember(&password);
+            super::secrets::remember(&password);
         }
         // The address whole when it has to be, and the user name and
         // secret query values in it.
         super::secrets::remember_address_in(&scrubber, address);
+        // The clients built from the environment, the advisor and the role
+        // clients send through scrubbers of their own: the address is known
+        // to all of them, as the API key is.
+        super::secrets::remember_address(address);
     }
     std::sync::Arc::new(scrubber)
 }

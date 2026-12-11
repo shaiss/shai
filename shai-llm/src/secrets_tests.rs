@@ -509,6 +509,28 @@ fn every_client_has_its_own_scrubber() {
     let arguments = format!(r#"{{"command":"echo {placeholder}"}}"#);
     let given = given_for(&first, &value);
     assert_eq!(second.restore_arguments(&arguments, &given), arguments);
+
+    // The same through the scrubbers of two clients.
+    let first_client =
+        LlmClient::compatible("test-key".to_string(), "http://127.0.0.1:9".to_string());
+    let second_client =
+        LlmClient::compatible("test-key".to_string(), "http://127.0.0.1:9".to_string());
+    let first = first_client.secret_scrubber();
+    let second = second_client.secret_scrubber();
+    first.set_enabled(true);
+    second.set_enabled(true);
+    assert!(
+        first.is_enabled() && second.is_enabled(),
+        "scrubbing is off"
+    );
+    let value = format!("client-only-{}", "Value1".repeat(3));
+    first.remember(&value);
+    let placeholder = first.scrub_text(&value);
+    assert!(placeholder.starts_with("__SHAI_SECRET_"), "{placeholder}");
+    assert_eq!(second.scrub_text(&value), value);
+    let arguments = format!(r#"{{"command":"echo {placeholder}"}}"#);
+    let given = given_for(first, &value);
+    assert_eq!(second.restore_arguments(&arguments, &given), arguments);
 }
 
 #[test]
@@ -848,7 +870,7 @@ fn multibyte_look_alikes_never_stand_for_ascii_in_a_key() {
     let glued = format!("\u{212A}{bearer} \u{212A}");
     let scrubbed = scrubber.scrub_text(&glued);
     assert!(
-        scrubbed == glued || !scrubbed.contains("fakeBearer0fakeBearer0fakeBearer0"),
+        scrubbed == glued || !scrubbed.contains("fakeBearer0"),
         "{scrubbed}"
     );
 }
@@ -1228,8 +1250,13 @@ fn a_private_key_marker_quoted_in_code_does_not_take_the_rest_of_the_message() {
         ),
     ] {
         let scrubbed = scrubber.scrub_text(&text);
+        // The whole text is the cut-short block: nothing of it is left,
+        // only one placeholder.
+        let number = scrubbed
+            .strip_prefix("__SHAI_SECRET_")
+            .and_then(|rest| rest.strip_suffix("__"));
         assert!(
-            scrubbed.starts_with("__SHAI_SECRET_"),
+            number.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())),
             "{text:?}: {scrubbed}"
         );
         assert!(!scrubbed.contains("fakefake"), "{text:?}: {scrubbed}");
@@ -1524,8 +1551,13 @@ fn a_private_key_marker_followed_by_a_word_is_left_alone() {
         format!("{}\nabcd==", pem_begin("PRIVATE KEY")),
     ] {
         let scrubbed = scrubber.scrub_text(&text);
+        // The whole text is the cut-short block: nothing of it is left,
+        // only one placeholder.
+        let number = scrubbed
+            .strip_prefix("__SHAI_SECRET_")
+            .and_then(|rest| rest.strip_suffix("__"));
         assert!(
-            scrubbed.starts_with("__SHAI_SECRET_"),
+            number.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())),
             "{text:?}: {scrubbed}"
         );
     }
@@ -2010,4 +2042,161 @@ fn every_character_a_token_segment_is_written_with_counts() {
         let segment = format!("Ab1xY7qxY7q{c}xY7qxY7");
         assert!(!is_token_like_segment(&segment), "{segment}");
     }
+}
+
+#[test]
+fn an_address_given_to_one_client_is_hidden_by_every_other_client() {
+    // Three addresses, each with a different part that is secret on its own:
+    // a query token, a user name and a token-like path segment. Unique per
+    // test, since what a client is given is known to the whole process.
+    let query = format!("xcq{}", "Lm4Vb8Tc".repeat(2));
+    let user = format!("xcu{}", "Nd6Pw2Hs".repeat(2));
+    let path = format!("xcp{}", "Gr9Kz3Yq".repeat(2));
+    let key = format!("xck{}", "Wf5Jt7Be".repeat(2));
+    let _owners = [
+        LlmClient::compatible(
+            key.clone(),
+            format!("https://query-host.example.test/v1?api_key={query}"),
+        ),
+        LlmClient::ollama(format!("https://{user}@user-host.example.test:8443/v1")),
+        LlmClient::ovhcloud(
+            key.clone(),
+            Some(format!("https://path-host.example.test/{path}/v1")),
+        ),
+    ];
+    // Another client, which was given none of them.
+    let other = LlmClient::compatible("other-key".to_string(), "http://127.0.0.1:9".to_string());
+    let scrubber = other.secret_scrubber();
+    scrubber.set_enabled(true);
+    assert!(scrubber.is_enabled(), "scrubbing is off");
+    for (token, text) in [
+        (
+            &query,
+            format!("POST https://query-host.example.test/v1/chat?api_key={query}&v=1"),
+        ),
+        (&user, format!("login as {user} now")),
+        (
+            &path,
+            format!("POST https://path-host.example.test/{path}/v1/chat/completions"),
+        ),
+    ] {
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(!scrubbed.contains(token.as_str()), "{text}: {scrubbed}");
+    }
+    // So does a scrubber that was never told anything.
+    let fresh = SecretScrubber::new();
+    fresh.set_enabled(true);
+    assert!(!fresh
+        .scrub_text(&format!("login as {user}"))
+        .contains(&user));
+}
+
+#[test]
+fn the_key_and_password_of_an_explicit_client_are_hidden_by_every_other_client() {
+    let password = format!("xcw{}", "Sd3Fm8Qa".repeat(2));
+    let _owner = LlmClient::compatible(
+        "owner-key".to_string(),
+        format!("https://bot:{password}@pw-host.example.test/v1"),
+    );
+    let other = LlmClient::compatible("other-key".to_string(), "http://127.0.0.1:9".to_string());
+    let scrubber = other.secret_scrubber();
+    scrubber.set_enabled(true);
+    assert!(scrubber.is_enabled(), "scrubbing is off");
+    assert!(!scrubber
+        .scrub_text(&format!("pass {password} end"))
+        .contains(&password));
+}
+
+#[test]
+fn a_query_name_written_with_percent_escapes_says_credential() {
+    // `%61pi_%6bey` is `api_key`, and so is `API%5FKEY`.
+    for name in ["%61pi_%6bey", "API%5FKEY", "access%2dtoken", "%74oken"] {
+        let forms = address_secret_forms(&format!("https://h.test/v1?{name}=production"));
+        assert!(
+            forms.contains(&"production".to_string()),
+            "{name}: {forms:?}"
+        );
+    }
+    // A name that decodes to a plain option is still one.
+    let forms = address_secret_forms("https://h.test/v1?%6dode=production&api-version=2024-02-15");
+    assert!(!forms.contains(&"production".to_string()), "{forms:?}");
+}
+
+#[test]
+fn a_base_url_set_only_in_the_users_environment_is_hidden_like_any_other_address() {
+    let query = format!("envq{}", "Zc7Hn2Vd".repeat(2));
+    let user = format!("envu{}", "Rb4Kx9Mt".repeat(2));
+    let url = format!("http://{user}@env-host.example.test:11434/v1?api_key={query}");
+    for name in ["OLLAMA_BASE_URL", "ollama_base_url", "MY_GATEWAY_BASE_URL"] {
+        let scrubber = scrubber_with(&[(name, &url)]);
+        let line = format!("POST http://env-host.example.test:11434/v1/chat?api_key={query}");
+        let scrubbed = scrubber.scrub_text(&line);
+        assert!(!scrubbed.contains(&query), "{name}: {scrubbed}");
+        let scrubbed = scrubber.scrub_text(&format!("login as {user}"));
+        assert!(!scrubbed.contains(&user), "{name}: {scrubbed}");
+        let scrubbed = scrubber.scrub_text(&format!("curl {url} now"));
+        assert!(
+            !scrubbed.contains("env-host.example.test"),
+            "{name}: {scrubbed}"
+        );
+    }
+    // A variable of another name is not read as an address, and a plain
+    // base URL stays readable.
+    let scrubber = scrubber_with(&[("SERVICE_ENDPOINT", &url)]);
+    let line = format!("login as {user}");
+    assert_eq!(scrubber.scrub_text(&line), line);
+    let plain = "http://plain-env.example.test:11434/v1";
+    let scrubber = scrubber_with(&[("OLLAMA_BASE_URL", plain)]);
+    let line = format!("curl {plain}/api/tags");
+    assert_eq!(scrubber.scrub_text(&line), line);
+}
+
+#[test]
+fn a_placeholder_written_by_a_pass_whose_text_is_not_sent_is_not_given_back() {
+    // The key block is cut short inside a JSON string, so the first pass
+    // takes the rest of the text, closing quote and brace too, and what it
+    // makes is not JSON: the decoded values are scrubbed instead. Only what
+    // that sends may be put back.
+    let scrubber = scrubber_with(&[]);
+    let key = format!("{}\nMIIEvQIBADANBgkqhkiG9w0BAQEF", pem_begin("PRIVATE KEY"));
+    let arguments = serde_json::json!({"key": key, "label": "plain"}).to_string();
+    let mut sent = request(vec![assistant_call(&arguments)]);
+    let given = scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    let in_body: HashSet<String> = PLACEHOLDER
+        .find_iter(&body)
+        .map(|found| found.as_str().to_string())
+        .collect();
+    assert!(!in_body.is_empty(), "{body}");
+    assert!(!body.contains("MIIEvQ"), "{body}");
+    assert_eq!(given.0, in_body, "given {given:?}, sent {body}");
+    // The text the scrubber made first and did not send can be written by a
+    // model that guesses it: it is not put back.
+    let guess = format!(
+        r#"{{"command":"echo __SHAI_SECRET_{}__"}}"#,
+        in_body.len() + 5
+    );
+    assert_eq!(scrubber.restore_arguments(&guess, &given), guess);
+}
+
+#[test]
+fn a_backslash_and_an_n_in_a_secret_stay_two_characters_inside_a_key_block() {
+    // A remembered value that holds a backslash followed by `n`, inside a
+    // complete private key block written in JSON: the block is one secret
+    // that holds the value, and putting it back gives the text as it was.
+    let scrubber = scrubber_with(&[]);
+    let value = format!("lit{}", r"\nValue9".repeat(2));
+    scrubber.remember(&value);
+    let block = format!(
+        "{}\n{value}\nAAAAbbbbCCCCddddEEEE\n{}",
+        pem_begin("PRIVATE KEY"),
+        pem_end("PRIVATE KEY")
+    );
+    let arguments = serde_json::json!({ "command": block }).to_string();
+    let mut sent = request(vec![assistant_call(&arguments)]);
+    let given = scrubber.scrub_request(&mut sent);
+    let text = arguments_of(&sent.messages[0]);
+    assert!(!text.contains("AAAAbbbb"), "{text}");
+    assert_ne!(text, arguments);
+    assert_eq!(scrubber.restore_arguments(&text, &given), arguments);
 }
