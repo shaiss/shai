@@ -106,12 +106,7 @@ async fn a_placeholder_in_a_tool_call_is_run_with_the_real_value() {
         ),
         text("done"),
     ]);
-    run(
-        &script,
-        script.client("main"),
-        &format!("use the key {}", key.0),
-    )
-    .await;
+    run(script.client("main"), &format!("use the key {}", key.0)).await;
 
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
