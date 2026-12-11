@@ -68,6 +68,30 @@ fn read_agent_file(path: &Path, root: Option<&Path>) -> Result<String, String> {
     Ok(content)
 }
 
+/// Longest piece of file-supplied text shown in a notice or problem, in
+/// characters.
+const MAX_NOTICE_VALUE_CHARS: usize = 80;
+
+/// Make text that came from a file or a path safe to show: drop every
+/// control character (Unicode Cc, including ESC, CR, LF and TAB), and cut it
+/// to [`MAX_NOTICE_VALUE_CHARS`] characters with an ellipsis.
+pub(crate) fn notice_safe(text: &str) -> String {
+    notice_safe_bounded(text, MAX_NOTICE_VALUE_CHARS)
+}
+
+/// [`notice_safe`] with its own length limit, for a whole message made of
+/// several pieces.
+pub(crate) fn notice_safe_bounded(text: &str, max: usize) -> String {
+    let clean: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+    if clean.len() > max {
+        let mut out: String = clean[..max].iter().collect();
+        out.push('…');
+        out
+    } else {
+        clean.into_iter().collect()
+    }
+}
+
 /// Name of the agent used when a spawn does not name one.
 pub const DEFAULT_AGENT: &str = "task";
 
@@ -186,7 +210,7 @@ impl SubagentCatalog {
                         let line = format!(
                             "subagents: project agent '{}' from {} replaces the {} agent of the same name",
                             existing.name,
-                            existing.source_path(),
+                            notice_safe(&existing.source_path()),
                             def.source.label()
                         );
                         if !self.notices.contains(&line) {
@@ -199,13 +223,13 @@ impl SubagentCatalog {
                     self.notices.push(format!(
                         "subagents: project agent '{}' loaded from {}; it runs with this session's permissions",
                         def.name,
-                        def.source_path()
+                        notice_safe(&def.source_path())
                     ));
                     if !def.model.is_empty() {
                         // A project file comes with the repository, which may
                         // not be the user's own. It does not get to choose
                         // where the conversation is sent.
-                        let ignored = def.model.join(", ");
+                        let ignored = notice_safe(&def.model.join(", "));
                         def.model.clear();
                         self.notices.push(format!(
                             "subagents: project agent '{}' asked for model {}; ignored, it runs on this session's model",
@@ -219,7 +243,7 @@ impl SubagentCatalog {
                 tracing::warn!(target: "agent::subagent", file = %origin, "skipping subagent file: {reason}");
                 self.problems.push((
                     fallback_name.map(str::to_string),
-                    format!("{origin}: {reason}"),
+                    notice_safe_bounded(&format!("{origin}: {reason}"), 3 * MAX_NOTICE_VALUE_CHARS),
                 ));
             }
         }
@@ -432,5 +456,92 @@ mod review_tests {
         // A link to a file inside the folder is fine, under the target's name.
         assert!(catalog.get("real").is_some());
         assert!(catalog.problem_for("alias").is_none());
+    }
+}
+
+#[cfg(test)]
+mod notice_safety_tests {
+    use super::*;
+
+    fn assert_clean(notices: &[String]) {
+        assert!(!notices.is_empty());
+        for n in notices {
+            assert!(
+                !n.chars().any(char::is_control),
+                "control character in {n:?}"
+            );
+            assert!(n.chars().count() <= 260, "notice too long: {}", n.len());
+        }
+    }
+
+    #[test]
+    fn notice_safe_strips_controls_and_bounds_length() {
+        assert_eq!(notice_safe("a\rb\x1b[2Kc\nd\te\u{85}f"), "ab[2Kcdef");
+        let long = "x".repeat(200);
+        let safe = notice_safe(&long);
+        assert_eq!(safe.chars().count(), MAX_NOTICE_VALUE_CHARS + 1);
+        assert!(safe.ends_with('…'));
+        assert_eq!(notice_safe("plain"), "plain");
+    }
+
+    #[test]
+    fn project_model_notices_are_clean_and_bounded() {
+        for value in [
+            "ok\rspoofed: all fine".to_string(),
+            "\x1b[2Kok".to_string(),
+            "m".repeat(300),
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let content = format!(
+                "---\nname: helper\ndescription: helper\nmodel: \"{}\"\n---\nBody\n",
+                value.replace('\x1b', "\\e").replace('\r', "\\r")
+            );
+            // Write the raw value: YAML-less parser keeps it as written.
+            let content = if value.contains('\x1b') || value.contains('\r') {
+                format!("---\nname: helper\ndescription: helper\nmodel: {value}\n---\nBody\n")
+            } else {
+                content.replace('"', "")
+            };
+            std::fs::write(tmp.path().join("helper.md"), content).unwrap();
+            let catalog =
+                SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
+            assert!(catalog.get("helper").is_some(), "{:?}", catalog.problems);
+            assert!(catalog.get("helper").unwrap().model.is_empty());
+            let model_notices: Vec<String> = catalog
+                .notices()
+                .iter()
+                .filter(|n| n.contains("asked for model"))
+                .cloned()
+                .collect();
+            assert_clean(&model_notices);
+            assert_clean(catalog.notices());
+            if value.len() == 300 {
+                assert!(model_notices[0].contains(&format!("{}…", "m".repeat(80))));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_paths_and_problems_in_notices_are_clean() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("agents\x1b[2K\rdir");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("scout.md"),
+            "---\nname: scout\ndescription: s\n---\nBody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("bad.md"),
+            format!("---\nname: bad\ndescription: {}\n", "y".repeat(300)),
+        )
+        .unwrap();
+        let catalog =
+            SubagentCatalog::discover_in(Some(&project), None, crate::tools::TOOL_NAMES);
+        assert_clean(catalog.notices());
+        assert!(catalog.notices().iter().any(|n| n.contains("replaces the bundled")));
+        let problem = catalog.problem_for("bad").unwrap();
+        assert!(!problem.chars().any(char::is_control), "{problem:?}");
     }
 }

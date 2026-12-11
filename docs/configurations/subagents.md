@@ -49,7 +49,7 @@ Limits: a file larger than 64 KiB is not read. A symbolic link is read only if i
 
 Because of this:
 
-- When a session starts, shai shows a notice for each project agent it loaded, and says so when a project agent replaces a user or bundled agent of the same name.
+- When the agent starts, a notice is shown for each project agent it loaded, and when a project agent replaces a user or bundled agent of the same name. The notice appears in TUI and headless output. If the agent has no event channel, the notice is put in front of the first `task` result instead. Notices are not shown over the HTTP server. Text taken from a project file or its path has control characters removed and is shortened before it goes into a notice.
 - A `model:` in a project file is ignored, with a notice. The subagent runs on the model chosen for it otherwise (the session's model). `model:` in user files and bundled agents works as described below.
 
 The user folder is the same one that holds named agent configs (`<name>.config.json`); only `.md` files are read as subagents.
