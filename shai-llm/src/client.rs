@@ -1544,4 +1544,69 @@ mod provider_settings_tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         _mock.assert_async().await;
     }
+
+    /// An error-only first event is retried only inside the capped loop.
+    /// `SHAI_LLM_MAX_RETRIES=1` means the original POST plus one retry.
+    #[tokio::test]
+    async fn chat_stream_error_only_first_event_honors_retry_cap() {
+        use crate::chat::{ChatClient, ChatError};
+        use crate::providers::openrouter::OpenRouterProvider;
+        use openai_dive::v1::resources::chat::{
+            ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let error_body =
+            "data: {\"error\":{\"code\":503,\"message\":\"unavailable\"}}\n\ndata: [DONE]\n\n";
+
+        let mut server = mockito::Server::new_async().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = attempts.clone();
+        let error_body = error_body.to_string();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                attempts_cb.fetch_add(1, Ordering::SeqCst);
+                error_body.clone().into_bytes()
+            })
+            .expect(2)
+            .create_async()
+            .await;
+
+        let mut provider = OpenRouterProvider::new("test-key".into());
+        provider.client = ChatClient::new("test-key".into(), server.url());
+        let llm = LlmClient {
+            provider: Box::new(provider),
+        };
+
+        let request = ChatCompletionParametersBuilder::default()
+            .model("test-model".to_string())
+            .messages(vec![ChatMessage::User {
+                content: ChatMessageContent::Text("hello".into()),
+                name: None,
+            }])
+            .build()
+            .expect("valid chat parameters");
+
+        // Installed on the worker that first polls `chat_stream`, which reads
+        // the cap once via the thread-local env before it awaits.
+        let _env = test_env::guard(&[("SHAI_LLM_MAX_RETRIES", "1")]);
+        let err = match llm.chat_stream(request).await {
+            Err(err) => err,
+            Ok(_) => panic!("capped retries should return the last error"),
+        };
+
+        let chat_error = err
+            .downcast_ref::<ChatError>()
+            .expect("stream open failure should be a ChatError");
+        match chat_error {
+            ChatError::RateLimited(rate_limited) => assert_eq!(rate_limited.status, 503),
+            other => panic!("expected RateLimited from code 503, got {other:?}"),
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        mock.assert_async().await;
+    }
 }

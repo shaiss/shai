@@ -572,22 +572,36 @@ impl ChatClient {
 
         let (mut event_source, first_chunk) = self.open_chat_sse_stream(&json, &hooks).await?;
 
+        // The first data event is already in hand. Anything after it that fails
+        // (finish_reason "error", a later error-only payload, or a transport
+        // error) is yielded once and the stream ends, so a caller cannot observe
+        // further chunks from the same response.
         let stream = async_stream::stream! {
+            let mut stop = false;
             if let Some(first) = first_chunk {
+                stop = first.is_err();
                 yield first;
             }
-            while let Some(event) = event_source.next().await {
-                match event {
-                    Ok(Event::Open) => {}
-                    Ok(Event::Message(message)) => {
-                        match Self::process_sse_message(message.data, &hooks).await {
-                            Some(item) => yield item,
-                            None => break,
+            if !stop {
+                while let Some(event) = event_source.next().await {
+                    match event {
+                        Ok(Event::Open) => {}
+                        Ok(Event::Message(message)) => {
+                            match Self::process_sse_message(message.data, &hooks).await {
+                                Some(item) => {
+                                    stop = item.is_err();
+                                    yield item;
+                                    if stop {
+                                        break;
+                                    }
+                                }
+                                None => break,
+                            }
                         }
-                    }
-                    Err(e) => {
-                        yield Err(Self::api_error_from_eventsource(e));
-                        break;
+                        Err(e) => {
+                            yield Err(Self::api_error_from_eventsource(e));
+                            break;
+                        }
                     }
                 }
             }
@@ -860,6 +874,70 @@ mod tests {
             other => panic!("expected ServerError, got {:?}", other),
         }
         assert!(stream.next().await.is_none(), "stream ends after the error");
+    }
+
+    /// Chunks that follow a mid-stream `finish_reason: "error"` must not be
+    /// delivered, and the failure must not open a second POST.
+    #[tokio::test]
+    async fn stream_ends_after_mid_stream_finish_reason_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let ok = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{{"index":0,"delta":{{"role":"assistant","content":"x"}},"finish_reason":null}}]}}"#
+            )
+        };
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            ok("gen-ok-1"),
+            OPENROUTER_ERROR_CHUNK,
+            ok("gen-ok-2"),
+            ok("gen-ok-3"),
+        );
+
+        let mut server = mockito::Server::new_async().await;
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_cb = posts.clone();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                posts_cb.fetch_add(1, Ordering::SeqCst);
+                body.clone().into_bytes()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = ChatClient::new("test-key".into(), server.url());
+        let mut stream = client
+            .chat_completion_stream(&sample_params(), NoHooks)
+            .await
+            .expect("stream should open");
+
+        let first = stream.next().await.expect("first item");
+        let Ok(chunk) = first else {
+            panic!("first chunk should be Ok, got {first:?}");
+        };
+        assert_eq!(chunk.id.as_deref(), Some("gen-ok-1"));
+
+        match stream.next().await.expect("error item") {
+            Err(APIError::ServerError(message)) => {
+                assert!(
+                    message.contains("Provider disconnected unexpectedly"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+        assert!(
+            stream.next().await.is_none(),
+            "stream must end after the mid-stream error"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "must not re-POST");
+        mock.assert_async().await;
     }
 
     #[tokio::test]
