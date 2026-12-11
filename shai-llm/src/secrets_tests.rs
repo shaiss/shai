@@ -834,9 +834,43 @@ fn multibyte_look_alikes_never_stand_for_ascii_in_a_key() {
         scrubber.scrub_text(&bearer.to_uppercase()),
         bearer.to_uppercase()
     );
-    // No `Bearer` written with a look-alike letter, and one `Bearer` with
-    // multibyte text right before it, are a problem either.
-    let _ = scrubber.scrub_text(&format!("\u{212A}{bearer} \u{212A}"));
+    // A `Bearer` with multibyte text before and after it is still found,
+    // and the text around it is kept as it was.
+    let scrubbed = scrubber.scrub_text(&format!("\u{212A} {bearer} \u{212A}"));
+    assert!(
+        scrubbed.starts_with("\u{212A} Bearer __SHAI_SECRET_") && scrubbed.ends_with(" \u{212A}"),
+        "{scrubbed}"
+    );
+    assert!(!scrubbed.contains("fakeBearer0"), "{scrubbed}");
+    // A look-alike letter glued to the word does not make a word boundary
+    // for the shape, so what follows may be left alone; what must hold is
+    // that nothing panics and that the value never ends up half-replaced.
+    let glued = format!("\u{212A}{bearer} \u{212A}");
+    let scrubbed = scrubber.scrub_text(&glued);
+    assert!(
+        scrubbed == glued || !scrubbed.contains("fakeBearer0fakeBearer0fakeBearer0"),
+        "{scrubbed}"
+    );
+}
+
+#[test]
+fn arguments_keep_their_text_when_no_escaped_placeholder_is_restored() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    let given = given_for(&scrubber, &key);
+    assert!(given.contains("__SHAI_SECRET_1__"));
+    // Keys out of order, a big integer, an escape that is not a placeholder,
+    // and a plain placeholder: only the placeholder changes, byte for byte.
+    let arguments =
+        r#"{"z":1,"a":"\u0041 __SHAI_SECRET_1__","big":123456789012345678901234,"f":1e2}"#;
+    let restored = scrubber.restore_arguments(arguments, &given);
+    assert_eq!(restored, arguments.replace("__SHAI_SECRET_1__", &key));
+    // Escapes and nothing to restore: the text is returned as it was.
+    let untouched = r#"{"z":1,"a":"\u0041","big":123456789012345678901234}"#;
+    assert_eq!(scrubber.restore_arguments(untouched, &given), untouched);
+    // A placeholder this request did not hand out, written with an escape.
+    let other = r#"{"z":1,"a":"\u005f_SHAI_SECRET_9__","big":123456789012345678901234}"#;
+    assert_eq!(scrubber.restore_arguments(other, &given), other);
 }
 
 #[test]
