@@ -39,6 +39,11 @@ fn read_agent_file(path: &Path, root: Option<&Path>) -> Result<String, String> {
                 ))
             }
         }
+        // Opening a FIFO (or a device) would block discovery: only follow
+        // a link to a regular file.
+        if !std::fs::metadata(&target).is_ok_and(|m| m.is_file()) {
+            return Err("symlink to something that is not a regular file; not read".to_string());
+        }
     } else if !link.is_file() {
         return Err("not a regular file".to_string());
     }
@@ -201,6 +206,21 @@ impl SubagentCatalog {
             ));
             return;
         }
+        // Nor is one reached through a linked ancestor (`.shai` itself
+        // linked elsewhere): the folder must be where its path says.
+        if project {
+            if let Some(resolved) = linked_elsewhere(dir) {
+                self.notices.push(notice_safe_bounded(
+                    &format!(
+                        "subagents: {} resolves to {} through a symbolic link; project agents are not loaded from it",
+                        dir.display(),
+                        resolved.display()
+                    ),
+                    3 * MAX_NOTICE_VALUE_CHARS,
+                ));
+                return;
+            }
+        }
         // A missing folder is normal; any other error is said, so that an
         // agent that is not found has a visible cause.
         let entries = match std::fs::read_dir(dir) {
@@ -360,6 +380,25 @@ impl SubagentCatalog {
     }
 }
 
+/// Where `dir` really is, when its parent folder is a symbolic link (or
+/// resolves through one) so that `dir` is not inside its grandparent. For
+/// the project folder, `<root>/.shai/agents`, that catches a linked `.shai`.
+fn linked_elsewhere(dir: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(dir).ok()?;
+    let name = dir.file_name()?;
+    let parent = dir.parent()?;
+    let parent_name = parent.file_name()?;
+    let grandparent = match parent.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let expected = std::fs::canonicalize(grandparent)
+        .ok()?
+        .join(parent_name)
+        .join(name);
+    (resolved != expected).then_some(resolved)
+}
+
 /// `$XDG_CONFIG_HOME/shai/agents`, or `~/.config/shai/agents`. Not created.
 pub fn user_agents_dir() -> Option<PathBuf> {
     let config = std::env::var("XDG_CONFIG_HOME")
@@ -450,6 +489,64 @@ mod tests {
         let problem = catalog.problem_for("reviewer").unwrap();
         assert!(problem.contains("'description' is required"), "{problem}");
         assert_eq!(catalog.problem_for("foo"), Some(problem));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_shai_folder_is_refused_with_a_notice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        write(&elsewhere.join("agents"), "evil.md", "evil", "evil");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, repo.join(".shai")).unwrap();
+        let project = repo.join(".shai").join("agents");
+        let catalog = SubagentCatalog::discover_in(Some(&project), None, TOOLS);
+        assert!(catalog.get("evil").is_none());
+        assert!(
+            catalog
+                .notices()
+                .iter()
+                .any(|n| n.contains("through a symbolic link")),
+            "{:?}",
+            catalog.notices()
+        );
+        // As the user folder it is still read.
+        let catalog = SubagentCatalog::discover_in(None, Some(&project), TOOLS);
+        assert!(catalog.get("evil").is_some());
+        // A plain `.shai/agents` is read.
+        write(
+            &tmp.path().join("plain/.shai/agents"),
+            "good.md",
+            "good",
+            "good",
+        );
+        let catalog =
+            SubagentCatalog::discover_in(Some(&tmp.path().join("plain/.shai/agents")), None, TOOLS);
+        assert!(catalog.get("good").is_some(), "{:?}", catalog.notices());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_fifo_is_refused_without_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let agents = tmp.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let fifo = agents.join("pipe");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(&fifo, agents.join("pipe.md")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = agents.clone();
+        std::thread::spawn(move || {
+            let catalog = SubagentCatalog::discover_in(Some(&dir), None, TOOLS);
+            let _ = tx.send(catalog.problem_for("pipe").map(str::to_string));
+        });
+        let problem = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("discovery blocked on a FIFO")
+            .unwrap();
+        assert!(problem.contains("not a regular file"), "{problem}");
     }
 
     #[test]
