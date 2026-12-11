@@ -1006,3 +1006,31 @@ async fn read_twice_gives_exactly_one_read() {
         vec!["read"]
     );
 }
+
+#[test]
+fn a_shared_task_tool_is_refused() {
+    let shared: Arc<dyn AnyTool> = Arc::new(TaskTool::with_catalog(
+        SubagentCatalog::default(),
+        Arc::new(no_models()),
+    ));
+    let script = Script::new(vec![]);
+    let agent = AgentBuilder::with_brain(Box::new(CoderBrain::new(
+        script.client("parent"),
+        "parent-model".to_string(),
+    )))
+    .tools(vec![builtin("read")])
+    .shared_tools(vec![shared, Arc::from(builtin("ls"))])
+    .build();
+    let names: Vec<String> = agent
+        .tool_ctx
+        .available_tools
+        .iter()
+        .map(|t| t.name())
+        .collect();
+    assert_eq!(names, vec!["read", "ls"]);
+    assert!(!agent
+        .tool_ctx
+        .available_tools
+        .iter()
+        .any(|t| t.as_any().downcast_ref::<TaskTool>().is_some()));
+}
