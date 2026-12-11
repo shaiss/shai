@@ -1364,11 +1364,9 @@ impl State {
         };
         // From here on the first pass's text is not sent: a placeholder it
         // wrote is not one the provider is given, and is not allowed back.
-        let after_raw = (self.written.clone(), self.emitted.clone());
         (self.written, self.emitted) = before;
         self.scrub_value(&mut value);
         let Ok(decoded) = serde_json::to_string(&value) else {
-            (self.written, self.emitted) = after_raw;
             return raw;
         };
         self.in_json = true;
