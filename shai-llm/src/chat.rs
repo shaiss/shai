@@ -272,10 +272,10 @@ impl ChatClient {
     }
 
     fn api_error_from_eventsource(error: reqwest_eventsource::Error) -> APIError {
-        let ChatError::Api(api_error) = Self::chat_error_from_eventsource(error) else {
-            panic!("event source transport is never rate-limited");
-        };
-        api_error
+        match Self::chat_error_from_eventsource(error) {
+            ChatError::Api(api_error) => api_error,
+            ChatError::RateLimited(e) => APIError::StreamError(e.to_string()),
+        }
     }
 
     fn chat_error_from_eventsource(error: reqwest_eventsource::Error) -> ChatError {
