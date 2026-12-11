@@ -1857,6 +1857,31 @@ mod builtin_tool_name_validation_tests {
     use crate::config::config::ShaiConfig;
     use crate::tools::TOOL_NAMES;
 
+    /// Holds `ENV_TEST_LOCK` with `SHAI_ANONYMOUS_FALLBACK` unset (restored on drop).
+    struct PromptEnv {
+        previous: Option<std::ffi::OsString>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for PromptEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", value),
+                None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+            }
+        }
+    }
+
+    fn prompt_env() -> PromptEnv {
+        let lock = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+        PromptEnv {
+            previous,
+            _lock: lock,
+        }
+    }
+
     fn keyed_primary() -> ShaiConfig {
         serde_json::from_str(
             r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
@@ -1883,6 +1908,7 @@ mod builtin_tool_name_validation_tests {
 
     #[test]
     fn explicit_builtin_tool_names_load() {
+        let _env = prompt_env();
         let loaded = agent_config_from_value(
             agent_with_builtin(r#"["read", "bash"]"#),
             Ok(keyed_primary()),
@@ -1894,6 +1920,7 @@ mod builtin_tool_name_validation_tests {
 
     #[test]
     fn empty_builtin_list_loads() {
+        let _env = prompt_env();
         let loaded =
             agent_config_from_value(agent_with_builtin("[]"), Ok(keyed_primary()), None).unwrap();
         assert!(loaded.tools.builtin.is_empty());
@@ -1901,6 +1928,7 @@ mod builtin_tool_name_validation_tests {
 
     #[test]
     fn wildcard_builtin_skips_name_validation() {
+        let _env = prompt_env();
         let loaded =
             agent_config_from_value(agent_with_builtin(r#"["*"]"#), Ok(keyed_primary()), None)
                 .unwrap();
@@ -1909,6 +1937,7 @@ mod builtin_tool_name_validation_tests {
 
     #[test]
     fn unknown_builtin_tool_is_rejected_at_load_with_valid_names() {
+        let _env = prompt_env();
         let error = agent_config_from_value(
             agent_with_builtin(r#"["not_a_real_tool"]"#),
             Ok(keyed_primary()),
