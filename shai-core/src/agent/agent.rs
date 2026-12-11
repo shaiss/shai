@@ -297,6 +297,9 @@ pub struct ToolContext {
     // Caching & budget
     pub tool_cache: ToolCache,
     pub tool_budget: ToolBudget,
+    /// A subagent's setting: a tool call refused because the session is
+    /// non-interactive ends the agent's turn, as a denied call does.
+    pub(crate) stop_on_headless_denial: bool,
 }
 
 /// Core agent implementation that orchestrates any Thinker implementation
@@ -384,6 +387,7 @@ impl AgentCore {
                 prewalk_signals: Arc::new(PrewalkSignals::default()),
                 tool_cache,
                 tool_budget,
+                stop_on_headless_denial: false,
             },
             prewalk: None,
             advisor: None,

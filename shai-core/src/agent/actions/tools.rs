@@ -334,7 +334,8 @@ impl AgentCore {
                     }
 
                     // Emit tool call finish event
-                    let tool_was_denied = result.is_denied();
+                    let tool_was_denied = result.is_denied()
+                        || (tool_ctx.stop_on_headless_denial && result.is_headless_denial());
                     info!(target: "agent::tool_completed", call = ?tc_for_error.function.name.clone(), result = ?result);
                     // Capture the resolved name before `call` moves into ToolCallCompleted.
                     let resolved_tool_name = call.tool_name.clone();
@@ -1252,10 +1253,18 @@ mod tests {
     #[tokio::test]
     async fn a_clear_that_could_not_be_scheduled_is_done_by_the_next_store() {
         let cache = cache_with_one_entry().await;
-        // The generation moved, and nothing cleared (no runtime to spawn on).
-        cache
-            .read_generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // A reader holds the lock and the invalidation comes from a thread
+        // with no runtime (a drop there): it cannot clear and cannot
+        // schedule a clear, but it must move the generation.
+        let held = cache.read_cache.clone().read_owned().await;
+        let from_a_thread = cache.clone();
+        std::thread::spawn(move || from_a_thread.invalidate_reads_now())
+            .join()
+            .unwrap();
+        drop(held);
+        assert_eq!(cache.read_started(), 1);
+        assert_eq!(cache.read_cache.read().await.len(), 1, "nothing cleared it");
+        assert_eq!(cache.cached_read("k").await, None);
         cache
             .store_read("k2".to_string(), "new".to_string(), cache.read_started())
             .await;
@@ -1277,11 +1286,61 @@ mod tests {
         cache
             .store_read("k2".to_string(), "mid".to_string(), cache.read_started())
             .await;
+        // Looked at before the cache is cleared again by resuming.
+        assert!(cache.read_cache.read().await.is_empty());
         cache.resume_reads().await;
         assert!(cache.read_cache.read().await.is_empty());
         cache
             .store_read("k3".to_string(), "after".to_string(), cache.read_started())
             .await;
         assert_eq!(cache.cached_read("k3").await.as_deref(), Some("after"));
+    }
+
+    // ---- a subagent stops at a headless refusal ----
+
+    /// Whether the batch of one `write` call in a non-interactive session
+    /// counts as denied.
+    async fn headless_write_counts_as_denied(stop_on_headless_denial: bool) -> bool {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("out.txt");
+        let script = crate::agent::scripted_llm::Script::new(vec![]);
+        let mut claims = ClaimManager::new();
+        claims.non_interactive();
+        let mut agent = crate::agent::AgentBuilder::with_brain(Box::new(
+            crate::runners::coder::CoderBrain::new(script.client("parent"), "m".to_string()),
+        ))
+        .tools(vec![crate::tools::create_tool(
+            "write",
+            Arc::new(FsOperationLog::new()),
+            Arc::new(TodoStorage::new()),
+            &[],
+            &crate::tools::BashToolConfig::default(),
+        )
+        .unwrap()])
+        .permissions(claims)
+        .build();
+        agent.tool_ctx.stop_on_headless_denial = stop_on_headless_denial;
+        let handle = AgentCore::spawn_tool_static(
+            llm_call(
+                "write",
+                serde_json::json!({"files": [{"path": target.to_str().unwrap(), "content": "x"}]}),
+            ),
+            CancellationToken::new(),
+            agent.tool_ctx.clone(),
+        );
+        let denied = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the call did not finish")
+            .unwrap();
+        assert!(!target.exists(), "a headless session must not write");
+        denied
+    }
+
+    #[tokio::test]
+    async fn a_headless_refusal_ends_the_turn_only_for_a_subagent() {
+        // The top-level agent keeps going after a refusal (it is an ordinary
+        // error it can recover from); a subagent's turn ends.
+        assert!(!headless_write_counts_as_denied(false).await);
+        assert!(headless_write_counts_as_denied(true).await);
     }
 }

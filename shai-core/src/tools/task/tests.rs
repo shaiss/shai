@@ -2334,10 +2334,21 @@ async fn a_headless_refusal_stops_a_subagent_that_would_wait_for_its_model() {
     .expect("a refused subagent was left waiting for its model");
     assert!(error(&result).contains("pass --yes"), "{}", error(&result));
     assert!(!target.exists());
+    // The refusal ended the subagent's turn: no second model request.
+    assert_eq!(script.served().len(), 1, "{:?}", script.served_by());
 }
 
 #[tokio::test]
 async fn cancel_wins_over_a_ready_event() {
+    // The order is fixed by a `biased` select; a select that chose among
+    // ready arms at random would pass any one run half the time, so the
+    // scenario is repeated until that is as good as impossible.
+    for _ in 0..24 {
+        cancel_with_a_prompt_queued_once().await;
+    }
+}
+
+async fn cancel_with_a_prompt_queued_once() {
     // Both ready when the call is next polled: the cancel is handled
     // first, so the prompt in the queue is never shown to the parent.
     let dir = tempfile::TempDir::new().unwrap();
@@ -2540,7 +2551,7 @@ async fn cached_reads_are_off_while_a_subagent_runs() {
 }
 
 #[tokio::test]
-async fn zz_probe_suspension_released_after_normal_completion() {
+async fn the_suspension_ends_when_calls_complete_normally() {
     let script = Script::new(vec![text("a"), text("b")]);
     let parent = Parent::new(
         &script,
@@ -2564,4 +2575,79 @@ async fn zz_probe_suspension_released_after_normal_completion() {
     let s = cache.read_started();
     cache.store_read("k".into(), "v".into(), s).await;
     assert_eq!(cache.cached_read("k").await.as_deref(), Some("v"));
+}
+
+#[tokio::test]
+async fn notices_are_claimed_only_once_a_result_carries_them() {
+    let script = Script::new(vec![]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let parent = parent_with_project_notices(&script, &tmp);
+    parent.agent.attach_task_tools();
+    let tool = parent.task_tool();
+    let link = tool.link().unwrap();
+    let claimed = || {
+        tool.notices_reported
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+    // While a result is being formatted, a concurrent call still sees the
+    // notices as unclaimed and can carry them.
+    let mut seen_unclaimed = Vec::new();
+    let mut offered = Vec::new();
+    let result = tool.with_notices(&link, |notices| {
+        seen_unclaimed.push(!claimed());
+        offered.push(notices.len());
+        (ToolResult::success("with notices".to_string()), true)
+    });
+    assert_eq!(output(&result), "with notices");
+    assert_eq!(seen_unclaimed, vec![true]);
+    assert!(offered[0] > 0);
+    assert!(claimed());
+    // Later calls are not offered them.
+    let mut offered = Vec::new();
+    tool.with_notices(&link, |notices| {
+        offered.push(notices.len());
+        (ToolResult::success("later".to_string()), true)
+    });
+    assert_eq!(offered, vec![0]);
+}
+
+#[tokio::test]
+async fn a_result_without_room_for_notices_leaves_them_unclaimed() {
+    let script = Script::new(vec![]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let parent = parent_with_project_notices(&script, &tmp);
+    parent.agent.attach_task_tools();
+    let tool = parent.task_tool();
+    let link = tool.link().unwrap();
+    tool.with_notices(&link, |_| {
+        (ToolResult::success("no room".to_string()), false)
+    });
+    assert!(!tool
+        .notices_reported
+        .load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn a_claim_lost_to_another_call_formats_the_result_again_without_notices() {
+    let script = Script::new(vec![]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let parent = parent_with_project_notices(&script, &tmp);
+    parent.agent.attach_task_tools();
+    let tool = parent.task_tool();
+    let link = tool.link().unwrap();
+    let mut calls = Vec::new();
+    let result = tool.with_notices(&link, |notices| {
+        calls.push(notices.len());
+        if calls.len() == 1 {
+            // Another call claims them while this one formats.
+            tool.notices_reported
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            (ToolResult::success("first".to_string()), true)
+        } else {
+            (ToolResult::success("again".to_string()), true)
+        }
+    });
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0] > 0 && calls[1] == 0);
+    assert_eq!(output(&result), "again");
 }

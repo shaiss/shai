@@ -116,7 +116,7 @@ pub struct TaskTool {
     models: Arc<dyn SubagentModels>,
     parent: Mutex<Option<ParentLink>>,
     /// The catalog notices have been put in a tool result already.
-    notices_reported: std::sync::atomic::AtomicBool,
+    pub(crate) notices_reported: std::sync::atomic::AtomicBool,
     /// The event sender of the last subagent started, so a test can flood
     /// its channel.
     #[cfg(test)]
@@ -321,21 +321,16 @@ impl Tool for TaskTool {
         };
         let (note, outcome) = self.execute_attached(params, cancel_token, &link).await;
         // The catalog notices ride on the first call that ends with a
-        // result, errors included: claimed now, with a result in hand, so a
-        // call that is cancelled (or still running) leaves them for the next.
+        // result, errors included.
         let limit = output_limit_bytes(&link.compaction_config);
-        let claimed = self.claim_notices(&link);
-        let notices: &[String] = if claimed { self.catalog.notices() } else { &[] };
-        let (result, delivered) = finish(outcome, &note, notices, limit);
-        if claimed && !delivered {
-            // Nothing of them fit: keep them for a call with more room.
-            self.notices_reported.store(false, Ordering::SeqCst);
-        }
-        result
+        self.with_notices(&link, |notices| {
+            finish(outcome.clone(), &note, notices, limit)
+        })
     }
 }
 
 /// What a subagent call came to, before anything is put around it.
+#[derive(Clone)]
 pub(crate) enum Outcome {
     /// The call failed.
     Error(String),
@@ -514,13 +509,32 @@ impl TaskTool {
         (note, outcome)
     }
 
-    /// Whether the catalog notices are to go in front of this call's result:
-    /// when there is no event channel to show them on (the agent is driven
-    /// without one), once. Claims them.
-    fn claim_notices(&self, link: &ParentLink) -> bool {
-        !(link.public_event_tx.is_some()
-            || self.catalog.notices().is_empty()
-            || self.notices_reported.swap(true, Ordering::SeqCst))
+    /// Format a result with the catalog notices in front of it, when there
+    /// is no event channel to show them on and nobody has had them yet.
+    /// `format` gets the notices and says whether they made it into the
+    /// result. They are claimed only when a result carries them, in one
+    /// atomic step; if another call claimed them first, the result is
+    /// formatted again without them. A call that ends without a result, or
+    /// whose result had no room for them, leaves them for the next one.
+    pub(crate) fn with_notices(
+        &self,
+        link: &ParentLink,
+        mut format: impl FnMut(&[String]) -> (ToolResult, bool),
+    ) -> ToolResult {
+        let candidates: &[String] =
+            if link.public_event_tx.is_some() || self.notices_reported.load(Ordering::SeqCst) {
+                &[]
+            } else {
+                self.catalog.notices()
+            };
+        let (result, delivered) = format(candidates);
+        if candidates.is_empty() || !delivered {
+            return result;
+        }
+        if self.notices_reported.swap(true, Ordering::SeqCst) {
+            return format(&[]).0;
+        }
+        result
     }
 }
 
@@ -754,6 +768,9 @@ async fn run_subagent(
     }
     let mut child = builder.build();
     child.method = link.method;
+    // A headless refusal ends the subagent's turn, as a denial does: it does
+    // not go on to another model request.
+    child.tool_ctx.stop_on_headless_denial = true;
 
     let mut events = child.watch();
     let controller = child.controller();
