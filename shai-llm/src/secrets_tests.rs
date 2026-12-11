@@ -1465,12 +1465,14 @@ fn a_key_given_to_a_client_constructor_is_kept_out_of_requests() {
         scrubber.scrub_request(&mut sent);
         assert!(!body_of(&sent).contains(&key), "{}", body_of(&sent));
     }
-    // The password of a base URL is a secret; the address itself is not.
+    // The password of a base URL is a secret, and so is the address that
+    // holds it, which is hidden whole.
     let compatible = &clients[1];
-    let text = format!("pass {password} host 127.0.0.1:9");
-    let scrubbed = compatible.secret_scrubber().scrub_text(&text);
+    let scrubbed = compatible
+        .secret_scrubber()
+        .scrub_text(&format!("use http://user:{password}@127.0.0.1:9/v1"));
     assert!(!scrubbed.contains(&password), "{scrubbed}");
-    assert!(scrubbed.contains("127.0.0.1:9"), "{scrubbed}");
+    assert!(!scrubbed.contains("127.0.0.1:9"), "{scrubbed}");
 
     // Replacing the scrubber keeps the constructor's key secret.
     let replaced = LlmClient::openai(key.clone())
@@ -1770,4 +1772,33 @@ fn a_path_segment_is_a_token_by_length_and_mixed_characters() {
     assert!(!is_token_like_segment("0123456789012345"));
     assert!(!is_token_like_segment("Ab1xY7qxY7q xY7qxY7q"));
     assert!(!is_token_like_segment(""));
+}
+
+#[test]
+fn a_token_in_the_query_of_a_client_constructors_address_is_hidden_with_it() {
+    let token = format!("ctok{}", "Fake5Token".repeat(2));
+    let url = format!("http://127.0.0.1:9/v1?api_key={token}");
+    let clients = [
+        LlmClient::compatible(format!("plain{}", "Key7Value".repeat(2)), url.clone()),
+        LlmClient::ollama_with_key(url.clone(), None),
+    ];
+    for client in &clients {
+        let scrubber = client.secret_scrubber();
+        scrubber.set_enabled(true);
+        assert!(scrubber.is_enabled(), "scrubbing is off");
+        let scrubbed = scrubber.scrub_text(&format!("use {url} now"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(!scrubbed.contains("127.0.0.1:9"), "{scrubbed}");
+    }
+}
+
+#[test]
+fn a_plain_address_given_to_a_client_constructor_stays_readable() {
+    let url = "http://127.0.0.1:9/v1".to_string();
+    let client = LlmClient::compatible(format!("plain{}", "Key7Value".repeat(2)), url.clone());
+    let scrubber = client.secret_scrubber();
+    scrubber.set_enabled(true);
+    assert!(scrubber.is_enabled(), "scrubbing is off");
+    let text = format!("use {url} now");
+    assert_eq!(scrubber.scrub_text(&text), text);
 }

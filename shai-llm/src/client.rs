@@ -30,9 +30,10 @@ pub struct LlmClient {
 }
 
 /// A scrubber for a client built from explicit credentials: it treats each
-/// key as a secret, and the password of each address (the address itself is
-/// not hidden), so that a key without a recognizable shape is still kept out
-/// of requests.
+/// key as a secret, and the password of each address, so that a key without
+/// a recognizable shape is still kept out of requests. An address with any
+/// user name or password, a query, a fragment or a token-like path segment
+/// is hidden whole; a plain host and path stays readable.
 fn scrubber_knowing(keys: &[&str], addresses: &[&str]) -> std::sync::Arc<SecretScrubber> {
     let scrubber = SecretScrubber::new();
     for key in keys {
@@ -41,6 +42,9 @@ fn scrubber_knowing(keys: &[&str], addresses: &[&str]) -> std::sync::Arc<SecretS
     for address in addresses {
         for password in super::secrets::url_password_forms(address) {
             scrubber.remember(&password);
+        }
+        if super::secrets::address_is_hidden_whole(address) {
+            scrubber.remember(address);
         }
     }
     std::sync::Arc::new(scrubber)

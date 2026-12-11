@@ -411,10 +411,15 @@ impl ShaiConfig {
                 if name == "MCP_ACCESS_TOKEN" {
                     shai_llm::secrets::remember(&value);
                 }
-                // The password of a server address is a secret; the rest of
-                // the address is not.
+                // The password of a server address is a secret. The address
+                // itself is hidden whole when it has any user name or
+                // password, a query, a fragment or a token-like path
+                // segment; a plain host and path stays readable.
                 for password in shai_llm::secrets::url_password_forms(&value) {
                     shai_llm::secrets::remember(&password);
+                }
+                if shai_llm::secrets::address_is_hidden_whole(&value) {
+                    shai_llm::secrets::remember(&value);
                 }
             }
         }
@@ -1574,7 +1579,50 @@ mod tests {
         let scrubbed = shai_llm::secrets::SecretScrubber::new()
             .scrub_text(&format!("connect with {password} to mcp.example.test"));
         assert!(!scrubbed.contains(&password), "{scrubbed}");
+        // The host on its own is not the address, and stays readable.
         assert!(scrubbed.contains("mcp.example.test"), "{scrubbed}");
+        let url = format!("https://bot:{password}@mcp.example.test/sse");
+        let scrubbed = shai_llm::secrets::SecretScrubber::new().scrub_text(&format!("to {url} now"));
+        assert!(!scrubbed.contains("mcp.example.test"), "{scrubbed}");
+    }
+
+    /// Apply a config whose one MCP server has the address `url`, and
+    /// scrub `text` with a scrubber of the process.
+    fn scrubbed_with_mcp_address(url: &str, text: &str) -> String {
+        let mut config = config_with("openai", &[("OPENAI_API_KEY", "k")]);
+        config.mcp_configs.insert(
+            "remote".to_string(),
+            crate::tools::mcp::McpConfig::Sse {
+                url: url.to_string(),
+            },
+        );
+        config.apply_secret_scrubbing();
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        scrubber.scrub_text(text)
+    }
+
+    #[test]
+    fn a_token_in_the_query_of_a_configured_mcp_address_is_hidden_with_the_address() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        let url = format!("https://mcp.example.test/sse?api_key={token}");
+        let scrubbed = scrubbed_with_mcp_address(&url, &format!("connect to {url} now"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(!scrubbed.contains("mcp.example.test"), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_plain_configured_mcp_address_stays_readable() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let url = "https://mcp.example.test/sse";
+        let text = format!("connect to {url} now");
+        assert_eq!(scrubbed_with_mcp_address(url, &text), text);
     }
 
     #[test]
