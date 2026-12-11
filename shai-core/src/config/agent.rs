@@ -316,25 +316,30 @@ fn agent_config_load_error(path: Option<&Path>, reason: String) -> Box<dyn std::
 
 /// Reject unknown names in `tools.builtin` before agent construction.
 fn validate_builtin_tool_names(tools: &AgentTools) -> Result<(), String> {
-    let unknown: Vec<&str> = tools
+    let unknown_indices: Vec<usize> = tools
         .builtin
         .iter()
-        .filter(|name| name.as_str() != "*" && !TOOL_NAMES.contains(&name.as_str()))
-        .map(|name| name.as_str())
+        .enumerate()
+        .filter(|(_, name)| name.as_str() != "*" && !TOOL_NAMES.contains(&name.as_str()))
+        .map(|(index, _)| index)
         .collect();
-    if unknown.is_empty() {
+    if unknown_indices.is_empty() {
         return Ok(());
     }
     let known = TOOL_NAMES.join(", ");
-    if unknown.len() == 1 {
+    if unknown_indices.len() == 1 {
         Err(format!(
-            "unknown built-in tool '{}' in tools.builtin; known built-in tools are: {known}",
-            unknown[0]
+            "unknown built-in tool at tools.builtin[{}]; known built-in tools are: {known}",
+            unknown_indices[0]
         ))
     } else {
+        let positions = unknown_indices
+            .iter()
+            .map(|index| format!("tools.builtin[{index}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
         Err(format!(
-            "unknown built-in tools in tools.builtin: {}; known built-in tools are: {known}",
-            unknown.join(", ")
+            "unknown built-in tools at {positions}; known built-in tools are: {known}"
         ))
     }
 }
@@ -1853,9 +1858,11 @@ mod broken_config_fallback_tests {
 
 #[cfg(test)]
 mod builtin_tool_name_validation_tests {
-    use super::agent_config_from_value;
+    use super::{agent_config_from_value, validate_agent_shape};
     use crate::config::config::ShaiConfig;
     use crate::tools::TOOL_NAMES;
+
+    const FAKE_TOOL_NAME: &str = "sk-test-FAKE-0000";
 
     /// Holds `ENV_TEST_LOCK` with `SHAI_ANONYMOUS_FALLBACK` unset (restored on drop).
     struct PromptEnv {
@@ -1947,8 +1954,12 @@ mod builtin_tool_name_validation_tests {
         .expect_err("unknown builtin must fail at load");
         let message = error.to_string();
         assert!(
-            message.contains("not_a_real_tool"),
-            "names the bad entry: {message}"
+            message.contains("tools.builtin[0]"),
+            "names index not value: {message}"
+        );
+        assert!(
+            !message.contains("not_a_real_tool"),
+            "must not echo file value: {message}"
         );
         assert!(
             message.contains("known built-in tools are:"),
@@ -1957,6 +1968,62 @@ mod builtin_tool_name_validation_tests {
         assert!(
             message.contains(TOOL_NAMES[0]),
             "includes at least one valid name: {message}"
+        );
+    }
+
+    #[test]
+    fn load_error_does_not_echo_secret_like_builtin_names() {
+        let _env = prompt_env();
+        let tools_builtin = format!(r#"["{FAKE_TOOL_NAME}"]"#);
+        let error = agent_config_from_value(
+            agent_with_builtin(&tools_builtin),
+            Ok(keyed_primary()),
+            None,
+        )
+        .map(|_| ())
+        .expect_err("fake-looking builtin name must fail at load");
+        let message = error.to_string();
+        assert!(
+            !message.contains(FAKE_TOOL_NAME),
+            "must not echo file value: {message}"
+        );
+        assert!(
+            message.contains("tools.builtin[0]"),
+            "names index: {message}"
+        );
+    }
+
+    #[test]
+    fn validate_agent_shape_rejects_unknown_builtin_by_index() {
+        let _env = prompt_env();
+        let value = agent_with_builtin(r#"["bogus_tool"]"#);
+        let error = validate_agent_shape(&value).expect_err("shape validation must reject unknown");
+        assert!(error.contains("tools.builtin[0]"), "names index: {error}");
+        assert!(
+            !error.contains("bogus_tool"),
+            "must not echo file value: {error}"
+        );
+        assert!(error.contains("known built-in tools are:"));
+    }
+
+    #[test]
+    fn wildcard_with_unknown_entry_still_errors_at_index() {
+        let _env = prompt_env();
+        let error = agent_config_from_value(
+            agent_with_builtin(r#"["*", "bogus"]"#),
+            Ok(keyed_primary()),
+            None,
+        )
+        .map(|_| ())
+        .expect_err("unknown entry after wildcard must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("tools.builtin[1]"),
+            "names wildcard companion index: {message}"
+        );
+        assert!(
+            !message.contains("bogus"),
+            "must not echo file value: {message}"
         );
     }
 }

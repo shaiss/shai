@@ -90,6 +90,8 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
 | `builtin_excluded` | string[] | List of built-in tools to exclude |
 | `mcp` | object&lt;string, object&gt; | MCP server tool configurations |
 
+Unknown names in `builtin` fail config load (the error cites the list index, not the string from the file). Use `"*"` to enable all built-in tools; an unknown name alongside `"*"` is still an error.
+
 ### AgentVerification
 
 Post-edit verification runs a command after each tool batch that edited files, and feeds any diagnostics back to the agent.
