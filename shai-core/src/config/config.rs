@@ -435,6 +435,11 @@ impl ShaiConfig {
         if let Some(provider) = self.get_selected_provider() {
             for (name, value) in &provider.env_vars {
                 if name.to_ascii_uppercase().ends_with("_BASE_URL") {
+                    // The password of the address is a secret on its own,
+                    // as for a named agent and an MCP server.
+                    for password in shai_llm::secrets::url_password_forms(value) {
+                        shai_llm::secrets::remember(&password);
+                    }
                     shai_llm::secrets::remember_address(value);
                 }
             }
@@ -1735,6 +1740,16 @@ mod tests {
         assert!(scrubber.is_enabled(), "scrubbing is off");
         let scrubbed = scrubber.scrub_text(&format!("key {second_token}"));
         assert!(!scrubbed.contains(&second_token), "{scrubbed}");
+    }
+
+    #[test]
+    fn the_password_of_the_selected_providers_base_url_is_hidden_on_its_own() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let password = format!("pwpw{}", "Gt6Ry2Nc".repeat(2));
+        let url = format!("http://bot:{password}@pw-primary.example.test:11434/v1");
+        let scrubbed = scrubbed_with_primary_base_url(&url, &format!("pass {password} end"));
+        assert!(!scrubbed.contains(&password), "{scrubbed}");
     }
 
     #[test]
