@@ -85,6 +85,9 @@ pub(crate) struct ParentLink {
     compaction_config: CompactionConfig,
     verification_config: VerificationConfig,
     brain: Arc<RwLock<Box<dyn Brain>>>,
+    /// The parent's cache of `read` results, cleared after a subagent call
+    /// because the subagent may have changed the files.
+    read_cache: ReadCache,
     /// The parent's built-in tools, minus every `task` tool.
     pub(crate) builtin_tools: Vec<Arc<dyn AnyTool>>,
     method: ToolCallMethod,
@@ -179,6 +182,7 @@ impl AgentCore {
             compaction_config: self.tool_ctx.compaction_config.clone(),
             verification_config: self.tool_ctx.verification_config.clone(),
             brain: self.brain.clone(),
+            read_cache: self.tool_ctx.tool_cache.read_cache.clone(),
             builtin_tools,
             method: self.method,
         };
@@ -310,6 +314,8 @@ impl TaskTool {
             Err(error) => return ToolResult::error(error),
         };
 
+        // Cleared however the call ends, cancelled included.
+        let _reset = ReadCacheReset(link.read_cache.clone());
         let result = run_subagent(
             self,
             def,
@@ -441,6 +447,23 @@ fn runtime_tool_name(name: &str) -> &str {
     match name {
         "skills" => "skill",
         other => other,
+    }
+}
+
+type ReadCache = Arc<RwLock<Vec<(String, String)>>>;
+
+/// Clears the parent's `read` cache when dropped: once a subagent ran, a
+/// cached read may hold contents from before its edits.
+struct ReadCacheReset(ReadCache);
+
+impl Drop for ReadCacheReset {
+    fn drop(&mut self) {
+        if let Ok(mut cache) = self.0.try_write() {
+            cache.clear();
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let cache = self.0.clone();
+            handle.spawn(async move { cache.write().await.clear() });
+        }
     }
 }
 

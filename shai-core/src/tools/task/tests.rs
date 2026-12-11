@@ -1240,3 +1240,47 @@ async fn a_broken_override_is_explained_when_the_bundled_agent_runs() {
     assert!(out.contains("[subagent task · "), "{out}");
     assert!(out.ends_with("done"), "{out}");
 }
+
+#[tokio::test]
+async fn the_parent_rereads_a_file_a_subagent_edited() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "alpha\n").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let read = || call("read", serde_json::json!({"files": [{"path": path}]}));
+    let script = Script::new(vec![
+        read(),
+        call("task", serde_json::json!({"task": "change alpha to beta"})),
+        read(),
+        call(
+            "edit",
+            serde_json::json!({"files": [{"path": path, "edits": [{"old_string": "alpha", "new_string": "beta"}]}]}),
+        ),
+        text("edited"),
+        read(),
+        text("done"),
+    ]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read", "edit"],
+        ClaimManager::with_sudo(),
+    );
+    let mut agent = parent.agent;
+    agent.tool_ctx.trace.write().await.push(ChatMessage::User {
+        content: ChatMessageContent::Text("go".to_string()),
+        name: None,
+    });
+    tokio::time::timeout(Duration::from_secs(20), agent.run())
+        .await
+        .expect("parent did not finish")
+        .expect("parent failed");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "beta\n");
+    let served = script.served();
+    assert_eq!(script.remaining(), 0, "{:?}", script.served_by());
+    let results = tool_messages(served.last().unwrap());
+    let reread = results.last().unwrap();
+    assert!(reread.contains("beta"), "{reread}");
+    assert!(!reread.contains("alpha"), "{reread}");
+}
