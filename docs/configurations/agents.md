@@ -30,7 +30,7 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
       "OVH_API_KEY": "your-api-key"
     },
     "model": "qwen3-32b-instruct",
-    "tool_method": "function_call"
+    "tool_method": "FunctionCall"
   },
   "tools": {
     "builtin": ["read", "write", "bash"],
@@ -78,7 +78,7 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
 | `provider` | string | Provider identifier |
 | `env_vars` | object&lt;string, string&gt; | Environment variables for the provider |
 | `model` | string | Model identifier |
-| `tool_method` | string | Tool call method |
+| `tool_method` | string | Tool call method (`"Auto"`, `"FunctionCall"`, `"FunctionCallRequired"`, `"StructuredOutput"`, `"Parsing"`) |
 
 ### AgentTools
 
