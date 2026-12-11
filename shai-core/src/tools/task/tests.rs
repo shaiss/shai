@@ -408,19 +408,19 @@ async fn headless_parent_means_the_subagent_cannot_write() {
         &["write"],
         claims,
     );
-    let out = output(
+    // The refused write stops the subagent: an error, not a report of
+    // work that was refused.
+    let err = error(
         &parent
             .spawn(serde_json::json!({"task": "write a file"}))
             .await,
     );
-    assert!(out.ends_with("could not write"));
-    assert!(!target.exists(), "a headless subagent must not write");
-    let served = script.served();
-    let results = tool_messages(&served[1]);
-    assert!(
-        results[0].contains("permission denied (headless"),
-        "{results:?}"
+    assert_eq!(
+        err,
+        "subagent 'task' stopped: a tool call it needed was denied \
+         (this session is non-interactive; pass --yes to allow it)"
     );
+    assert!(!target.exists(), "a headless subagent must not write");
 }
 
 #[tokio::test]
@@ -804,14 +804,12 @@ async fn child_is_non_interactive_when_the_parent_has_no_event_channel() {
         ClaimManager::new(),
     );
     assert!(parent.agent.tool_ctx.public_event_tx.is_none());
-    let out = output(&parent.spawn(serde_json::json!({"task": "write"})).await);
-    assert!(out.ends_with("could not write"));
-    assert!(!target.exists());
-    let results = tool_messages(&script.served()[1]);
+    let err = error(&parent.spawn(serde_json::json!({"task": "write"})).await);
     assert!(
-        results[0].contains("permission denied (headless"),
-        "{results:?}"
+        err.starts_with("subagent 'task' stopped: a tool call it needed was denied"),
+        "{err}"
     );
+    assert!(!target.exists());
 }
 
 #[tokio::test]
@@ -1161,7 +1159,7 @@ async fn narration_next_to_a_denied_call_is_not_a_report() {
     );
     let mut events = parent.agent.watch();
     let internal = parent.agent.tool_ctx.internal_tx.clone();
-    let answerer = tokio::spawn(async move {
+    let mut answerer = tokio::spawn(async move {
         loop {
             if let Ok(AgentEvent::PermissionRequired { request_id, .. }) = events.recv().await {
                 internal
@@ -1177,8 +1175,12 @@ async fn narration_next_to_a_denied_call_is_not_a_report() {
     let result = parent
         .spawn(serde_json::json!({"agent": "writer", "task": "write"}))
         .await;
-    // The prompt must have been raised; do not wait forever if it was not.
-    let answered = tokio::time::timeout(Duration::from_secs(5), answerer).await;
+    // The prompt must have been raised; do not wait forever if it was not,
+    // and do not leave the listener running if it was not.
+    let answered = tokio::time::timeout(Duration::from_secs(5), &mut answerer).await;
+    if answered.is_err() {
+        answerer.abort();
+    }
     assert!(
         matches!(answered, Ok(Ok(()))),
         "the subagent's prompt never reached the parent; result: {result:?}"
@@ -1436,11 +1438,17 @@ async fn an_approval_after_missed_events_does_not_run_the_tool() {
     let request_id = tokio::select! {
         _ = &mut call => panic!("finished before the prompt"),
         id = async {
-            loop {
-                if let Ok(AgentEvent::PermissionRequired { request_id, .. }) = events.recv().await {
-                    break request_id;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(AgentEvent::PermissionRequired { request_id, .. }) =
+                        events.recv().await
+                    {
+                        break request_id;
+                    }
                 }
-            }
+            })
+            .await
+            .expect("the subagent's prompt did not reach the parent")
         } => id,
     };
     // What the subagent is told from now on.
@@ -1617,11 +1625,17 @@ async fn an_approval_queued_with_a_lag_is_never_delivered() {
     let request_id = tokio::select! {
         _ = &mut call => panic!("finished before the prompt"),
         id = async {
-            loop {
-                if let Ok(AgentEvent::PermissionRequired { request_id, .. }) = events.recv().await {
-                    break request_id;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(AgentEvent::PermissionRequired { request_id, .. }) =
+                        events.recv().await
+                    {
+                        break request_id;
+                    }
                 }
-            }
+            })
+            .await
+            .expect("the subagent's prompt did not reach the parent")
         } => id,
     };
     let mut answers = tool
@@ -1812,19 +1826,370 @@ fn notice_lines_are_capped_on_whole_lines() {
 
 #[test]
 fn a_fitted_report_never_exceeds_its_room() {
-    for room in [0, 10, 60, 61, 100, 500] {
-        for len in [0, 5, 59, 60, 61, 200, 1_000] {
-            let report = "é".repeat(len);
-            let fitted = task::fit_report(&report, MAX_REPORT_CHARS, room);
-            if report.len() <= room {
-                assert_eq!(fitted, report);
-            } else if room >= 60 {
-                assert!(
-                    fitted.len() <= room,
-                    "room {room}, len {len}: {}",
-                    fitted.len()
-                );
+    for room in 0..=200 {
+        for len in [0, 1, 5, 29, 30, 59, 60, 61, 100, 200, 1_000] {
+            for ch in ["é", "x", "日"] {
+                let report = ch.repeat(len);
+                let fitted = task::fit_report(&report, MAX_REPORT_CHARS, room);
+                if report.len() <= room {
+                    assert_eq!(fitted, report);
+                } else {
+                    // Cut: always within the room, on a character boundary
+                    // (it is a String), with a note only where one fits.
+                    assert!(
+                        fitted.len() <= room,
+                        "room {room}, {len} x {ch:?}: {} bytes",
+                        fitted.len()
+                    );
+                }
             }
         }
     }
+    // The full note when it fits, a short one, then none.
+    let long = "q".repeat(500);
+    assert!(task::fit_report(&long, MAX_REPORT_CHARS, 200).ends_with(" of 500 characters shown]"));
+    assert!(task::fit_report(&long, MAX_REPORT_CHARS, 30).ends_with("\n\n[truncated]"));
+    assert_eq!(
+        task::fit_report(&long, MAX_REPORT_CHARS, 10),
+        "q".repeat(10)
+    );
+    assert_eq!(task::fit_report(&long, MAX_REPORT_CHARS, 0), "");
+}
+
+#[test]
+fn notice_lines_are_capped_within_the_budget() {
+    let lines: Vec<String> = (0..5).map(|i| format!("notice line {i}")).collect();
+    for budget in 0..=120 {
+        let capped = task::cap_lines(&lines, budget);
+        assert!(capped.len() <= budget, "budget {budget}: {capped:?}");
+    }
+    // Nothing fits: nothing is emitted, not even the marker.
+    assert_eq!(task::cap_lines(&lines, 12), "");
+    // The marker alone, when no line fits next to it.
+    assert_eq!(task::cap_lines(&lines, 28), "[5 more notices not shown]");
+    assert_eq!(task::cap_lines(&lines, 26), "[5 more notices not shown]");
+    // Whole lines alone when the marker cannot fit with them.
+    assert_eq!(task::cap_lines(&lines, 25), "notice line 0");
+}
+
+fn report_outcome(report: &str) -> task::Outcome {
+    task::Outcome::Report {
+        header: "[subagent task · m (parent)]\n\n".to_string(),
+        report: report.to_string(),
+        metadata: HashMap::new(),
+    }
+}
+
+#[test]
+fn the_whole_result_never_exceeds_the_limit_however_small() {
+    let notices: Vec<String> = (0..6)
+        .map(|i| format!("subagents: project agent 'helper{i}' loaded from /a/b/c"))
+        .collect();
+    let note = "[note: a file for 'task' was skipped: /p/task.md: 'description' is required]";
+    for limit in (0..=400).chain([1_000, 8_000]) {
+        for report in ["", "ok", &"r".repeat(100), &"é".repeat(3_000)] {
+            for with_notices in [false, true] {
+                let notices = if with_notices { &notices[..] } else { &[] };
+                let (result, delivered) =
+                    task::finish(report_outcome(report), note, notices, limit);
+                let out = output(&result);
+                assert!(
+                    out.len() <= limit,
+                    "limit {limit}, report {} bytes: {} bytes",
+                    report.len(),
+                    out.len()
+                );
+                // Nothing claimed is lost without saying so.
+                if !with_notices {
+                    assert!(delivered);
+                }
+                // Errors are bounded too.
+                let (result, _) =
+                    task::finish(task::Outcome::Error("e".repeat(500)), note, notices, limit);
+                assert!(error(&result).len() <= limit, "limit {limit}");
+            }
+        }
+    }
+    // With room, nothing is dropped.
+    let (result, delivered) = task::finish(report_outcome("done"), note, &notices, 8_000);
+    let out = output(&result);
+    assert!(delivered);
+    assert!(
+        out.starts_with("subagents: project agent 'helper0'"),
+        "{out}"
+    );
+    assert!(out.contains(note));
+    assert!(out.ends_with("\n\ndone"));
+    // Short of room, the notices go first, and stay unclaimed.
+    let (result, delivered) = task::finish(report_outcome(&"r".repeat(200)), note, &notices, 200);
+    let out = output(&result);
+    assert!(!delivered);
+    assert!(
+        out.len() <= 200 && out.contains(note) && out.contains("[subagent task"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn an_absurdly_small_output_limit_still_bounds_the_result() {
+    for limit in [0usize, 1, 5, 47, 48, 100] {
+        let script = Script::new(vec![text(&"w".repeat(500))]);
+        let mut parent = Parent::new(
+            &script,
+            vec![def("task", "", "w")],
+            no_models(),
+            &["read"],
+            ClaimManager::new(),
+        );
+        parent.agent.tool_ctx.compaction_config.max_output_chars = limit;
+        let out = output(&parent.spawn(serde_json::json!({"task": "t"})).await);
+        assert!(
+            out.len() <= limit,
+            "limit {limit}: {} bytes: {out:?}",
+            out.len()
+        );
+    }
+}
+
+#[test]
+fn a_problem_is_found_by_its_declared_name_before_a_file_name() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    // helper.md declares `reviewer`; z.md declares `helper`.
+    std::fs::write(tmp.path().join("helper.md"), "---\nname: reviewer\n---\nB").unwrap();
+    std::fs::write(tmp.path().join("z.md"), "---\nname: helper\n---\nB").unwrap();
+    let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, &subagent_tool_names());
+    let for_helper = catalog.problem_for("helper").unwrap();
+    assert!(for_helper.contains("z.md"), "{for_helper}");
+    let for_reviewer = catalog.problem_for("reviewer").unwrap();
+    assert!(for_reviewer.contains("helper.md"), "{for_reviewer}");
+    // A file whose declared name differs from its stem is still found by the stem.
+    assert!(catalog.problem_for("z").unwrap().contains("z.md"));
+}
+
+/// A catalog with a broken project `pinned.md` over a user `pinned.md` whose
+/// pinned model cannot be resolved, and a parent that uses it.
+fn parent_with_a_broken_override(script: &Script, tmp: &tempfile::TempDir) -> Parent {
+    let project = tmp.path().join("p");
+    let user = tmp.path().join("u");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(project.join("pinned.md"), "---\nname: pinned\n---\nBody\n").unwrap();
+    std::fs::write(
+        user.join("pinned.md"),
+        "---\nname: pinned\ndescription: p\nmodel: fast\n---\nBody\n",
+    )
+    .unwrap();
+    let catalog = SubagentCatalog::discover_in(Some(&project), Some(&user), &subagent_tool_names());
+    let mut parent = Parent::new(script, vec![], no_models(), &["read"], ClaimManager::new());
+    let tools = &mut parent.agent.tool_ctx.available_tools;
+    let position = tools
+        .iter()
+        .position(|t| t.as_any().downcast_ref::<TaskTool>().is_some())
+        .unwrap();
+    tools[position] = Arc::new(TaskTool::with_catalog(catalog, Arc::new(no_models())));
+    parent
+}
+
+#[tokio::test]
+async fn the_skip_note_is_on_a_fallback_error_too() {
+    let script = Script::new(vec![]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let parent = parent_with_a_broken_override(&script, &tmp);
+    let err = error(
+        &parent
+            .spawn(serde_json::json!({"agent": "pinned", "task": "t"}))
+            .await,
+    );
+    assert!(
+        err.starts_with("[note: a file for 'pinned' was skipped: "),
+        "{err}"
+    );
+    assert!(err.contains("'description' is required"), "{err}");
+    assert!(
+        err.contains("fast"),
+        "the model error follows the note: {err}"
+    );
+    assert!(script.served().is_empty());
+}
+
+#[tokio::test]
+async fn a_cancelled_first_call_leaves_the_notices_for_the_next() {
+    let script = Script::with_replies(vec![Reply::Hold]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let parent = parent_with_project_notices(&script, &tmp);
+    parent.agent.attach_task_tools();
+    let params: TaskParams =
+        serde_json::from_value(serde_json::json!({"agent": "helper", "task": "t"})).unwrap();
+    {
+        let call = parent.task_tool().execute(params, None);
+        tokio::pin!(call);
+        tokio::select! {
+            _ = &mut call => panic!("the held subagent finished"),
+            _ = wait_for(|| !script.served().is_empty()) => {}
+        }
+        // Dropped here, as when the parent's tool call is dropped.
+    }
+    let err = error(
+        &parent
+            .spawn(serde_json::json!({"agent": "nope", "task": "t"}))
+            .await,
+    );
+    assert!(
+        err.starts_with("subagents: project agent 'helper' loaded"),
+        "{err}"
+    );
+    // And only once.
+    let again = error(
+        &parent
+            .spawn(serde_json::json!({"agent": "nope", "task": "t"}))
+            .await,
+    );
+    assert!(!again.contains("subagents:"), "{again}");
+}
+
+#[tokio::test]
+async fn notices_that_did_not_fit_stay_for_a_call_with_room() {
+    let script = Script::new(vec![text("a"), text("b")]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut parent = parent_with_project_notices(&script, &tmp);
+    parent.agent.tool_ctx.compaction_config.max_output_chars = 12;
+    let small = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "helper", "task": "t"}))
+            .await,
+    );
+    assert!(
+        small.len() <= 12 && !small.contains("subagents:"),
+        "{small}"
+    );
+    parent.agent.tool_ctx.compaction_config.max_output_chars = 8_000;
+    let roomy = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "helper", "task": "t"}))
+            .await,
+    );
+    assert!(
+        roomy.starts_with("subagents: project agent 'helper' loaded"),
+        "{roomy}"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_after_the_gate_closed_is_denied_and_not_forwarded() {
+    let script = Script::new(vec![]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::new(),
+    );
+    let mut parent_events = parent.agent.watch();
+    parent.agent.attach_task_tools();
+    let link = parent.task_tool().link().unwrap();
+    let controller = parent.agent.controller();
+    let (child_tx, mut child_rx) = tokio::sync::broadcast::channel(16);
+    let definition = def("task", "", "w");
+    let mut gate = task::PromptGate::new(true);
+    gate.lag();
+    let request = crate::agent::events::PermissionRequest {
+        tool_name: "write".to_string(),
+        operation: "write a file".to_string(),
+        call: crate::tools::ToolCall {
+            tool_call_id: "c1".to_string(),
+            tool_name: "write".to_string(),
+            parameters: serde_json::json!({}),
+        },
+        preview: None,
+    };
+    let (mut model_error, mut denied, mut headless, mut released) = (None, false, false, false);
+    task::handle_event(
+        AgentEvent::PermissionRequired {
+            request_id: "p1".to_string(),
+            request,
+        },
+        &definition,
+        &link,
+        &mut gate,
+        &child_tx,
+        &mut model_error,
+        &mut denied,
+        &mut headless,
+        &mut released,
+        &controller,
+    )
+    .await;
+    // The subagent was told no.
+    match child_rx.try_recv() {
+        Ok(InternalAgentEvent::PermissionResponseReceived {
+            request_id,
+            response,
+        }) => {
+            assert_eq!(request_id, "p1");
+            assert_eq!(response, PermissionResponse::Forbidden);
+        }
+        other => panic!("expected a denial for the prompt, got {other:?}"),
+    }
+    // The parent was not asked, and an answer to it would not pass.
+    while let Ok(event) = parent_events.try_recv() {
+        assert!(
+            !matches!(event, AgentEvent::PermissionRequired { .. }),
+            "a prompt was forwarded after the gate closed"
+        );
+    }
+    assert!(!gate.answer("p1"));
+}
+
+#[tokio::test]
+async fn a_subagent_that_keeps_emitting_can_still_be_cancelled() {
+    let script = Script::with_replies(vec![Reply::Hold]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let _events = parent.agent.watch();
+    parent.agent.attach_task_tools();
+    let token = CancellationToken::new();
+    let params: TaskParams = serde_json::from_value(serde_json::json!({"task": "t"})).unwrap();
+    let tool = parent.task_tool();
+    let call = tool.execute(params, Some(token.clone()));
+    tokio::pin!(call);
+    // Once the subagent runs, flood its event channel for as long as the
+    // call lasts; the parent then cancels.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flooding = {
+        async {
+            wait_for(|| {
+                tool.last_child_events
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|tx| tx.receiver_count() > 0)
+            })
+            .await;
+            let tx = tool.last_child_events.lock().unwrap().clone().unwrap();
+            token.cancel();
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                // Faster than the parent can read them.
+                for _ in 0..8 {
+                    let _ = tx.send(AgentEvent::ThinkingStart);
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    tokio::pin!(flooding);
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut call => result,
+            _ = &mut flooding => unreachable!("the flood ends only when told to"),
+        }
+    })
+    .await
+    .expect("a flooding subagent held off the parent's cancel");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(error(&result), "subagent 'task' was cancelled");
 }

@@ -75,17 +75,22 @@ pub struct ToolCache {
     pub command_cache: Arc<RwLock<Vec<(String, String)>>>,
     /// Cache of recently read files for duplicate detection
     pub read_cache: Arc<RwLock<Vec<(String, String)>>>,
-    /// Bumped (under the `read_cache` write lock) whenever the whole read
-    /// cache is invalidated, e.g. after a subagent ran. A `read` stores its
-    /// result only if the generation is still the one it started under, so
-    /// a read that overlapped the invalidation cannot put pre-edit contents
-    /// back.
+    /// Bumped whenever the whole read cache is invalidated, e.g. after a
+    /// subagent ran. A `read` stores its result only if the generation is
+    /// still the one it started under, so a read that overlapped the
+    /// invalidation cannot put pre-edit contents back.
     pub read_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The generation the read cache has actually been cleared for. It
+    /// trails `read_generation` while a clear is still pending; no cached
+    /// read is served in between.
+    pub read_cleared: Arc<std::sync::atomic::AtomicU64>,
     /// Maps tool_call_id → tool call metadata for smart compaction messages
     pub tool_call_metadata: Arc<RwLock<std::collections::HashMap<String, ToolCallInfo>>>,
     pub max_cached_commands: usize,
     pub max_cached_reads: usize,
 }
+
+use std::sync::atomic::Ordering;
 
 impl ToolCache {
     pub fn new(compaction_config: &CompactionConfig) -> Self {
@@ -93,9 +98,71 @@ impl ToolCache {
             command_cache: Arc::new(RwLock::new(Vec::new())),
             read_cache: Arc::new(RwLock::new(Vec::new())),
             read_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            read_cleared: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             tool_call_metadata: Arc::new(RwLock::new(std::collections::HashMap::new())),
             max_cached_commands: compaction_config.max_cached_commands,
             max_cached_reads: compaction_config.max_cached_reads,
+        }
+    }
+
+    /// The generation a `read` starts under; pass it to [`Self::store_read`].
+    pub fn read_started(&self) -> u64 {
+        self.read_generation.load(Ordering::SeqCst)
+    }
+
+    /// The cached result for `key`, unless the cache is being invalidated
+    /// (an invalidation has begun and its clear has not happened yet).
+    pub async fn cached_read(&self, key: &str) -> Option<String> {
+        let cache = self.read_cache.read().await;
+        if self.read_generation.load(Ordering::SeqCst) != self.read_cleared.load(Ordering::SeqCst) {
+            return None;
+        }
+        cache
+            .iter()
+            .rev()
+            .find(|(c, _)| c == key)
+            .map(|(_, output)| output.clone())
+    }
+
+    /// Cache a `read` result, unless the cache was invalidated since the
+    /// read started (`started` is what [`Self::read_started`] returned): its
+    /// contents may be from before an edit.
+    pub async fn store_read(&self, key: String, output: String, started: u64) {
+        let mut cache = self.read_cache.write().await;
+        if self.read_generation.load(Ordering::SeqCst) != started {
+            return;
+        }
+        cache.push((key, output));
+        if cache.len() > self.max_cached_reads {
+            cache.remove(0);
+        }
+    }
+
+    /// Drop every cached read, awaiting the clear. After it returns no read
+    /// that started earlier can store its result, and none is served from
+    /// before.
+    pub async fn invalidate_reads(&self) {
+        let mut cache = self.read_cache.write().await;
+        let generation = self.read_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        cache.clear();
+        self.read_cleared.fetch_max(generation, Ordering::SeqCst);
+    }
+
+    /// [`Self::invalidate_reads`] for a place that cannot await (a drop).
+    /// The generation moves at once, so nothing is stored or served from
+    /// before; the clear follows as soon as the lock is free.
+    pub fn invalidate_reads_now(&self) {
+        let generation = self.read_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut cache) = self.read_cache.try_write() {
+            cache.clear();
+            self.read_cleared.fetch_max(generation, Ordering::SeqCst);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let this = self.clone();
+            handle.spawn(async move {
+                let mut cache = this.read_cache.write().await;
+                cache.clear();
+                this.read_cleared.fetch_max(generation, Ordering::SeqCst);
+            });
         }
     }
 }

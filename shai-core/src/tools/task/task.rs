@@ -23,6 +23,7 @@
 use super::catalog::{SubagentCatalog, DEFAULT_AGENT};
 use super::definition::SubagentDefinition;
 use super::model::{choose_model, ChosenModel, ConfigModels, SubagentModels};
+use crate::agent::agent::ToolCache;
 use crate::agent::{
     Agent, AgentBuilder, AgentController, AgentCore, AgentEvent, Brain, ClaimManager,
     InternalAgentEvent, PermissionResponse, PublicAgentState,
@@ -37,7 +38,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use shai_llm::{ToolCallMethod, ToolDescription};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -101,11 +102,9 @@ pub(crate) struct ParentLink {
     compaction_config: CompactionConfig,
     verification_config: VerificationConfig,
     brain: Arc<RwLock<Box<dyn Brain>>>,
-    /// The parent's cache of `read` results, cleared after a subagent call
-    /// because the subagent may have changed the files.
-    read_cache: ReadCache,
-    /// Generation of the parent's read cache (see `ToolCache::read_generation`).
-    read_generation: Arc<AtomicU64>,
+    /// The parent's tool cache: its `read` results are invalidated after a
+    /// subagent call because the subagent may have changed the files.
+    tool_cache: ToolCache,
     /// The parent's built-in tools, minus every `task` tool.
     pub(crate) builtin_tools: Vec<Arc<dyn AnyTool>>,
     pub(crate) method: ToolCallMethod,
@@ -228,8 +227,7 @@ impl AgentCore {
             compaction_config: self.tool_ctx.compaction_config.clone(),
             verification_config: self.tool_ctx.verification_config.clone(),
             brain: self.brain.clone(),
-            read_cache: self.tool_ctx.tool_cache.read_cache.clone(),
-            read_generation: self.tool_ctx.tool_cache.read_generation.clone(),
+            tool_cache: self.tool_ctx.tool_cache.clone(),
             builtin_tools,
             method: self.method,
         };
@@ -317,45 +315,128 @@ impl Tool for TaskTool {
                 "the task tool is not attached to a running agent".to_string(),
             );
         };
-        // Every result of an attached call, errors included, can carry the
-        // catalog notices. They are taken first so the report is sized to
-        // fit next to them.
+        let (note, outcome) = self.execute_attached(params, cancel_token, &link).await;
+        // The catalog notices ride on the first call that ends with a
+        // result, errors included: claimed now, with a result in hand, so a
+        // call that is cancelled (or still running) leaves them for the next.
         let limit = output_limit_bytes(&link.compaction_config);
-        let notices = self.take_notices(&link, limit / NOTICES_SHARE);
-        let prefix = notices.map(|n| format!("{n}\n\n")).unwrap_or_default();
-        let result = self
-            .execute_attached(params, cancel_token, &link, prefix.len())
-            .await;
-        prepend(&prefix, result)
+        let claimed = self.claim_notices(&link);
+        let notices: &[String] = if claimed { self.catalog.notices() } else { &[] };
+        let (result, delivered) = finish(outcome, &note, notices, limit);
+        if claimed && !delivered {
+            // Nothing of them fit: keep them for a call with more room.
+            self.notices_reported.store(false, Ordering::SeqCst);
+        }
+        result
     }
 }
 
-/// `prefix` in front of a result's text.
-fn prepend(prefix: &str, result: ToolResult) -> ToolResult {
-    if prefix.is_empty() {
-        return result;
+/// What a subagent call came to, before anything is put around it.
+pub(crate) enum Outcome {
+    /// The call failed.
+    Error(String),
+    /// The subagent's report, with the line that names it.
+    Report {
+        header: String,
+        report: String,
+        metadata: HashMap<String, serde_json::Value>,
+    },
+}
+
+/// The fewest bytes of report worth keeping when what goes around it has
+/// to be dropped to make room.
+const MIN_REPORT_ROOM: usize = 80;
+
+/// The notices as a block to put in front of a result, within a quarter of
+/// the output limit (separator included); empty when none of them fit.
+fn notice_prefix(notices: &[String], limit: usize) -> String {
+    if notices.is_empty() {
+        return String::new();
     }
-    match result {
-        ToolResult::Success { output, metadata } => ToolResult::Success {
-            output: format!("{prefix}{output}"),
+    let lines = if limit == usize::MAX {
+        notices.join("\n")
+    } else {
+        cap_lines(notices, (limit / NOTICES_SHARE).saturating_sub(2))
+    };
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{lines}\n\n")
+    }
+}
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn hard_cut(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// The tool result for `outcome`, with the skipped-file `note` and the
+/// `notices` in front of it, never longer than `limit` bytes. When room is
+/// short the notices go first, then the note, then the header, so that the
+/// report keeps its text. The flag says whether the notices (if any) made
+/// it into the result.
+pub(crate) fn finish(
+    outcome: Outcome,
+    note: &str,
+    notices: &[String],
+    limit: usize,
+) -> (ToolResult, bool) {
+    let mut note = if note.is_empty() {
+        String::new()
+    } else {
+        format!("{note}\n\n")
+    };
+    let mut prefix = notice_prefix(notices, limit);
+    match outcome {
+        Outcome::Error(error) => {
+            let delivered = notices.is_empty() || !prefix.is_empty();
+            let text = hard_cut(format!("{prefix}{note}{error}"), limit);
+            (ToolResult::error(text), delivered)
+        }
+        Outcome::Report {
+            header,
+            report,
             metadata,
-        },
-        ToolResult::Error { error, metadata } => ToolResult::Error {
-            error: format!("{prefix}{error}"),
-            metadata,
-        },
-        other => other,
+        } => {
+            let mut header = header;
+            let want = MIN_REPORT_ROOM.min(report.len());
+            let over = |p: &str, n: &str, h: &str| {
+                limit != usize::MAX && p.len() + n.len() + h.len() + want > limit
+            };
+            if over(&prefix, &note, &header) {
+                prefix.clear();
+            }
+            if over(&prefix, &note, &header) {
+                note.clear();
+            }
+            if over(&prefix, &note, &header) {
+                header.clear();
+            }
+            let framing = prefix.len() + note.len() + header.len();
+            let body = fit_report(&report, MAX_REPORT_CHARS, limit.saturating_sub(framing));
+            let delivered = notices.is_empty() || !prefix.is_empty();
+            let out = hard_cut(format!("{prefix}{note}{header}{body}"), limit);
+            (ToolResult::success_with_metadata(out, metadata), delivered)
+        }
     }
 }
 
 impl TaskTool {
+    /// Run the call. The string is the note about a skipped file, if one
+    /// applies.
     async fn execute_attached(
         &self,
         params: TaskParams,
         cancel_token: Option<CancellationToken>,
         link: &ParentLink,
-        reserved: usize,
-    ) -> ToolResult {
+    ) -> (String, Outcome) {
         let name = params
             .agent
             .as_deref()
@@ -370,97 +451,85 @@ impl TaskTool {
             if let Some(problem) = self.catalog.problem_for(name) {
                 error.push_str(&format!(". A file for it could not be used: {problem}"));
             }
-            return ToolResult::error(error);
+            return (String::new(), Outcome::Error(error));
         };
         if params.task.trim().is_empty() {
-            return ToolResult::error("'task' must not be empty".to_string());
+            return (
+                String::new(),
+                Outcome::Error("'task' must not be empty".to_string()),
+            );
         }
         // A file that would have defined this agent was skipped: say why,
-        // since a lower-priority definition runs instead.
+        // since a lower-priority definition runs instead. The note goes on
+        // every result of the call, errors included.
         let note = self
             .catalog
             .skipped_before(def)
-            .map(|problem| format!("[note: a file for '{name}' was skipped: {problem}]\n\n"));
+            .map(|problem| format!("[note: a file for '{name}' was skipped: {problem}]"))
+            .unwrap_or_default();
 
         let parent_model = link.brain.read().await.current_model();
         let chosen = match choose_model(def, self.models.as_ref(), parent_model) {
             Ok(chosen) => chosen,
-            Err(error) => return ToolResult::error(error),
+            Err(error) => return (note, Outcome::Error(error)),
         };
-
-        let note = note.unwrap_or_default();
 
         // Invalidated however the call ends: before it returns, or when it
         // is dropped (cancelled).
         let reset = ReadCacheReset::new(link);
-        let result = run_subagent(
+        let outcome = run_subagent(
             self,
             def,
             chosen,
             link,
             first_message(&params),
             cancel_token.unwrap_or_default(),
-            reserved + note.len(),
         )
         .await;
         // Done before the result reaches the parent, so its next `read`
         // cannot be served from before the subagent's edits.
         reset.reset().await;
-        match result {
-            ToolResult::Success { output, metadata } => ToolResult::Success {
-                output: format!("{note}{output}"),
-                metadata,
-            },
-            result => result,
-        }
+        (note, outcome)
     }
 
-    /// The catalog notices, at most `max_bytes` of them, to put in front of
-    /// the first result when there is no event channel to show them on (the
-    /// agent is driven without one). `None` once taken, or when there is an
-    /// event channel.
-    fn take_notices(&self, link: &ParentLink, max_bytes: usize) -> Option<String> {
-        if link.public_event_tx.is_some()
+    /// Whether the catalog notices are to go in front of this call's result:
+    /// when there is no event channel to show them on (the agent is driven
+    /// without one), once. Claims them.
+    fn claim_notices(&self, link: &ParentLink) -> bool {
+        !(link.public_event_tx.is_some()
             || self.catalog.notices().is_empty()
-            || self.notices_reported.swap(true, Ordering::SeqCst)
-        {
-            return None;
-        }
-        Some(cap_lines(self.catalog.notices(), max_bytes))
+            || self.notices_reported.swap(true, Ordering::SeqCst))
     }
 }
 
-/// The lines joined, keeping whole lines while they fit in `max_bytes`
-/// together with a closing "[N more notices not shown]" line.
+/// The lines joined, within `max_bytes`: all of them if they fit, else as
+/// many whole lines as fit together with a closing "[N more notices not
+/// shown]" line, else whole lines without the marker. Empty if not even one
+/// line fits.
 pub(crate) fn cap_lines(lines: &[String], max_bytes: usize) -> String {
+    let n = lines.len();
     let all = lines.join("\n");
     if all.len() <= max_bytes {
         return all;
     }
-    let mut out = String::new();
-    for (shown, line) in lines.iter().enumerate() {
-        let more = format!("[{} more notices not shown]", lines.len() - shown);
-        let sep = if out.is_empty() { 0 } else { 1 };
-        // Room for this line and for the marker after it, unless it is the
-        // last line.
-        let after = if shown + 1 < lines.len() {
-            1 + format!("[{} more notices not shown]", lines.len() - shown - 1).len()
+    for kept in (0..n).rev() {
+        let marker = format!("[{} more notices not shown]", n - kept);
+        let candidate = if kept == 0 {
+            marker
         } else {
-            0
+            format!("{}\n{marker}", lines[..kept].join("\n"))
         };
-        if out.len() + sep + line.len() + after > max_bytes {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&more);
-            return out;
+        if candidate.len() <= max_bytes {
+            return candidate;
         }
-        if sep == 1 {
-            out.push('\n');
-        }
-        out.push_str(line);
     }
-    out
+    for kept in (1..n).rev() {
+        let head = lines[..kept].join("\n");
+        if head.len() <= max_bytes {
+            return head;
+        }
+    }
+    String::new()
 }
 
 /// The subagent's first (and only) user message.
@@ -554,52 +623,34 @@ fn runtime_tool_name(name: &str) -> &str {
     }
 }
 
-type ReadCache = Arc<RwLock<Vec<(String, String)>>>;
-
 /// Invalidates the parent's `read` cache: once a subagent ran, a cached
 /// read may hold contents from before its edits. [`Self::reset`] does it
 /// before the call returns; if the call is dropped first (cancelled), the
-/// drop does it as well as it can.
+/// drop does it as far as it can without awaiting, and no cached read is
+/// served until the clear has happened.
 struct ReadCacheReset {
-    cache: ReadCache,
-    generation: Arc<AtomicU64>,
+    cache: ToolCache,
     done: bool,
 }
 
 impl ReadCacheReset {
     fn new(link: &ParentLink) -> Self {
         Self {
-            cache: link.read_cache.clone(),
-            generation: link.read_generation.clone(),
+            cache: link.tool_cache.clone(),
             done: false,
         }
     }
 
-    /// Clear the cache and bump its generation under the write lock, so
-    /// that a parent `read` that overlapped the subagent cannot store its
-    /// (possibly pre-edit) result afterwards.
     async fn reset(mut self) {
-        let mut cache = self.cache.write().await;
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        cache.clear();
+        self.cache.invalidate_reads().await;
         self.done = true;
     }
 }
 
 impl Drop for ReadCacheReset {
     fn drop(&mut self) {
-        if self.done {
-            return;
-        }
-        // No await here: bump the generation now, so no overlapping read
-        // stores its result, and clear the cache now or as soon as the lock
-        // is free.
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut cache) = self.cache.try_write() {
-            cache.clear();
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let cache = self.cache.clone();
-            handle.spawn(async move { cache.write().await.clear() });
+        if !self.done {
+            self.cache.invalidate_reads_now();
         }
     }
 }
@@ -635,8 +686,7 @@ async fn run_subagent(
     link: &ParentLink,
     goal: String,
     cancel: CancellationToken,
-    reserved: usize,
-) -> ToolResult {
+) -> Outcome {
     let label = chosen.label();
 
     // Permissions: what the parent has right now, never more.
@@ -709,6 +759,7 @@ async fn run_subagent(
     let mut gate = PromptGate::new(forward_prompts);
     let mut model_error: Option<String> = None;
     let mut denied = false;
+    let mut headless_refused = false;
     let mut released = false;
     let mut cancelled = false;
     let mut events_open = true;
@@ -716,10 +767,23 @@ async fn run_subagent(
     let mut abort_at: Option<tokio::time::Instant> = None;
 
     let outcome = loop {
-        // Events first: a lag must be seen before any answer is passed on.
+        // In this order: the end, the abort timer and the parent's cancel
+        // come before the subagent's events, so a subagent that never stops
+        // emitting cannot hold them off; and events come before the
+        // parent's answers, because a lag must be seen before any answer
+        // is passed on.
         tokio::select! {
             biased;
             joined = &mut run => break joined,
+            _ = tokio::time::sleep_until(abort_at.unwrap_or_else(tokio::time::Instant::now)), if abort_at.is_some() => {
+                // `terminate` failed or the subagent did not stop in time.
+                abort_at = None;
+                run.abort();
+            },
+            _ = cancel.cancelled(), if !cancelled => {
+                cancelled = true;
+                let _ = controller.terminate().await;
+            },
             event = events.recv(), if events_open => match event {
                 Ok(event) => handle_event(
                     event,
@@ -729,6 +793,7 @@ async fn run_subagent(
                     &child_internal,
                     &mut model_error,
                     &mut denied,
+                    &mut headless_refused,
                     &mut released,
                     &controller,
                 ).await,
@@ -737,11 +802,6 @@ async fn run_subagent(
                     stop_after_lag(&mut gate, &child_internal, &controller, &mut abort_at).await;
                 }
                 Err(broadcast::error::RecvError::Closed) => events_open = false,
-            },
-            _ = tokio::time::sleep_until(abort_at.unwrap_or_else(tokio::time::Instant::now)), if abort_at.is_some() => {
-                // `terminate` failed or the subagent did not stop in time.
-                abort_at = None;
-                run.abort();
             },
             answer = parent_internal.recv(), if gate.takes_answers() => {
                 if let Ok(InternalAgentEvent::PermissionResponseReceived { request_id, response }) = answer {
@@ -758,6 +818,7 @@ async fn run_subagent(
                                 &child_internal,
                                 &mut model_error,
                                 &mut denied,
+                                &mut headless_refused,
                                 &mut released,
                                 &controller,
                             ).await,
@@ -776,10 +837,6 @@ async fn run_subagent(
                     }
                 }
             },
-            _ = cancel.cancelled(), if !cancelled => {
-                cancelled = true;
-                let _ = controller.terminate().await;
-            }
         }
     };
     guard.disarm();
@@ -791,40 +848,40 @@ async fn run_subagent(
     tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), cancelled, failed = model_error.is_some(), "subagent finished");
 
     if cancelled {
-        return ToolResult::error(format!("subagent '{}' was cancelled", def.name));
+        return Outcome::Error(format!("subagent '{}' was cancelled", def.name));
     }
     if lagged {
-        return ToolResult::error(format!(
+        return Outcome::Error(format!(
             "subagent '{}' was stopped: some of its events were missed, possibly a permission prompt",
-            def.name
-        ));
-    }
-    let result = match outcome {
-        Ok(Ok(result)) => result,
-        Ok(Err(error)) => {
-            return ToolResult::error(format!("subagent '{}' failed: {error}", def.name))
-        }
-        Err(join_error) => {
-            return ToolResult::error(format!("subagent '{}' failed: {join_error}", def.name))
-        }
-    };
-    if let Some(error) = model_error {
-        return ToolResult::error(format!(
-            "subagent '{}' stopped on a model error: {error}",
             def.name
         ));
     }
     // A denied tool call ends the subagent's turn, as it does the
     // parent's, and there is nobody to tell it what to do instead. Text it
-    // wrote next to the denied call is narration, not a report.
-    if denied {
-        return ToolResult::error(format!(
-            "subagent '{}' stopped: a tool call it needed was denied",
+    // wrote next to the denied call is narration, not a report. A call
+    // refused because the session is non-interactive counts the same: the
+    // subagent is stopped, and the call returns an error, not a report of
+    // work that was refused.
+    if denied && model_error.is_none() {
+        return Outcome::Error(denied_message(&def.name, headless_refused));
+    }
+    let result = match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            return Outcome::Error(format!("subagent '{}' failed: {error}", def.name))
+        }
+        Err(join_error) => {
+            return Outcome::Error(format!("subagent '{}' failed: {join_error}", def.name))
+        }
+    };
+    if let Some(error) = model_error {
+        return Outcome::Error(format!(
+            "subagent '{}' stopped on a model error: {error}",
             def.name
         ));
     }
     let Some(report) = last_report(&result.trace) else {
-        return ToolResult::error(format!("subagent '{}' finished without a report", def.name));
+        return Outcome::Error(format!("subagent '{}' finished without a report", def.name));
     };
 
     let mut metadata = HashMap::new();
@@ -834,31 +891,66 @@ async fn run_subagent(
         "model_source".to_string(),
         serde_json::json!(chosen.source.to_string()),
     );
-    // The whole result (what goes in front of it included) must fit the
-    // parent's tool-output limit: the report gets what is left.
+    // Sized by `finish`, once what goes around it is known.
     let header = format!(
         "[subagent {} · {} ({})]\n\n",
         def.name, label, chosen.source
     );
-    let room = output_limit_bytes(&link.compaction_config)
-        .saturating_sub(reserved)
-        .saturating_sub(header.len());
-    ToolResult::success_with_metadata(
-        format!("{header}{}", fit_report(&report, MAX_REPORT_CHARS, room)),
+    Outcome::Report {
+        header,
+        report,
         metadata,
-    )
+    }
 }
 
+/// The error for a subagent stopped by a denied tool call.
+fn denied_message(agent: &str, headless: bool) -> String {
+    let hint = if headless {
+        " (this session is non-interactive; pass --yes to allow it)"
+    } else {
+        ""
+    };
+    format!("subagent '{agent}' stopped: a tool call it needed was denied{hint}")
+}
+
+/// Note put after a report that is cut where the full note does not fit.
+const SHORT_TRUNCATION_NOTE: &str = "\n\n[truncated]";
+
 /// `report` whole if it fits `max_chars` characters and `room` bytes,
-/// otherwise cut so that the cut text and its truncation note together fit.
+/// otherwise cut so that the cut text and its note never exceed `room`:
+/// the full note when it leaves room for text, a short one when only that
+/// fits, none when not even the short one does.
 pub(crate) fn fit_report(report: &str, max_chars: usize, room: usize) -> String {
     let total = report.chars().count();
     if total <= max_chars && report.len() <= room {
         return report.to_string();
     }
-    // Longest the note can be: it never shows more than `total`.
-    let marker = truncation_note(total, total).len();
-    truncate_report_within(report, max_chars, room.saturating_sub(marker))
+    // Longest the full note can be: it never shows more than `total`.
+    let full = truncation_note(total, total).len();
+    if room > full {
+        return truncate_report_within(report, max_chars, room - full);
+    }
+    if room > SHORT_TRUNCATION_NOTE.len() {
+        let (head, _) = cut_report(report, max_chars, room - SHORT_TRUNCATION_NOTE.len());
+        return format!("{head}{SHORT_TRUNCATION_NOTE}");
+    }
+    cut_report(report, max_chars, room).0.to_string()
+}
+
+/// The longest start of `report` within `max_chars` characters and
+/// `max_bytes` bytes (cut on a character boundary), and its length in
+/// characters.
+fn cut_report(report: &str, max_chars: usize, max_bytes: usize) -> (&str, usize) {
+    let mut end = 0;
+    let mut kept = 0;
+    for (index, c) in report.char_indices() {
+        if kept == max_chars || index + c.len_utf8() > max_bytes {
+            break;
+        }
+        end = index + c.len_utf8();
+        kept += 1;
+    }
+    (&report[..end], kept)
 }
 
 fn truncation_note(kept: usize, total: usize) -> String {
@@ -975,7 +1067,9 @@ pub(crate) fn drain_trailing_events(
             }) => {
                 model_error.get_or_insert(error.to_string());
             }
-            Ok(AgentEvent::ToolCallCompleted { result, .. }) if result.is_denied() => {
+            Ok(AgentEvent::ToolCallCompleted { result, .. })
+                if result.is_denied() || result.is_headless_denial() =>
+            {
                 *denied = true
             }
             Ok(_) => {}
@@ -986,7 +1080,7 @@ pub(crate) fn drain_trailing_events(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_event(
+pub(crate) async fn handle_event(
     event: AgentEvent,
     def: &SubagentDefinition,
     link: &ParentLink,
@@ -994,6 +1088,7 @@ async fn handle_event(
     child_internal: &broadcast::Sender<InternalAgentEvent>,
     model_error: &mut Option<String>,
     denied: &mut bool,
+    headless_refused: &mut bool,
     released: &mut bool,
     controller: &AgentController,
 ) {
@@ -1016,6 +1111,14 @@ async fn handle_event(
         }
         AgentEvent::ToolCallCompleted { result, .. } if result.is_denied() => {
             *denied = true;
+        }
+        AgentEvent::ToolCallCompleted { result, .. } if result.is_headless_denial() => {
+            // Refused for lack of anyone to ask: as good as denied. Stop
+            // the subagent now rather than let it carry on without the
+            // tool and report success.
+            *denied = true;
+            *headless_refused = true;
+            let _ = controller.terminate().await;
         }
         AgentEvent::PermissionRequired {
             request_id,
@@ -1089,14 +1192,6 @@ pub(crate) fn truncate_report_within(report: &str, max_chars: usize, max_bytes: 
     if total <= max_chars && report.len() <= max_bytes {
         return report.to_string();
     }
-    let mut end = 0;
-    let mut kept = 0;
-    for (index, c) in report.char_indices() {
-        if kept == max_chars || index + c.len_utf8() > max_bytes {
-            break;
-        }
-        end = index + c.len_utf8();
-        kept += 1;
-    }
-    format!("{}{}", &report[..end], truncation_note(kept, total))
+    let (head, kept) = cut_report(report, max_chars, max_bytes);
+    format!("{head}{}", truncation_note(kept, total))
 }

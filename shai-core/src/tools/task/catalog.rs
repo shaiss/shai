@@ -435,9 +435,16 @@ impl SubagentCatalog {
     /// Why a file meant to define `name` could not be used, if one failed.
     /// A file is found by its file name or by the name it declares.
     pub fn problem_for(&self, name: &str) -> Option<&str> {
+        // A file that declares the name comes first; a file is found by its
+        // file name only when no failed file declares the name.
         self.problems
             .iter()
-            .find(|p| p.stem.as_deref() == Some(name) || p.declared.as_deref() == Some(name))
+            .find(|p| p.declared.as_deref() == Some(name))
+            .or_else(|| {
+                self.problems
+                    .iter()
+                    .find(|p| p.stem.as_deref() == Some(name))
+            })
             .map(|p| p.reason.as_str())
     }
 
