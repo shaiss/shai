@@ -42,7 +42,7 @@ The subagent's system prompt is shai's usual prompt (environment, git status, th
 | `~/.config/shai/agents/*.md` (or `$XDG_CONFIG_HOME/shai/agents/*.md`) | User |
 | Bundled with shai | `task` (general worker, the default) and `scout` (read-only research) |
 
-The first definition of a name wins: project, then user, then bundled. A project file can replace a bundled agent. A file that cannot be parsed is skipped with a warning. If a lower-priority definition of the same name exists, that one is used and each `task` result for that name starts with a note giving the reason; if none exists, asking for the name returns the reason. A file counts for the `name:` it declares when that line can be read (even if another line of the file is broken), and for its file name otherwise. Within one folder, files are read in name order and the first definition of a name wins, so the note is given only for a broken file that would have won.
+The first definition of a name wins: project, then user, then bundled. A project file can replace a bundled agent. A file that cannot be parsed is skipped with a warning. If a lower-priority definition of the same name exists, that one is used and each `task` result for that name, an error included, starts with a note giving the reason; if none exists, asking for the name returns the reason. A file counts for the `name:` it declares when that line can be read (even if another line of the file is broken), and for its file name otherwise. Within one folder, files are read in name order and the first definition of a name wins, so the note is given only for a broken file that would have won.
 
 Limits: a file larger than 64 KiB is not read. A symbolic link is read only if its target is a regular file inside the same agents folder; any other link is skipped. If the project's `.shai/agents` folder is itself a symbolic link, or is reached through one (a linked `.shai`), no project agents are loaded from it, and a notice says so.
 
@@ -52,7 +52,7 @@ Limits: a file larger than 64 KiB is not read. A symbolic link is read only if i
 
 Because of this:
 
-- When the agent starts, a notice is shown for each project agent it loaded, and when a project agent replaces a user or bundled agent of the same name. The notice appears in TUI and headless output. If the agent has no event channel, the notices are put in front of the first `task` result instead, up to a quarter of the tool-output limit, with a line saying how many more were not shown. Notices are not shown over the HTTP server. Text taken from a project file or its path has control characters removed and is shortened before it goes into a notice.
+- When the agent starts, a notice is shown for each project agent it loaded, and when a project agent replaces a user or bundled agent of the same name. The notice appears in TUI and headless output. If the agent has no event channel, the notices are put in front of the first `task` result that has room for them instead, up to a quarter of the tool-output limit, with a line saying how many more were not shown. They are taken only when that result is returned: a call that is cancelled before it returns, or whose result has no room for them, leaves them for the next one. Notices are not shown over the HTTP server. Text taken from a project file or its path has control characters removed and is shortened before it goes into a notice.
 - A `model:` in a project file is ignored, with a notice, even when it has no usable value (such as `"@"`). The subagent runs on the model chosen for it otherwise (the session's model). `model:` in user files and bundled agents works as described below.
 
 The user folder is the same one that holds named agent configs (`<name>.config.json`); only `.md` files are read as subagents.
@@ -71,7 +71,7 @@ The tool description lists every available agent with its description.
 
 The call waits until the subagent is done. When the main agent calls `task` several times in one reply, those subagents run at the same time and the main agent continues once all of them have reported.
 
-The report is the subagent's last message, prefixed with the agent name and the model it ran on, and cut to 12,000 characters, or shorter so that the whole result fits the main agent's tool-output limit (`compaction.max_output_chars`, 8,000 bytes by default) together with everything in front of the report (the header, a skipped-file note, and any notices); a cut report ends with a note saying how much was shown. A model error is returned as a tool error, and so is any denied tool call: once a tool call of the subagent is denied, the call returns that error, never the subagent's text, even if the subagent wrote a report.
+The report is the subagent's last message, prefixed with the agent name and the model it ran on, and cut to 12,000 characters, or shorter so that the whole result fits the main agent's tool-output limit (`compaction.max_output_chars`, 8,000 bytes by default) together with everything in front of the report (the header, a skipped-file note, and any notices); a cut report ends with a note saying how much was shown. The limit is exact: the whole result never exceeds it, however small it is set. When it is very small, the notices go first, then the skipped-file note, then the header, and the report is cut to what is left. A model error is returned as a tool error, and so is any denied tool call: once a tool call of the subagent is denied, the subagent is stopped and the call returns an error, never the subagent's text, even if the subagent wrote a report. In a non-interactive session the error says to pass `--yes`.
 
 Subagents cannot start subagents: they never get the `task` tool.
 
@@ -96,7 +96,7 @@ A subagent never has more permissions than the agent that started it:
 
 - It starts with a copy of the main agent's permission state at the time of the call: auto-approve (sudo) mode, plan mode, and whether anyone can answer prompts.
 - When the main agent is interactive, a subagent tool call that needs approval is shown as a normal permission prompt, labelled `subagent '<name>'`, and the answer goes back to the subagent.
-- In headless mode or over HTTP, a subagent is non-interactive too: tools that need approval are refused unless `--yes` was given.
+- In headless mode or over HTTP, a subagent is non-interactive too: tools that need approval are refused unless `--yes` was given, and the refusal stops the subagent.
 - Its tools are the ones its file asks for that the main agent also has, using the same tool instances (and so the same limits, such as the bash timeouts), except `read`, `edit` and `write`, which are its own (see below). MCP tools are not given to subagents.
 - It cannot change its own permissions.
 
