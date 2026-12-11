@@ -53,6 +53,8 @@ impl AgentCore {
 
     /// cancel all pending tasks
     async fn cancel_task(&mut self) -> Result<(), AgentError> {
+        // Stopping the task stops the subagents it left running too.
+        self.stop_background_subagents("the task was stopped").await;
         let InternalAgentState::Processing {
             cancellation_token, ..
         } = &self.state

@@ -16,9 +16,15 @@
 //!   tools;
 //! * a prompt for a tool that needs approval goes to whoever answers the
 //!   parent's prompts, under the same request id, and nowhere else; when the
-//!   parent has no one to ask, the subagent is non-interactive too.
+//!   parent has no one to ask, the subagent is non-interactive too;
+//! * a background subagent is always non-interactive: nobody may be
+//!   watching when it needs an answer, so what would need a prompt is
+//!   refused (an auto-approved or sudo parent still passes that on);
+//! * at most [`Subagents::max_running`] subagents of a session run at once;
+//!   over that a spawn is refused, and subagents never start subagents.
 
-use super::catalog::{SubagentCatalog, DEFAULT_AGENT};
+use super::background::{Subagents, TaskInfo};
+use super::catalog::{notice_safe, notice_safe_bounded, SubagentCatalog, DEFAULT_AGENT};
 use super::definition::SubagentDefinition;
 use super::model::{choose_model, ChosenModel, ConfigModels, SubagentModels};
 use crate::agent::{
@@ -28,6 +34,7 @@ use crate::agent::{
 use crate::config::agent::{CompactionConfig, VerificationConfig};
 use crate::runners::coder::CoderBrain;
 use crate::tools::types::{AnyTool, Tool, ToolCapability, ToolResult};
+use super::wait::{TaskCancelTool, TaskWaitTool};
 use crate::tools::{create_tool, FsOperationLog, TodoStorage, BUILTIN_TOOL_GROUP, TOOL_NAMES};
 use async_trait::async_trait;
 use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
@@ -42,6 +49,15 @@ use tokio_util::sync::CancellationToken;
 /// Name of the tool.
 pub const TASK_TOOL_NAME: &str = "task";
 
+/// Name of the tool that collects background results.
+pub const TASK_WAIT_TOOL_NAME: &str = "task_wait";
+
+/// Name of the tool that stops background subagents.
+pub const TASK_CANCEL_TOOL_NAME: &str = "task_cancel";
+
+/// The tools that start or manage subagents. A subagent gets none of them.
+pub const TASK_TOOL_FAMILY: &[&str] = &[TASK_TOOL_NAME, TASK_WAIT_TOOL_NAME, TASK_CANCEL_TOOL_NAME];
+
 /// Longest report handed back to the parent, in characters.
 pub const MAX_REPORT_CHARS: usize = 12_000;
 
@@ -49,12 +65,13 @@ pub const MAX_REPORT_CHARS: usize = 12_000;
 /// rather than shared with the parent.
 const PER_AGENT_TOOLS: &[&str] = &["todo_read", "todo_write"];
 
-/// Built-in tools a subagent may be given: every built-in except `task`.
+/// Built-in tools a subagent may be given: every built-in except `task`,
+/// `task_wait` and `task_cancel`.
 pub fn subagent_tool_names() -> Vec<&'static str> {
     TOOL_NAMES
         .iter()
         .copied()
-        .filter(|name| *name != TASK_TOOL_NAME)
+        .filter(|name| !TASK_TOOL_FAMILY.contains(name))
         .collect()
 }
 
@@ -70,6 +87,10 @@ pub struct TaskParams {
     /// conversation.
     #[serde(default)]
     pub context: Option<String>,
+    /// Start it in the background and return its id at once; collect the
+    /// result with `task_wait`.
+    #[serde(default)]
+    pub background: bool,
 }
 
 /// What a running agent lends its `task` tool. Set when the agent starts.
@@ -86,7 +107,16 @@ pub(crate) struct ParentLink {
     /// The parent's built-in tools, minus every `task` tool.
     pub(crate) builtin_tools: Vec<Arc<dyn AnyTool>>,
     method: ToolCallMethod,
+    /// The agent has `task_wait`, so a background result can be collected.
+    can_wait: bool,
 }
+
+/// Where a test can find the event sender of the last subagent started.
+#[cfg(test)]
+pub(crate) type ChildEventsHook = Arc<Mutex<Option<broadcast::Sender<AgentEvent>>>>;
+#[cfg(not(test))]
+#[derive(Clone, Default)]
+pub(crate) struct ChildEventsHook;
 
 /// The `task` tool.
 pub struct TaskTool {
@@ -95,10 +125,12 @@ pub struct TaskTool {
     parent: Mutex<Option<ParentLink>>,
     /// The catalog notices have been put in a tool result already.
     notices_reported: std::sync::atomic::AtomicBool,
+    /// The running count and the background tasks of this session.
+    subagents: Arc<Subagents>,
     /// The event sender of the last subagent started, so a test can flood
     /// its channel.
-    #[cfg(test)]
-    pub(crate) last_child_events: Mutex<Option<broadcast::Sender<AgentEvent>>>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) last_child_events: ChildEventsHook,
 }
 
 impl Default for TaskTool {
@@ -123,13 +155,24 @@ impl TaskTool {
             models,
             parent: Mutex::new(None),
             notices_reported: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            last_child_events: Mutex::new(None),
+            subagents: Arc::new(Subagents::default()),
+            last_child_events: Default::default(),
         }
     }
 
     pub fn catalog(&self) -> &SubagentCatalog {
         &self.catalog
+    }
+
+    /// The running count and background tasks of the session this tool
+    /// belongs to.
+    pub fn subagents(&self) -> &Arc<Subagents> {
+        &self.subagents
+    }
+
+    /// How many subagents may run at once (see [`Subagents::set_max_running`]).
+    pub fn set_max_running(&self, max_running: usize) {
+        self.subagents.set_max_running(max_running);
     }
 
     fn bind(&self, link: ParentLink) {
@@ -164,11 +207,26 @@ impl AgentCore {
             .iter()
             .filter(|t| {
                 t.group() == Some(BUILTIN_TOOL_GROUP)
-                    && t.name() != TASK_TOOL_NAME
+                    && !TASK_TOOL_FAMILY.contains(&t.name().as_str())
                     && t.as_any().downcast_ref::<TaskTool>().is_none()
+                    && t.as_any().downcast_ref::<TaskWaitTool>().is_none()
+                    && t.as_any().downcast_ref::<TaskCancelTool>().is_none()
             })
             .cloned()
             .collect();
+        // `task_wait` and `task_cancel` work on the background tasks of the
+        // (first) `task` tool.
+        let subagents = tasks[0].subagents.clone();
+        let mut can_wait = false;
+        for tool in &self.tool_ctx.available_tools {
+            if let Some(wait) = tool.as_any().downcast_ref::<TaskWaitTool>() {
+                wait.bind(subagents.clone());
+                can_wait = true;
+            }
+            if let Some(cancel) = tool.as_any().downcast_ref::<TaskCancelTool>() {
+                cancel.bind(subagents.clone());
+            }
+        }
         let link = ParentLink {
             claims: self.tool_ctx.claims.clone(),
             public_event_tx: self.tool_ctx.public_event_tx.clone(),
@@ -180,6 +238,7 @@ impl AgentCore {
             brain: self.brain.clone(),
             builtin_tools,
             method: self.method,
+            can_wait,
         };
         for task in tasks {
             task.bind(link.clone());
@@ -192,6 +251,35 @@ impl AgentCore {
                 }
             }
         }
+    }
+
+    /// Cancel the background subagents still running, because the turn
+    /// that started them ended or was stopped (`why`). Leaves a notice.
+    pub(crate) async fn stop_background_subagents(&self, why: &str) {
+        let mut stopped: Vec<TaskInfo> = Vec::new();
+        for tool in &self.tool_ctx.available_tools {
+            if let Some(task) = tool.as_any().downcast_ref::<TaskTool>() {
+                stopped.extend(task.subagents.cancel_all());
+            }
+        }
+        if stopped.is_empty() {
+            return;
+        }
+        let ids: Vec<String> = stopped.iter().map(|t| t.id.clone()).collect();
+        tracing::info!(target: "agent::subagent", tasks = %ids.join(", "), why, "background subagents cancelled");
+        let _ = self
+            .emit_event(AgentEvent::SubagentsNotice {
+                notice: notice_safe_bounded(
+                    &format!(
+                        "subagents: cancelled {} background task{} still running ({}): {why}",
+                        ids.len(),
+                        if ids.len() == 1 { "" } else { "s" },
+                        ids.join(", ")
+                    ),
+                    3 * 80,
+                ),
+            })
+            .await;
     }
 }
 
@@ -207,6 +295,10 @@ impl ToolDescription for TaskTool {
              (goal, constraints, relevant paths, what to report) in `context` and `task`.\n\
              It returns only its last message. Several `task` calls in one reply run at the same time, \
              and all of them share this working copy: never give two of them edits to the same files.\n\
+             With `background: true` the call returns a task id at once and the subagent keeps working; \
+             start several that way, then collect their reports with `task_wait` (it waits for all of them by default). \
+             A background subagent cannot ask for approval: anything that would need it is refused. \
+             Background subagents still running when your turn ends are cancelled.\n\
              Delegate work that is large and separable; do small or tightly coupled work yourself.\n\nAgents:",
         );
         for agent in self.catalog.agents() {
@@ -232,6 +324,10 @@ impl ToolDescription for TaskTool {
                 "context": {
                     "type": "string",
                     "description": "Background the subagent needs: it does not see this conversation."
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Run it in the background and return its task id at once; collect the report with task_wait. Default false: wait for the report."
                 }
             },
             "required": ["task"]
@@ -283,22 +379,127 @@ impl Tool for TaskTool {
             return ToolResult::error("'task' must not be empty".to_string());
         }
 
+        if params.background && !link.can_wait {
+            return ToolResult::error(format!(
+                "this agent has no {TASK_WAIT_TOOL_NAME} tool, so a background result could not be collected; call {TASK_TOOL_NAME} without 'background'"
+            ));
+        }
+
         let parent_model = link.brain.read().await.current_model();
         let chosen = match choose_model(def, self.models.as_ref(), parent_model) {
             Ok(chosen) => chosen,
             Err(error) => return ToolResult::error(error),
         };
+        let slot = match self.subagents.try_acquire() {
+            Ok(slot) => slot,
+            Err(full) => return ToolResult::error(full.to_string()),
+        };
 
+        if params.background {
+            let result = self.start_background(def, chosen, link.clone(), first_message(&params), slot);
+            return self.with_notices(result, &link);
+        }
+
+        let label = chosen.label();
         let result = run_subagent(
-            self,
+            &self.last_child_events,
             def,
             chosen,
             &link,
             first_message(&params),
             cancel_token.unwrap_or_default(),
+            false,
         )
         .await;
+        drop(slot);
+        // Say which model it ran on, failed or not.
+        let result = match result {
+            ToolResult::Error {
+                error,
+                metadata: None,
+            } => ToolResult::error_with_metadata(
+                error,
+                HashMap::from([
+                    ("agent".to_string(), serde_json::json!(def.name)),
+                    ("model".to_string(), serde_json::json!(label)),
+                ]),
+            ),
+            other => other,
+        };
         self.with_notices(result, &link)
+    }
+}
+
+impl TaskTool {
+    /// Start the subagent in the background and say how to collect it.
+    fn start_background(
+        &self,
+        def: &SubagentDefinition,
+        chosen: ChosenModel,
+        link: ParentLink,
+        goal: String,
+        slot: super::background::Slot,
+    ) -> ToolResult {
+        let label = chosen.label();
+        let def = def.clone();
+        let hook = self.last_child_events.clone();
+        let events = link.public_event_tx.clone();
+        let start_events = link.public_event_tx.clone();
+        let agent = def.name.clone();
+        let info = self.subagents.spawn(
+            &agent,
+            &label,
+            slot,
+            move |cancel| async move {
+                run_subagent(&hook, &def, chosen, &link, goal, cancel, true).await
+            },
+            move |info, result| {
+                let outcome = match result {
+                    ToolResult::Success { .. } => "finished".to_string(),
+                    ToolResult::Error { error, .. } if error.ends_with("was cancelled") => {
+                        "was cancelled".to_string()
+                    }
+                    ToolResult::Error { .. } => "failed".to_string(),
+                    ToolResult::Denied => "was denied".to_string(),
+                };
+                tracing::info!(target: "agent::subagent", task = %info.id, agent = %notice_safe(&info.agent), outcome = %outcome, "background subagent ended");
+                if let Some(tx) = &events {
+                    let _ = tx.send(AgentEvent::SubagentsNotice {
+                        notice: notice_safe_bounded(
+                            &format!(
+                                "subagents: background task {} ({}) {outcome}; collect it with {TASK_WAIT_TOOL_NAME}",
+                                info.id, info.agent
+                            ),
+                            3 * 80,
+                        ),
+                    });
+                }
+            },
+        );
+        tracing::info!(target: "agent::subagent", task = %info.id, agent = %notice_safe(&info.agent), model = %info.model, "background subagent started");
+        if let Some(tx) = &start_events {
+            let _ = tx.send(AgentEvent::SubagentsNotice {
+                notice: notice_safe_bounded(
+                    &format!(
+                        "subagents: background task {} started: {} on {}",
+                        info.id, info.agent, info.model
+                    ),
+                    3 * 80,
+                ),
+            });
+        }
+        let mut metadata = HashMap::new();
+        metadata.insert("task_id".to_string(), serde_json::json!(info.id));
+        metadata.insert("agent".to_string(), serde_json::json!(info.agent));
+        metadata.insert("model".to_string(), serde_json::json!(info.model));
+        metadata.insert("background".to_string(), serde_json::json!(true));
+        ToolResult::success_with_metadata(
+            format!(
+                "[subagent {} · {} · background task {}]\n\nStarted in the background. Collect its report with {TASK_WAIT_TOOL_NAME} (ids: [\"{}\"]).",
+                info.agent, info.model, info.id, info.id
+            ),
+            metadata,
+        )
     }
 }
 
@@ -436,18 +637,21 @@ impl Drop for ChildGuard {
 }
 
 async fn run_subagent(
-    _tool: &TaskTool,
+    #[cfg_attr(not(test), allow(unused_variables))] hook: &ChildEventsHook,
     def: &SubagentDefinition,
     chosen: ChosenModel,
     link: &ParentLink,
     goal: String,
     cancel: CancellationToken,
+    background: bool,
 ) -> ToolResult {
     let label = chosen.label();
 
-    // Permissions: what the parent has right now, never more.
+    // Permissions: what the parent has right now, never more. Without an
+    // event channel nobody can be asked; in the background nobody may be
+    // watching. Either way, what would need a prompt is refused.
     let mut claims = link.claims.read().await.clone();
-    if link.public_event_tx.is_none() {
+    if link.public_event_tx.is_none() || background {
         claims.non_interactive();
     }
     let forward_prompts = !claims.is_non_interactive() && !claims.is_sudo();
@@ -493,10 +697,7 @@ async fn run_subagent(
     let controller = child.controller();
     #[cfg(test)]
     if let Some(tx) = child.tool_ctx.public_event_tx.clone() {
-        *_tool
-            .last_child_events
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        *hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     }
     let child_internal = child.tool_ctx.internal_tx.clone();
     let mut parent_internal = link.internal_tx.subscribe();

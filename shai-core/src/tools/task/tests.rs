@@ -921,3 +921,522 @@ async fn the_prompt_lists_exactly_the_subagents_tools() {
     assert!(bare.contains("You have no tools at all."), "{bare}");
     assert!(served[1].tools.is_empty());
 }
+
+// ---- background subagents, task_wait, task_cancel, the running limit ----
+
+use crate::agent::InternalAgentState;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+impl Parent {
+    fn wait_tool(&self) -> &TaskWaitTool {
+        self.agent
+            .tool_ctx
+            .available_tools
+            .iter()
+            .find_map(|t| t.as_any().downcast_ref::<TaskWaitTool>())
+            .unwrap()
+    }
+
+    fn cancel_tool(&self) -> &TaskCancelTool {
+        self.agent
+            .tool_ctx
+            .available_tools
+            .iter()
+            .find_map(|t| t.as_any().downcast_ref::<TaskCancelTool>())
+            .unwrap()
+    }
+
+    async fn wait(&self, params: serde_json::Value) -> ToolResult {
+        let params: TaskWaitParams = serde_json::from_value(params).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            self.wait_tool()
+                .execute(params, Some(CancellationToken::new())),
+        )
+        .await
+        .expect("task_wait did not return")
+    }
+
+    async fn cancel(&self, params: serde_json::Value) -> ToolResult {
+        let params: TaskCancelParams = serde_json::from_value(params).unwrap();
+        self.cancel_tool().execute(params, None).await
+    }
+}
+
+/// A model `selector` served by its own script, so that what a background
+/// subagent is answered does not race with anyone else.
+fn models_on(scripts: &[(&'static str, &Script)]) -> FakeModels {
+    FakeModels(
+        scripts
+            .iter()
+            .map(|(selector, script)| (*selector, (script.client(selector), *selector)))
+            .collect(),
+    )
+}
+
+fn task_id(result: &ToolResult) -> String {
+    result.metadata().unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+const WITH_WAIT: &[&str] = &["read", "ls", "task_wait", "task_cancel"];
+
+#[tokio::test]
+async fn a_background_task_returns_an_id_and_task_wait_collects_its_report() {
+    let script = Script::new(vec![text("found 3 callers")]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "General worker.")],
+        no_models(),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    let started = parent
+        .spawn(serde_json::json!({"task": "find the callers", "background": true}))
+        .await;
+    let out = output(&started);
+    let id = task_id(&started);
+    assert_eq!(id, "bg-1");
+    assert!(
+        out.starts_with("[subagent task · parent/parent-model · background task bg-1]"),
+        "{out}"
+    );
+    assert!(out.contains("task_wait"), "{out}");
+
+    let waited = parent.wait(serde_json::json!({"ids": [id]})).await;
+    let out = output(&waited);
+    // The same header as a blocking call, under the task's own line.
+    assert!(
+        out.starts_with(
+            "[task bg-1 · finished]\n[subagent task · parent/parent-model (parent model)]\n\nfound 3 callers"
+        ),
+        "{out}"
+    );
+    assert_eq!(waited.metadata().unwrap()["finished"], serde_json::json!(["bg-1"]));
+    // Collected once: a second wait does not know it any more.
+    let again = parent.wait(serde_json::json!({"ids": "bg-1"})).await;
+    assert!(error(&again).contains("[task bg-1 · unknown"), "{again:?}");
+    assert_eq!(parent.task_tool().subagents().running(), 0);
+}
+
+#[tokio::test]
+async fn several_background_tasks_and_wait_all() {
+    let child = Script::new(vec![text("report"), text("report"), text("report")]);
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("worker", "model: child\n", "Work.")],
+        models_on(&[("child", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    let mut ids = Vec::new();
+    for n in 0..3 {
+        let started = parent
+            .spawn(serde_json::json!({"agent": "worker", "task": format!("part {n}"), "background": true}))
+            .await;
+        ids.push(task_id(&started));
+    }
+    assert_eq!(ids, vec!["bg-1", "bg-2", "bg-3"]);
+    let waited = parent.wait(serde_json::json!({"ids": ids})).await;
+    let out = output(&waited);
+    for id in ["bg-1", "bg-2", "bg-3"] {
+        assert!(
+            out.contains(&format!(
+                "[task {id} · finished]\n[subagent worker · child/child (pinned)]\n\nreport"
+            )),
+            "{out}"
+        );
+    }
+    assert_eq!(child.served().len(), 3);
+    assert_eq!(waited.metadata().unwrap()["timed_out"], serde_json::json!(false));
+    assert_eq!(parent.task_tool().subagents().running(), 0);
+}
+
+#[tokio::test]
+async fn wait_any_returns_the_first_and_task_cancel_stops_the_other() {
+    let fast = Script::new(vec![text("quick answer")]);
+    let held = Arc::new(AtomicBool::new(false));
+    let slow = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("fast", "model: fast\n", "F."), def("slow", "model: slow\n", "S.")],
+        models_on(&[("fast", &fast), ("slow", &slow)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    let a = task_id(
+        &parent
+            .spawn(serde_json::json!({"agent": "slow", "task": "t", "background": true}))
+            .await,
+    );
+    let b = task_id(
+        &parent
+            .spawn(serde_json::json!({"agent": "fast", "task": "t", "background": true}))
+            .await,
+    );
+    let waited = parent
+        .wait(serde_json::json!({"ids": [a, b], "mode": "any"}))
+        .await;
+    let out = output(&waited);
+    assert!(out.contains("[task bg-2 · finished]"), "{out}");
+    assert!(out.contains("quick answer"), "{out}");
+    assert!(
+        out.contains("[task bg-1 · still running: slow on slow/slow]"),
+        "{out}"
+    );
+
+    // A short timeout reports it as still running and leaves it be.
+    let waited = parent
+        .wait(serde_json::json!({"ids": ["bg-1"], "timeout_secs": 0}))
+        .await;
+    let out = output(&waited);
+    assert!(out.starts_with("Stopped waiting after 0 s"), "{out}");
+    assert!(!held.load(Ordering::SeqCst));
+
+    let cancelled = output(&parent.cancel(serde_json::json!({"ids": ["bg-1", "bg-7"]})).await);
+    assert_eq!(cancelled, "bg-1: cancelled (slow)\nbg-7: unknown task id");
+    wait_for(|| held.load(Ordering::SeqCst)).await;
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+}
+
+#[tokio::test]
+async fn over_the_limit_a_spawn_is_refused_until_one_ends() {
+    let held = Arc::new(AtomicBool::new(false));
+    let slow = Script::with_replies(vec![
+        Reply::HoldUntilDropped(held.clone()),
+        Reply::Hold,
+    ]);
+    let quick = Script::new(vec![text("done")]);
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("slow", "model: slow\n", "S."), def("quick", "model: quick\n", "Q.")],
+        models_on(&[("slow", &slow), ("quick", &quick)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.task_tool().set_max_running(2);
+    for _ in 0..2 {
+        output(
+            &parent
+                .spawn(serde_json::json!({"agent": "slow", "task": "t", "background": true}))
+                .await,
+        );
+    }
+    // Blocking or background, a third one is refused, not queued.
+    for background in [false, true] {
+        let refused = error(
+            &parent
+                .spawn(serde_json::json!({"agent": "quick", "task": "t", "background": background}))
+                .await,
+        );
+        assert!(refused.starts_with("subagent limit reached: 2 subagents are already running"), "{refused}");
+    }
+    assert!(quick.served().is_empty());
+    output(&parent.cancel(serde_json::json!({"ids": ["bg-1"]})).await);
+    wait_for(|| parent.task_tool().subagents().running() == 1).await;
+    let ran = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "quick", "task": "t"}))
+            .await,
+    );
+    assert!(ran.ends_with("done"), "{ran}");
+    parent.task_tool().subagents().cancel_all();
+}
+
+#[tokio::test]
+async fn a_background_subagent_never_prompts_and_is_refused_instead() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let child = Script::new(vec![write_call(&target), text("could not write")]);
+    // An interactive parent: a blocking subagent's prompt would be shown.
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("writer", "model: child\n", "w")],
+        models_on(&[("child", &child)]),
+        &["write", "task_wait"],
+        ClaimManager::new(),
+    );
+    let mut events = parent.agent.watch();
+    let id = task_id(
+        &parent
+            .spawn(serde_json::json!({"agent": "writer", "task": "write", "background": true}))
+            .await,
+    );
+    let out = output(&parent.wait(serde_json::json!({"ids": [id]})).await);
+    assert!(out.ends_with("could not write"), "{out}");
+    assert!(!target.exists(), "a background subagent must not write without approval");
+    let results = tool_messages(&child.served()[1]);
+    assert!(results[0].contains("permission denied"), "{results:?}");
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, AgentEvent::PermissionRequired { .. }),
+            "a background subagent showed a prompt"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_background_subagent_inherits_sudo_and_nothing_more() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let child = Script::new(vec![write_call(&target), text("wrote it")]);
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("writer", "model: child\n", "w")],
+        models_on(&[("child", &child)]),
+        &["write", "task_wait"],
+        ClaimManager::with_sudo(),
+    );
+    let id = task_id(
+        &parent
+            .spawn(serde_json::json!({"agent": "writer", "task": "write", "background": true}))
+            .await,
+    );
+    output(&parent.wait(serde_json::json!({"ids": [id]})).await);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hi");
+
+    // Plan mode is inherited in the background too.
+    let child = Script::new(vec![text("plan")]);
+    let mut claims = ClaimManager::new();
+    claims.plan_mode();
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("planner", "model: child\n", "p")],
+        models_on(&[("child", &child)]),
+        &["read", "task_wait"],
+        claims,
+    );
+    let id = task_id(
+        &parent
+            .spawn(serde_json::json!({"agent": "planner", "task": "plan", "background": true}))
+            .await,
+    );
+    output(&parent.wait(serde_json::json!({"ids": [id]})).await);
+    assert!(system_prompt(&child.served()[0]).contains("## PLAN MODE"));
+}
+
+#[tokio::test]
+async fn background_needs_task_wait() {
+    let script = Script::new(vec![]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let err = error(
+        &parent
+            .spawn(serde_json::json!({"task": "t", "background": true}))
+            .await,
+    );
+    assert!(err.contains("no task_wait tool"), "{err}");
+    assert!(script.served().is_empty());
+}
+
+#[tokio::test]
+async fn subagents_get_none_of_the_task_tools() {
+    let script = Script::new(vec![text("ok")]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read", "task_wait", "task_cancel"],
+        ClaimManager::new(),
+    );
+    output(&parent.spawn(serde_json::json!({"task": "t"})).await);
+    assert_eq!(script.served()[0].tools, vec!["read"]);
+    for name in TASK_TOOL_FAMILY {
+        assert!(!subagent_tool_names().contains(name), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn background_start_and_end_are_announced_with_clean_notices() {
+    let child = Script::new(vec![text("r")]);
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("worker", "model: child\n", "w")],
+        models_on(&[("child", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    let mut events = parent.agent.watch();
+    let id = task_id(
+        &parent
+            .spawn(serde_json::json!({"agent": "worker", "task": "t", "background": true}))
+            .await,
+    );
+    output(&parent.wait(serde_json::json!({"ids": [id]})).await);
+    let mut notices = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Some(notice) = crate::agent::notice_text(&event) {
+            notices.push(notice);
+        }
+    }
+    assert!(
+        notices.contains(&"subagents: background task bg-1 started: worker on child/child".to_string()),
+        "{notices:?}"
+    );
+    assert!(
+        notices.contains(
+            &"subagents: background task bg-1 (worker) finished; collect it with task_wait"
+                .to_string()
+        ),
+        "{notices:?}"
+    );
+    for notice in &notices {
+        assert!(
+            !notice
+                .chars()
+                .any(crate::tools::task::catalog::is_unsafe_char),
+            "{notice:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_end_of_the_turn_cancels_background_subagents() {
+    let held = Arc::new(AtomicBool::new(false));
+    let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("slow", "model: slow\n", "s")],
+        models_on(&[("slow", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    let mut events = parent.agent.watch();
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "slow", "task": "t", "background": true}))
+            .await,
+    );
+    wait_for(|| !child.served().is_empty()).await;
+    parent.agent.set_state(InternalAgentState::Paused).await;
+    wait_for(|| held.load(Ordering::SeqCst)).await;
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+    assert!(parent.task_tool().subagents().pending().is_empty());
+    let mut notices = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Some(notice) = crate::agent::notice_text(&event) {
+            notices.push(notice);
+        }
+    }
+    assert!(
+        notices.iter().any(|n| n
+            == "subagents: cancelled 1 background task still running (bg-1): the turn ended"),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_whole_parent_turn_leaves_nothing_running() {
+    let held = Arc::new(AtomicBool::new(false));
+    let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+    let script = Script::new(vec![
+        call(
+            "task",
+            serde_json::json!({"agent": "slow", "task": "t", "background": true}),
+        ),
+        text("I started it and stopped there."),
+    ]);
+    let parent = Parent::new(
+        &script,
+        vec![def("slow", "model: slow\n", "s")],
+        models_on(&[("slow", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    let subagents = parent.task_tool().subagents().clone();
+    let mut agent = parent.agent;
+    agent.tool_ctx.trace.write().await.push(ChatMessage::User {
+        content: ChatMessageContent::Text("go".to_string()),
+        name: None,
+    });
+    let result = tokio::time::timeout(Duration::from_secs(20), agent.run())
+        .await
+        .expect("parent did not finish")
+        .expect("parent failed");
+    assert!(result.success);
+    let served = script.served();
+    assert!(served[0].tools.contains(&"task_wait".to_string()));
+    let tool_out = tool_messages(&served[1]);
+    assert!(tool_out[0].contains("background task bg-1"), "{tool_out:?}");
+    wait_for(|| held.load(Ordering::SeqCst)).await;
+    wait_for(|| subagents.running() == 0).await;
+}
+
+#[tokio::test]
+async fn cancelling_task_wait_cancels_only_the_wait() {
+    let child = Script::with_replies(vec![Reply::Hold]);
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("slow", "model: slow\n", "s")],
+        models_on(&[("slow", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    let id = task_id(
+        &parent
+            .spawn(serde_json::json!({"agent": "slow", "task": "t", "background": true}))
+            .await,
+    );
+    let token = CancellationToken::new();
+    token.cancel();
+    let params: TaskWaitParams = serde_json::from_value(serde_json::json!({"ids": [id]})).unwrap();
+    let result = parent.wait_tool().execute(params, Some(token)).await;
+    assert_eq!(error(&result), "task_wait was cancelled");
+    assert_eq!(parent.task_tool().subagents().pending().len(), 1);
+    parent.task_tool().subagents().cancel_all();
+}
+
+#[tokio::test]
+async fn task_wait_and_task_cancel_check_their_ids() {
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("task", "", "w")],
+        no_models(),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    let empty = parent.wait(serde_json::json!({"ids": []})).await;
+    assert!(error(&empty).contains("at least one"), "{empty:?}");
+    let many: Vec<String> = (0..40).map(|n| format!("bg-{n}")).collect();
+    let too_many = parent.wait(serde_json::json!({"ids": many})).await;
+    assert!(error(&too_many).contains("at most 32"), "{too_many:?}");
+    let odd = parent
+        .wait(serde_json::json!({"ids": ["\u{1b}[2Kbg-1\u{202E}"]}))
+        .await;
+    let text = error(&odd);
+    assert!(!text.chars().any(crate::tools::task::catalog::is_unsafe_char), "{text:?}");
+    let cancelled = output(&parent.cancel(serde_json::json!({"ids": "nope"})).await);
+    assert_eq!(cancelled, "nope: unknown task id");
+}
+
+#[tokio::test]
+async fn task_wait_without_a_task_tool_says_so() {
+    let tool = TaskWaitTool::new();
+    let params: TaskWaitParams = serde_json::from_value(serde_json::json!({"ids": ["bg-1"]})).unwrap();
+    let err = error(&tool.execute(params, None).await);
+    assert!(err.contains("no task tool"), "{err}");
+}
+
+#[test]
+fn the_task_schema_offers_background_and_task_wait_documents_its_defaults() {
+    use shai_llm::ToolDescription;
+    let tool = TaskTool::with_catalog(
+        SubagentCatalog::from_definitions(vec![def("task", "", "w")]),
+        Arc::new(no_models()),
+    );
+    let schema = tool.parameters_schema();
+    assert_eq!(schema["properties"]["background"]["type"], "boolean");
+    assert!(tool.description().contains("task_wait"));
+    let wait = TaskWaitTool::new();
+    assert!(wait.description().contains("600 seconds"), "{}", wait.description());
+    assert_eq!(wait.parameters_schema()["properties"]["mode"]["enum"], serde_json::json!(["all", "any"]));
+    assert_eq!(tool.subagents().max_running(), DEFAULT_MAX_RUNNING);
+}

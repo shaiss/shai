@@ -730,6 +730,16 @@ impl AgentCore {
 
     /// Set agent status and emit event
     pub async fn set_state(&mut self, to_state: InternalAgentState) {
+        // Background subagents belong to the turn that started them: a turn
+        // that ends (paused for the user, completed, failed) takes them along.
+        if matches!(
+            to_state,
+            InternalAgentState::Paused
+                | InternalAgentState::Completed { .. }
+                | InternalAgentState::Failed { .. }
+        ) {
+            self.stop_background_subagents("the turn ended").await;
+        }
         let old_state = self.state.to_public();
         let new_state = to_state.to_public();
 
