@@ -2272,3 +2272,23 @@ fn a_placeholder_of_an_entry_dropped_by_colliding_keys_is_not_given_back() {
     }
     assert!(!given.contains("__SHAI_SECRET_3__"), "given {given:?}");
 }
+
+#[test]
+fn a_placeholder_dropped_when_a_key_collides_with_a_literal_placeholder_is_not_given_back() {
+    let s1 = "Aqwertyuiop12345";
+    let s2 = "zxcvbnmasdf67890";
+    let s3 = "Mnbvcxzlkjh98765";
+    let scrubber = scrubber_with(&[("TOKEN_A", s1), ("TOKEN_B", s2), ("TOKEN_C", s3)]);
+    // c holds secret 3 with its first letter JSON-escaped, so only the decoded pass finds it
+    // and the arguments are rewritten (duplicate keys collapse).
+    let arguments = format!(
+        r#"{{"{s1}":"{s2}","__SHAI_SECRET_1__":"x","c":"\u004d{}"}}"#,
+        &s3[1..]
+    );
+    let mut sent = request(vec![assistant_call(&arguments)]);
+    let given = scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    let in_body = body.contains("__SHAI_SECRET_2__");
+    let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_2__"}"#, &given);
+    assert!(in_body || !restored.contains(s2), "a placeholder that is not sent was put back: {restored}");
+}
