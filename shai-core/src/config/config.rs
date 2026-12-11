@@ -1582,7 +1582,8 @@ mod tests {
         // The host on its own is not the address, and stays readable.
         assert!(scrubbed.contains("mcp.example.test"), "{scrubbed}");
         let url = format!("https://bot:{password}@mcp.example.test/sse");
-        let scrubbed = shai_llm::secrets::SecretScrubber::new().scrub_text(&format!("to {url} now"));
+        let scrubbed =
+            shai_llm::secrets::SecretScrubber::new().scrub_text(&format!("to {url} now"));
         assert!(!scrubbed.contains("mcp.example.test"), "{scrubbed}");
     }
 
