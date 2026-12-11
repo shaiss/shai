@@ -1403,3 +1403,47 @@ fn many_private_key_markers_on_one_line_are_scanned_in_bounded_time() {
         "took {elapsed:?}"
     );
 }
+
+#[test]
+fn a_key_given_to_a_client_constructor_is_kept_out_of_requests() {
+    // A key with no recognizable shape, held by no variable.
+    let key = format!("plain{}", "Key7Value".repeat(2));
+    let password = format!("pw{}", "Secret9".repeat(2));
+    let clients = [
+        LlmClient::openai(key.clone()),
+        LlmClient::compatible(
+            key.clone(),
+            format!("http://user:{password}@127.0.0.1:9/v1"),
+        ),
+        LlmClient::openrouter(key.clone()),
+        LlmClient::orcarouter(key.clone()),
+        LlmClient::ovhcloud(key.clone(), None),
+        LlmClient::anthropic(key.clone()),
+        LlmClient::mistral(key.clone()),
+        LlmClient::ollama_with_key("http://127.0.0.1:9".to_string(), Some(key.clone())),
+    ];
+    for client in &clients {
+        let scrubber = client.secret_scrubber();
+        // Explicitly on: the test must not depend on the process switch.
+        scrubber.set_enabled(true);
+        if !scrubber.is_enabled() {
+            // `SHAI_SECRET_SCRUB` is set in this shell: nothing to check.
+            return;
+        }
+        let mut sent = request(vec![user(&format!("the key is {key}"))]);
+        scrubber.scrub_request(&mut sent);
+        assert!(!body_of(&sent).contains(&key), "{}", body_of(&sent));
+    }
+    // The password of a base URL is a secret; the address itself is not.
+    let compatible = &clients[1];
+    let text = format!("pass {password} host 127.0.0.1:9");
+    let scrubbed = compatible.secret_scrubber().scrub_text(&text);
+    assert!(!scrubbed.contains(&password), "{scrubbed}");
+    assert!(scrubbed.contains("127.0.0.1:9"), "{scrubbed}");
+
+    // Replacing the scrubber keeps the constructor's key secret.
+    let replaced = LlmClient::openai(key.clone())
+        .with_secret_scrubber(Arc::new(SecretScrubber::with_environment(vec![])));
+    let scrubbed = replaced.secret_scrubber().scrub_text(&key);
+    assert!(!scrubbed.contains(&key), "{scrubbed}");
+}

@@ -208,6 +208,23 @@ fn url_password(value: &str) -> Option<&str> {
         .map(|m| m.as_str())
 }
 
+/// The password of a `scheme://user:password@host` value, as written and,
+/// when that differs, percent-decoded: the forms a known value takes. Empty
+/// when `value` holds no such password, or when a form is too short or
+/// otherwise cannot stand as a known secret.
+pub fn url_password_forms(value: &str) -> Vec<String> {
+    let Some(password) = url_password(value.trim()) else {
+        return Vec::new();
+    };
+    let mut forms = vec![password.to_string()];
+    let decoded = percent_decoded(password);
+    if decoded != password {
+        forms.push(decoded);
+    }
+    forms.retain(|form| can_be_known(form));
+    forms
+}
+
 /// `%XX` sequences decoded; the text as it is when that does not make UTF-8.
 fn percent_decoded(text: &str) -> String {
     fn hex(byte: u8) -> Option<u8> {
@@ -1068,6 +1085,18 @@ impl SecretScrubber {
         }
     }
 
+    /// Have `other` remember every value this scrubber was told to
+    /// remember, so that replacing a client's scrubber keeps them secret.
+    pub(crate) fn copy_remembered_into(&self, other: &SecretScrubber) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        let remembered = self.lock().remembered.clone();
+        for value in remembered {
+            other.remember(&value);
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state
             .lock()
@@ -1104,12 +1133,8 @@ impl SecretScrubber {
                     add(trimmed, name);
                 }
             }
-            if let Some(password) = url_password(trimmed) {
-                for form in [password.to_string(), percent_decoded(password)] {
-                    if can_be_known(&form) {
-                        add(&form, &format!("{name} (password of a URL)"));
-                    }
-                }
+            for form in url_password_forms(trimmed) {
+                add(&form, &format!("{name} (password of a URL)"));
             }
         }
         for value in remembered {

@@ -29,6 +29,23 @@ pub struct LlmClient {
     scrubber: std::sync::Arc<SecretScrubber>,
 }
 
+/// A scrubber for a client built from explicit credentials: it treats each
+/// key as a secret, and the password of each address (the address itself is
+/// not hidden), so that a key without a recognizable shape is still kept out
+/// of requests.
+fn scrubber_knowing(keys: &[&str], addresses: &[&str]) -> std::sync::Arc<SecretScrubber> {
+    let scrubber = SecretScrubber::new();
+    for key in keys {
+        scrubber.remember(key);
+    }
+    for address in addresses {
+        for password in super::secrets::url_password_forms(address) {
+            scrubber.remember(&password);
+        }
+    }
+    std::sync::Arc::new(scrubber)
+}
+
 /// Provider Factory related method
 impl LlmClient {
     /// Create an OpenAI provider from environment variables
@@ -105,65 +122,65 @@ impl LlmClient {
 
     pub fn openai(api_key: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[]),
             provider: Box::new(OpenAIProvider::new(api_key)),
-            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn compatible(api_key: String, base_url: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[&base_url]),
             provider: Box::new(OpenAICompatibleProvider::new(api_key, base_url)),
-            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn openrouter(api_key: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[]),
             provider: Box::new(OpenRouterProvider::new(api_key)),
-            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn orcarouter(api_key: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[]),
             provider: Box::new(OrcaRouterProvider::new(api_key)),
-            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn ovhcloud(api_key: String, base_url: Option<String>) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[base_url.as_deref().unwrap_or("")]),
             provider: Box::new(OvhCloudProvider::new(api_key, base_url)),
-            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn anthropic(api_key: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[]),
             provider: Box::new(AnthropicProvider::new(api_key)),
-            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn ollama(base_url: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[], &[&base_url]),
             provider: Box::new(OllamaProvider::new(Some(base_url))),
-            scrubber: std::sync::Arc::default(),
         }
     }
 
     /// Ollama with an optional API key, sent as a Bearer token.
     pub fn ollama_with_key(base_url: String, api_key: Option<String>) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[api_key.as_deref().unwrap_or("")], &[&base_url]),
             provider: Box::new(OllamaProvider::with_api_key(Some(base_url), api_key)),
-            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn mistral(api_key: String) -> Self {
         Self {
+            scrubber: scrubber_knowing(&[&api_key], &[]),
             provider: Box::new(MistralProvider::new(api_key)),
-            scrubber: std::sync::Arc::default(),
         }
     }
 
@@ -179,8 +196,11 @@ impl LlmClient {
     }
 
     /// Use `scrubber` instead of the one every client is created with to keep
-    /// secrets out of this client's requests.
+    /// secrets out of this client's requests. The credentials given to the
+    /// constructor are remembered by the new scrubber as well, so replacing
+    /// it never lets them through.
     pub fn with_secret_scrubber(mut self, scrubber: std::sync::Arc<SecretScrubber>) -> Self {
+        self.scrubber.copy_remembered_into(&scrubber);
         self.scrubber = scrubber;
         self
     }
