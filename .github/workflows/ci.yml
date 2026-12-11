@@ -9,10 +9,10 @@ on:
 permissions:
   contents: read
 
-# One in-flight run per workflow and ref. Cancel only off main: ci.yml uploads
-# build artifacts, and a main run must be allowed to finish.
+# One in-flight run per workflow and ref. Main is keyed by commit SHA so
+# close-together merges never cancel a pending main run. Cancel only off main.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
@@ -130,8 +130,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          # The action ref is a commit, so name the channel the old @stable ref selected.
-          toolchain: stable
+          # The action ref is a commit, so name the channel. Use 1.100.0, matching the lint job and rust-toolchain.toml.
+          toolchain: "1.100.0"
           targets: ${{ matrix.target }}
 
       - name: Install dependencies (Linux)
