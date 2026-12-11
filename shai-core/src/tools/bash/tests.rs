@@ -25,18 +25,49 @@ fn isolated_dir() -> (tempfile::TempDir, Option<String>) {
     (dir, Some(path))
 }
 
+/// Char-boundary-safe excerpt around stderr pollution (usually appended at the end).
+fn deleted_cwd_pollution_snippet(output: &str) -> String {
+    const RADIUS: usize = 120;
+    const NEEDLES: [&str; 2] = [
+        "shell-init: error retrieving current directory",
+        "\n--- STDERR ---\n",
+    ];
+    let at = NEEDLES
+        .iter()
+        .find_map(|needle| output.find(needle))
+        .unwrap_or_else(|| output.len().saturating_sub(RADIUS));
+    let lo_target = at.saturating_sub(RADIUS);
+    let hi_target = (at + RADIUS).min(output.len());
+    let lo = (0..=lo_target)
+        .rev()
+        .find(|&i| output.is_char_boundary(i))
+        .unwrap_or(0);
+    let hi = (hi_target..=output.len())
+        .find(|&i| output.is_char_boundary(i))
+        .unwrap_or(output.len());
+    let mut snippet = String::new();
+    if lo > 0 {
+        snippet.push('…');
+    }
+    snippet.push_str(&output[lo..hi]);
+    if hi < output.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
 /// These commands are stdout-only; stderr appended by the tool means the child
 /// inherited a bad cwd (see `isolated_dir`).
 fn assert_no_deleted_cwd_pollution(output: &str) {
     assert!(
         !output.contains("shell-init: error retrieving current directory"),
         "bash child inherited a deleted process cwd: {}",
-        &output[..output.len().min(240)]
+        deleted_cwd_pollution_snippet(output)
     );
     assert!(
         !output.contains("\n--- STDERR ---\n"),
         "unexpected stderr on a stdout-only command: {}",
-        &output[..output.len().min(240)]
+        deleted_cwd_pollution_snippet(output)
     );
 }
 
