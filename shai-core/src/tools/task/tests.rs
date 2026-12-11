@@ -2538,3 +2538,30 @@ async fn cached_reads_are_off_while_a_subagent_runs() {
         .await;
     assert_eq!(cache.cached_read("k3").await.as_deref(), Some("new"));
 }
+
+#[tokio::test]
+async fn zz_probe_suspension_released_after_normal_completion() {
+    let script = Script::new(vec![text("a"), text("b")]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let cache = parent.agent.tool_ctx.tool_cache.clone();
+    let (r1, r2) = tokio::join!(
+        parent.spawn(serde_json::json!({"task": "t1"})),
+        parent.spawn(serde_json::json!({"task": "t2"}))
+    );
+    let _ = (r1, r2);
+    assert_eq!(
+        cache
+            .read_suspended
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    let s = cache.read_started();
+    cache.store_read("k".into(), "v".into(), s).await;
+    assert_eq!(cache.cached_read("k").await.as_deref(), Some("v"));
+}
