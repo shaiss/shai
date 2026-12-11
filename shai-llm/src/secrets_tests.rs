@@ -1963,3 +1963,51 @@ fn a_query_token_of_every_address_taking_constructor_is_scrubbed_where_it_is_wri
         assert!(!scrubbed.contains(token), "{scrubbed}");
     }
 }
+
+#[test]
+fn a_query_name_that_ends_with_a_credential_word_or_has_it_as_a_part_says_credential() {
+    // The word ends the name, with no separator.
+    for name in ["apikey", "accesstoken", "clientsecret"] {
+        let forms = address_secret_forms(&format!("https://h.test/v1?{name}=streaming-mode"));
+        assert!(
+            forms.contains(&"streaming-mode".to_string()),
+            "{name}: {forms:?}"
+        );
+    }
+    // The word is a part of the name, with something after it.
+    for name in ["key_value", "secret_value", "token-type"] {
+        let forms = address_secret_forms(&format!("https://h.test/v1?{name}=streaming-mode"));
+        assert!(
+            forms.contains(&"streaming-mode".to_string()),
+            "{name}: {forms:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plus_in_a_query_value_is_read_as_a_space() {
+    let forms = address_secret_forms("https://h.test/v1?token=Qq7+Probe99");
+    assert!(forms.contains(&"Qq7+Probe99".to_string()), "{forms:?}");
+    assert!(forms.contains(&"Qq7 Probe99".to_string()), "{forms:?}");
+}
+
+#[test]
+fn an_address_is_trimmed_before_its_forms_are_taken() {
+    let forms = address_secret_forms("  https://h.test/v1?api_key=Tok12345678\n ");
+    assert_eq!(forms[0], "https://h.test/v1?api_key=Tok12345678");
+    assert!(forms.contains(&"Tok12345678".to_string()), "{forms:?}");
+}
+
+#[test]
+fn every_character_a_token_segment_is_written_with_counts() {
+    for c in ['_', '-', '.', '~', '%', '+', '='] {
+        let segment = format!("Ab1xY7qxY7q{c}xY7qxY7");
+        assert!(segment.len() >= 16);
+        assert!(is_token_like_segment(&segment), "{segment}");
+    }
+    // Characters a token segment is not written with.
+    for c in [';', ':', '@', ' ', '!', '*'] {
+        let segment = format!("Ab1xY7qxY7q{c}xY7qxY7");
+        assert!(!is_token_like_segment(&segment), "{segment}");
+    }
+}

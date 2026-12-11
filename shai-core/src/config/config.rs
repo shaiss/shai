@@ -1690,6 +1690,18 @@ mod tests {
     }
 
     #[test]
+    fn a_base_url_of_the_primary_provider_is_found_by_its_name_in_any_case() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("case{}", "Yx3Wv8Ut".repeat(2));
+        let url = format!("http://lower.example.test:11434/v1?api_key={token}");
+        let config = config_with("ollama", &[("ollama_base_url", &url)]);
+        config.apply_secret_scrubbing();
+        let scrubbed = shai_llm::secrets::SecretScrubber::new().scrub_text(&format!("key {token}"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+    }
+
+    #[test]
     fn a_plain_base_url_of_the_primary_provider_stays_readable() {
         let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
         let _scrub = ScrubSettingGuard::capture();
