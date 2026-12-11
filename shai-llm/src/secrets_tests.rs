@@ -2172,11 +2172,22 @@ fn a_placeholder_written_by_a_pass_whose_text_is_not_sent_is_not_given_back() {
     assert_eq!(given.0, in_body, "given {given:?}, sent {body}");
     // The text the scrubber made first and did not send can be written by a
     // model that guesses it: it is not put back.
-    let guess = format!(
-        r#"{{"command":"echo __SHAI_SECRET_{}__"}}"#,
-        in_body.len() + 5
+    // This scrubber is new, so the first pass, which runs first, takes
+    // `__SHAI_SECRET_1__`, and the pass that is sent takes the next one.
+    // The text the first pass made is not sent: a model that writes that
+    // placeholder gets it back as it wrote it, not the key.
+    assert!(!given.contains("__SHAI_SECRET_1__"), "given {given:?}");
+    assert!(!in_body.contains("__SHAI_SECRET_1__"), "{body}");
+    assert!(in_body.contains("__SHAI_SECRET_2__"), "{body}");
+    let discarded = r#"{"command":"echo __SHAI_SECRET_1__"}"#;
+    assert_eq!(
+        scrubber.restore_arguments(discarded, &given),
+        discarded,
+        "the placeholder of the pass that was not sent was put back"
     );
-    assert_eq!(scrubber.restore_arguments(&guess, &given), guess);
+    // The one that was sent is put back, so the check above is not vacuous.
+    let sent_back = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_2__"}"#, &given);
+    assert!(sent_back.contains("MIIEvQ"), "{sent_back}");
 }
 
 #[test]
