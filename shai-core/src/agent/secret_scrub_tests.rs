@@ -36,7 +36,7 @@ impl Drop for FakeKey {
     }
 }
 
-async fn run(script: &Script, client: Arc<LlmClient>, goal: &str) {
+async fn run(client: Arc<LlmClient>, goal: &str) {
     let (tools, todos) = AgentBuilder::create_default_tools(Arc::new(FsOperationLog::new()));
     let brain = CoderBrain::new(client, "test-model".to_string());
     let mut agent = AgentBuilder::with_brain(Box::new(brain))
@@ -65,7 +65,7 @@ async fn a_key_in_the_environment_or_a_tool_result_never_reaches_the_provider() 
         call("read", json!({"files": [{"path": file.to_string_lossy()}]})),
         text("done"),
     ]);
-    run(&script, script.client("main"), "check the config").await;
+    run(script.client("main"), "check the config").await;
 
     let served = script.served();
     assert!(
@@ -144,7 +144,7 @@ async fn a_placeholder_that_this_agent_never_handed_out_is_not_expanded() {
         ),
         text("done"),
     ]);
-    run(&script, script.client("main"), "check the config").await;
+    run(script.client("main"), "check the config").await;
 
     let written = std::fs::read_to_string(&file).unwrap();
     assert_eq!(written, "key=__SHAI_SECRET_1__");
