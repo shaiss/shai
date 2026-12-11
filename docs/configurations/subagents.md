@@ -41,6 +41,17 @@ The subagent's system prompt is shai's usual prompt (environment, git status, th
 
 The first definition of a name wins: project, then user, then bundled. A project file can replace a bundled agent. A file that cannot be parsed is skipped with a warning, and asking for its name returns the reason.
 
+Limits: a file larger than 64 KiB is not read. A symbolic link is read only if its target is inside the same agents folder; a link that points outside is skipped.
+
+### Project agents
+
+> **Trust note.** Files in a project's `.shai/agents/` come with the repository, which may not be your own: cloning a repository brings its agent files with it. Treat them like code. A project agent runs with the permissions of the session that starts it, so its instructions can ask it to do anything that session is allowed to do.
+
+Because of this:
+
+- When a session starts, shai shows a notice for each project agent it loaded, and says so when a project agent replaces a user or bundled agent of the same name.
+- A `model:` in a project file is ignored, with a notice. The subagent runs on the model chosen for it otherwise (the session's model). `model:` in user files and bundled agents works as described below.
+
 The user folder is the same one that holds named agent configs (`<name>.config.json`); only `.md` files are read as subagents.
 
 ## How the main agent uses them
@@ -69,7 +80,7 @@ To turn the tool off for an agent config, add it to `tools.builtin_excluded`:
 
 ## Model
 
-1. The `model` in the agent's file, each value tried in order. Values are resolved like model roles: against the `providers` and `roles` of your config, with the credentials of the matching provider entry. If none of the values can be used, the call fails; it does not fall back to another model.
+1. The `model` in the agent's file (user files and bundled agents only; ignored in project files), each value tried in order. Values are resolved like model roles: against the `providers` and `roles` of your config, with the credentials of the matching provider entry. If none of the values can be used, the call fails; it does not fall back to another model.
 2. Otherwise, the main agent's current model.
 
 The requested and resolved model are logged under the `agent::subagent` target, and the resolved `<provider>/<model>` is shown at the top of the report.

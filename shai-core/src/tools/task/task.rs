@@ -93,6 +93,12 @@ pub struct TaskTool {
     catalog: Arc<SubagentCatalog>,
     models: Arc<dyn SubagentModels>,
     parent: Mutex<Option<ParentLink>>,
+    /// The catalog notices have been put in a tool result already.
+    notices_reported: std::sync::atomic::AtomicBool,
+    /// The event sender of the last subagent started, so a test can flood
+    /// its channel.
+    #[cfg(test)]
+    pub(crate) last_child_events: Mutex<Option<broadcast::Sender<AgentEvent>>>,
 }
 
 impl Default for TaskTool {
@@ -116,6 +122,9 @@ impl TaskTool {
             catalog: Arc::new(catalog),
             models,
             parent: Mutex::new(None),
+            notices_reported: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            last_child_events: Mutex::new(None),
         }
     }
 
@@ -174,6 +183,14 @@ impl AgentCore {
         };
         for task in tasks {
             task.bind(link.clone());
+            // Tell the user about agents that come with the project.
+            if let Some(tx) = &link.public_event_tx {
+                for notice in task.catalog.notices() {
+                    let _ = tx.send(AgentEvent::SubagentsNotice {
+                        notice: notice.clone(),
+                    });
+                }
+            }
         }
     }
 }
@@ -272,14 +289,42 @@ impl Tool for TaskTool {
             Err(error) => return ToolResult::error(error),
         };
 
-        run_subagent(
+        let result = run_subagent(
+            self,
             def,
             chosen,
             &link,
             first_message(&params),
             cancel_token.unwrap_or_default(),
         )
-        .await
+        .await;
+        self.with_notices(result, &link)
+    }
+}
+
+impl TaskTool {
+    /// Put the catalog notices in front of the first result, when there is
+    /// no event channel to show them on (the agent is driven without one).
+    fn with_notices(&self, result: ToolResult, link: &ParentLink) -> ToolResult {
+        use std::sync::atomic::Ordering;
+        if link.public_event_tx.is_some()
+            || self.catalog.notices().is_empty()
+            || self.notices_reported.swap(true, Ordering::SeqCst)
+        {
+            return result;
+        }
+        let header = self.catalog.notices().join("\n");
+        match result {
+            ToolResult::Success { output, metadata } => ToolResult::Success {
+                output: format!("{header}\n\n{output}"),
+                metadata,
+            },
+            ToolResult::Error { error, metadata } => ToolResult::Error {
+                error: format!("{header}\n\n{error}"),
+                metadata,
+            },
+            other => other,
+        }
     }
 }
 
@@ -381,6 +426,7 @@ impl Drop for ChildGuard {
 }
 
 async fn run_subagent(
+    _tool: &TaskTool,
     def: &SubagentDefinition,
     chosen: ChosenModel,
     link: &ParentLink,
@@ -429,6 +475,13 @@ async fn run_subagent(
 
     let mut events = child.watch();
     let controller = child.controller();
+    #[cfg(test)]
+    if let Some(tx) = child.tool_ctx.public_event_tx.clone() {
+        *_tool
+            .last_child_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(tx);
+    }
     let child_internal = child.tool_ctx.internal_tx.clone();
     let mut parent_internal = link.internal_tx.subscribe();
     let mut guard = ChildGuard {
@@ -444,6 +497,7 @@ async fn run_subagent(
     let mut denied = false;
     let mut released = false;
     let mut cancelled = false;
+    let mut lagged = false;
     let mut events_open = true;
 
     let outcome = loop {
@@ -461,7 +515,14 @@ async fn run_subagent(
                     &mut released,
                     &controller,
                 ).await,
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    // Events were dropped, possibly a permission prompt. The
+                    // subagent would then wait for an answer nobody was
+                    // shown: stop it now instead.
+                    tracing::warn!(target: "agent::subagent", agent = %def.name, missed, "subagent events missed; stopping it");
+                    lagged = true;
+                    let _ = controller.terminate().await;
+                }
                 Err(broadcast::error::RecvError::Closed) => events_open = false,
             },
             answer = parent_internal.recv(), if forward_prompts => {
@@ -500,6 +561,12 @@ async fn run_subagent(
 
     if cancelled {
         return ToolResult::error(format!("subagent '{}' was cancelled", def.name));
+    }
+    if lagged {
+        return ToolResult::error(format!(
+            "subagent '{}' was stopped: some of its events were missed, possibly a permission prompt",
+            def.name
+        ));
     }
     let result = match outcome {
         Ok(Ok(result)) => result,

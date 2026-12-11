@@ -618,3 +618,227 @@ fn config_models_resolve_through_the_config() {
     assert_eq!(model, "gpt-other");
     assert!(models.resolve("missing").is_err());
 }
+
+// ---- review follow-ups ----
+
+use shai_llm::tool::LlmToolCall;
+use shai_llm::ToolCallMethod;
+
+#[tokio::test]
+async fn tool_call_methods_keep_reasoning_effort() {
+    for method in [
+        ToolCallMethod::FunctionCall,
+        ToolCallMethod::FunctionCallRequired,
+        ToolCallMethod::StructuredOutput,
+    ] {
+        let script = Script::new(vec![text("ok")]);
+        let client = script.client("scripted");
+        let mut request = openai_dive::v1::resources::chat::ChatCompletionParameters {
+            model: "m".to_string(),
+            messages: vec![ChatMessage::System {
+                content: ChatMessageContent::Text("sys".to_string()),
+                name: None,
+            }],
+            ..Default::default()
+        };
+        request.reasoning_effort = Some(ReasoningEffort::Low);
+        let _ = client.chat_with_tools(request, &Vec::new(), method).await;
+        let served = script.served();
+        assert_eq!(served.len(), 1, "{method:?}");
+        assert_eq!(
+            served[0].reasoning_effort,
+            Some(ReasoningEffort::Low),
+            "{method:?} dropped reasoning_effort"
+        );
+    }
+}
+
+async fn wait_for(mut cond: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("condition not reached");
+}
+
+#[tokio::test]
+async fn dropping_the_task_future_terminates_the_subagent() {
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let script = Script::with_replies(vec![Reply::HoldUntilDropped(dropped.clone())]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    let params: TaskParams = serde_json::from_value(serde_json::json!({"task": "t"})).unwrap();
+    {
+        let call = parent.task_tool().execute(params, None);
+        tokio::pin!(call);
+        tokio::select! {
+            _ = &mut call => panic!("the held subagent finished"),
+            _ = async {
+                wait_for(|| !script.served().is_empty()).await;
+            } => {}
+        }
+        // `call` is dropped here, as when the parent's tool call is dropped.
+    }
+    wait_for(|| dropped.load(std::sync::atomic::Ordering::SeqCst)).await;
+}
+
+#[tokio::test]
+async fn child_is_non_interactive_when_the_parent_has_no_event_channel() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let script = Script::new(vec![write_call(&target), text("could not write")]);
+    // Interactive claims, but nobody listens to the parent: no event channel.
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::new(),
+    );
+    assert!(parent.agent.tool_ctx.public_event_tx.is_none());
+    let out = output(&parent.spawn(serde_json::json!({"task": "write"})).await);
+    assert!(out.ends_with("could not write"));
+    assert!(!target.exists());
+    let results = tool_messages(&script.served()[1]);
+    assert!(
+        results[0].contains("permission denied (headless"),
+        "{results:?}"
+    );
+}
+
+#[tokio::test]
+async fn missed_child_events_stop_the_subagent_instead_of_hanging() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    // The subagent asks to write; nobody answers its prompt.
+    let script = Script::new(vec![write_call(&target), text("done")]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("writer", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::new(),
+    );
+    let _events = parent.agent.watch();
+    parent.agent.attach_task_tools();
+    let params: TaskParams =
+        serde_json::from_value(serde_json::json!({"agent": "writer", "task": "write"})).unwrap();
+    let tool = parent.task_tool();
+    let call = tool.execute(params, None);
+    tokio::pin!(call);
+
+    // Let the subagent start and raise its prompt.
+    tokio::select! {
+        _ = &mut call => panic!("finished before the flood"),
+        _ = async {
+            wait_for(|| {
+                tool.last_child_events
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|tx| tx.receiver_count() > 0)
+                    && script.served().len() == 1
+            })
+            .await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        } => {}
+    }
+    // Flood the subagent's event channel without letting the loop run, so
+    // the loop's receiver falls behind and misses the oldest events,
+    // including the permission prompt.
+    {
+        let guard = tool.last_child_events.lock().unwrap();
+        let tx = guard.as_ref().unwrap();
+        for _ in 0..1100 {
+            let _ = tx.send(AgentEvent::ThinkingStart);
+        }
+    }
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut call)
+        .await
+        .expect("the subagent hung after its events were missed");
+    assert_eq!(
+        error(&result),
+        "subagent 'writer' was stopped: some of its events were missed, possibly a permission prompt"
+    );
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn project_agent_model_is_ignored_and_parent_model_is_used() {
+    let script = Script::new(vec![text("ok"), text("ok")]);
+    let models = FakeModels(HashMap::from([(
+        "other/pinned",
+        (script.client("pinned"), "pinned"),
+    )]));
+    let tmp = tempfile::TempDir::new().unwrap();
+    let project = tmp.path().join("p");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("helper.md"),
+        "---\nname: helper\ndescription: helper agent\nmodel: other/pinned\n---\nBody\n",
+    )
+    .unwrap();
+    let user = tmp.path().join("u");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("mine.md"),
+        "---\nname: mine\ndescription: mine agent\nmodel: other/pinned\n---\nBody\n",
+    )
+    .unwrap();
+    let catalog = SubagentCatalog::discover_in(Some(&project), Some(&user), &subagent_tool_names());
+    let mut parent = Parent::new(&script, vec![], models, &["read"], ClaimManager::new());
+    // Swap in the discovered catalog.
+    let tools = &mut parent.agent.tool_ctx.available_tools;
+    let position = tools
+        .iter()
+        .position(|t| t.as_any().downcast_ref::<TaskTool>().is_some())
+        .unwrap();
+    tools[position] = Arc::new(TaskTool::with_catalog(
+        catalog,
+        Arc::new(FakeModels(HashMap::from([(
+            "other/pinned",
+            (script.client("pinned"), "pinned"),
+        )]))),
+    ));
+
+    let mut events = parent.agent.watch();
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "helper", "task": "t"}))
+            .await,
+    );
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "mine", "task": "t"}))
+            .await,
+    );
+    assert_eq!(script.served_by(), vec!["parent", "pinned"]);
+
+    let mut notices = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let AgentEvent::SubagentsNotice { notice } = event {
+            notices.push(notice);
+        }
+    }
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("project agent 'helper' loaded")),
+        "{notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("project agent 'helper' asked for model other/pinned; ignored")),
+        "{notices:?}"
+    );
+    assert!(!notices.iter().any(|n| n.contains("'mine'")), "{notices:?}");
+}

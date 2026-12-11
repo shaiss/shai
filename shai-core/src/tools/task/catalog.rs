@@ -16,6 +16,58 @@ const BUNDLED: &[(&str, &str)] = &[
     ("scout.md", include_str!("../../../agents/scout.md")),
 ];
 
+/// Largest agent file that is read, in bytes.
+pub const MAX_AGENT_FILE_BYTES: u64 = 64 * 1024;
+
+/// Read an agent file, refusing one that is too large and a symlink whose
+/// target is outside the agents folder.
+fn read_agent_file(path: &Path, root: Option<&Path>) -> Result<String, String> {
+    use std::io::Read;
+
+    let link = std::fs::symlink_metadata(path).map_err(|e| format!("cannot be read: {e}"))?;
+    if link.file_type().is_symlink() {
+        let target =
+            std::fs::canonicalize(path).map_err(|e| format!("symlink cannot be resolved: {e}"))?;
+        match root {
+            Some(root) if target.starts_with(root) => {}
+            _ => {
+                return Err(format!(
+                    "symlink to {}, outside the agents folder; not read",
+                    target.display()
+                ))
+            }
+        }
+    } else if !link.is_file() {
+        return Err("not a regular file".to_string());
+    }
+
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot be read: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("cannot be read: {e}"))?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    if meta.len() > MAX_AGENT_FILE_BYTES {
+        return Err(format!(
+            "larger than {} KiB ({} bytes); not read",
+            MAX_AGENT_FILE_BYTES / 1024,
+            meta.len()
+        ));
+    }
+    let mut content = String::new();
+    file.take(MAX_AGENT_FILE_BYTES + 1)
+        .read_to_string(&mut content)
+        .map_err(|e| format!("cannot be read: {e}"))?;
+    if content.len() as u64 > MAX_AGENT_FILE_BYTES {
+        return Err(format!(
+            "larger than {} KiB; not read",
+            MAX_AGENT_FILE_BYTES / 1024
+        ));
+    }
+    Ok(content)
+}
+
 /// Name of the agent used when a spawn does not name one.
 pub const DEFAULT_AGENT: &str = "task";
 
@@ -26,6 +78,9 @@ pub struct SubagentCatalog {
     /// Files that could not be used, with the reason. Keyed by the agent
     /// name when it could be read, so that a spawn by that name can say why.
     problems: Vec<(Option<String>, String)>,
+    /// One line per project agent that is in use, and per project `model:`
+    /// that was ignored. Shown to the user when the session starts.
+    notices: Vec<String>,
 }
 
 impl SubagentCatalog {
@@ -66,6 +121,11 @@ impl SubagentCatalog {
         catalog
     }
 
+    /// Lines to show the user about project agents, in discovery order.
+    pub fn notices(&self) -> &[String] {
+        &self.notices
+    }
+
     /// A catalog made of the given definitions only (tests, embedding).
     pub fn from_definitions(agents: Vec<SubagentDefinition>) -> Self {
         let mut catalog = Self::default();
@@ -89,19 +149,18 @@ impl SubagentCatalog {
         };
         let mut files: Vec<PathBuf> = entries
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_file() && p.extension().is_some_and(|ext| ext == "md"))
+            .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
             .collect();
         files.sort();
+        let root = std::fs::canonicalize(dir).ok();
         for path in files {
             let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .map(str::to_string);
-            let parsed = std::fs::read_to_string(&path)
-                .map_err(|e| format!("cannot be read: {e}"))
-                .and_then(|content| {
-                    parse_definition(&content, source(path.clone()), allowed_tools)
-                });
+            let parsed = read_agent_file(&path, root.as_deref()).and_then(|content| {
+                parse_definition(&content, source(path.clone()), allowed_tools)
+            });
             self.add(parsed, &path.display().to_string(), stem.as_deref());
         }
     }
@@ -113,7 +172,8 @@ impl SubagentCatalog {
         fallback_name: Option<&str>,
     ) {
         match parsed {
-            Ok(def) => {
+            Ok(mut def) => {
+                let project = matches!(def.source, SubagentSource::Project(_));
                 if let Some(existing) = self.agents.iter().find(|a| a.name == def.name) {
                     tracing::debug!(
                         target: "agent::subagent",
@@ -122,7 +182,36 @@ impl SubagentCatalog {
                         shadowed = %origin,
                         "subagent shadowed by a higher-priority definition"
                     );
+                    if matches!(existing.source, SubagentSource::Project(_)) {
+                        let line = format!(
+                            "subagents: project agent '{}' from {} replaces the {} agent of the same name",
+                            existing.name,
+                            existing.source_path(),
+                            def.source.label()
+                        );
+                        if !self.notices.contains(&line) {
+                            self.notices.push(line);
+                        }
+                    }
                     return;
+                }
+                if project {
+                    self.notices.push(format!(
+                        "subagents: project agent '{}' loaded from {}; it runs with this session's permissions",
+                        def.name,
+                        def.source_path()
+                    ));
+                    if !def.model.is_empty() {
+                        // A project file comes with the repository, which may
+                        // not be the user's own. It does not get to choose
+                        // where the conversation is sent.
+                        let ignored = def.model.join(", ");
+                        def.model.clear();
+                        self.notices.push(format!(
+                            "subagents: project agent '{}' asked for model {}; ignored, it runs on this session's model",
+                            def.name, ignored
+                        ));
+                    }
                 }
                 self.agents.push(def);
             }
@@ -231,5 +320,117 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let catalog = SubagentCatalog::discover_in(Some(&tmp.path().join("nope")), None, TOOLS);
         assert_eq!(catalog.names(), vec!["scout", "task"]);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    fn write(dir: &Path, file: &str, name: &str, extra: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(file),
+            format!("---\nname: {name}\ndescription: {name} agent\n{extra}---\nBody\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn project_agents_are_announced_and_shadowing_is_named() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        let user = tmp.path().join("user");
+        write(&project, "scout.md", "scout", "");
+        write(&project, "mine.md", "mine", "");
+        write(&user, "mine.md", "mine", "");
+        let catalog =
+            SubagentCatalog::discover_in(Some(&project), Some(&user), crate::tools::TOOL_NAMES);
+        let notices = catalog.notices();
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("project agent 'mine' loaded from")
+                    && n.contains("runs with this session's permissions")),
+            "{notices:?}"
+        );
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.contains("project agent 'scout'")
+                    && n.contains("replaces the bundled agent")),
+            "{notices:?}"
+        );
+        assert!(
+            notices.iter().any(
+                |n| n.contains("project agent 'mine'") && n.contains("replaces the user agent")
+            ),
+            "{notices:?}"
+        );
+    }
+
+    #[test]
+    fn user_and_bundled_agents_raise_no_notice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write(tmp.path(), "reviewer.md", "reviewer", "model: fast\n");
+        let catalog =
+            SubagentCatalog::discover_in(None, Some(tmp.path()), crate::tools::TOOL_NAMES);
+        assert!(catalog.notices().is_empty(), "{:?}", catalog.notices());
+        assert_eq!(catalog.get("reviewer").unwrap().model, vec!["fast"]);
+    }
+
+    #[test]
+    fn a_project_model_is_ignored_with_a_notice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write(
+            tmp.path(),
+            "helper.md",
+            "helper",
+            "model: other/expensive-model\n",
+        );
+        let catalog =
+            SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
+        assert!(catalog.get("helper").unwrap().model.is_empty());
+        assert!(
+            catalog.notices().iter().any(|n| n
+                .contains("project agent 'helper' asked for model other/expensive-model; ignored")),
+            "{:?}",
+            catalog.notices()
+        );
+    }
+
+    #[test]
+    fn oversized_files_are_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path()).unwrap();
+        let mut content = "---\nname: big\ndescription: big\n---\n".to_string();
+        content.push_str(&"x".repeat(MAX_AGENT_FILE_BYTES as usize));
+        std::fs::write(tmp.path().join("big.md"), content).unwrap();
+        write(tmp.path(), "small.md", "small", "");
+        let catalog =
+            SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
+        assert!(catalog.get("big").is_none());
+        assert!(catalog.get("small").is_some());
+        let problem = catalog.problem_for("big").unwrap();
+        assert!(problem.contains("larger than 64 KiB"), "{problem}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_out_of_the_folder_are_refused_and_inside_are_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let agents = tmp.path().join("agents");
+        let outside = tmp.path().join("outside");
+        write(&outside, "leak.md", "leak", "");
+        write(&agents, "real.md", "real", "");
+        std::os::unix::fs::symlink(outside.join("leak.md"), agents.join("leak.md")).unwrap();
+        std::os::unix::fs::symlink(agents.join("real.md"), agents.join("alias.md")).unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(&agents), None, crate::tools::TOOL_NAMES);
+        assert!(catalog.get("leak").is_none());
+        let problem = catalog.problem_for("leak").unwrap();
+        assert!(problem.contains("outside the agents folder"), "{problem}");
+        // A link to a file inside the folder is fine, under the target's name.
+        assert!(catalog.get("real").is_some());
+        assert!(catalog.problem_for("alias").is_none());
     }
 }

@@ -43,6 +43,16 @@ pub enum SubagentSource {
 }
 
 impl SubagentSource {
+    /// The file it came from, or "bundled".
+    pub fn path_label(&self) -> String {
+        match self {
+            SubagentSource::Project(path) | SubagentSource::User(path) => {
+                path.display().to_string()
+            }
+            SubagentSource::Bundled => "bundled".to_string(),
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             SubagentSource::Project(_) => "project",
@@ -106,6 +116,13 @@ pub struct SubagentDefinition {
     /// The body of the file: the subagent's own system prompt.
     pub prompt: String,
     pub source: SubagentSource,
+}
+
+impl SubagentDefinition {
+    /// The file it came from, or "bundled".
+    pub fn source_path(&self) -> String {
+        self.source.path_label()
+    }
 }
 
 /// A frontmatter value.
