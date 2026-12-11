@@ -452,8 +452,9 @@ fn line_at(text: &str, at: usize) -> &str {
 /// is at `end` can be the first line of a key body. A base64 line of 16 or
 /// more characters, or one that ends in `=`, is. A shorter one is a word
 /// unless what comes next says otherwise: another base64 line or the closing
-/// marker; or, at the end of the text (where a key may be cut short), a
-/// digit, `+` or `/` in it, or the start of an encoded key (`MII`, `b3Bl`).
+/// marker; or, at the end of the text (where a key may be cut short), 8 or
+/// more characters, a digit, `+` or `/` in it, or the start of an encoded
+/// key (`MII`, `b3Bl`).
 fn is_key_line(text: &str, start: usize, end: usize) -> bool {
     let line = text[start..end].trim_matches([' ', '\t']);
     if !is_base64_line(line) {
@@ -469,7 +470,8 @@ fn is_key_line(text: &str, start: usize, end: usize) -> bool {
             is_base64_line(next) || next.starts_with("-----END")
         }
         None => {
-            run.chars().any(|c| c.is_ascii_digit() || c == '+' || c == '/')
+            run.len() >= 8
+                || run.chars().any(|c| c.is_ascii_digit() || c == '+' || c == '/')
                 || run.starts_with("MII")
                 || run.starts_with("b3Bl")
         }
