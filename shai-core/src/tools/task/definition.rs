@@ -369,7 +369,7 @@ pub fn parse_definition(
                 thinking = ThinkingLevel::parse(&value.scalar(&key)?)?;
             }
             _ => {
-                tracing::debug!(target: "agent::subagent", key = %key, "ignoring unsupported subagent setting");
+                tracing::debug!(target: "agent::subagent", key = %super::catalog::notice_safe(&key), "ignoring unsupported subagent setting");
             }
         }
     }
@@ -511,6 +511,18 @@ mod tests {
             let err = parse(content).expect_err(content);
             assert!(err.contains(expected), "{content:?}: {err}");
         }
+    }
+
+    #[test]
+    fn an_unknown_key_with_escapes_still_parses_and_is_traced_clean() {
+        let key = "x\x1b[2Kevil\u{202E}";
+        let def = parse(&format!(
+            "---\nname: a\ndescription: d\n{key}: 1\n---\nBody"
+        ))
+        .unwrap();
+        assert_eq!(def.name, "a");
+        // The trace shows the key through notice_safe.
+        assert_eq!(super::super::catalog::notice_safe(key), "x[2Kevil");
     }
 
     #[test]

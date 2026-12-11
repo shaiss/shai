@@ -80,8 +80,10 @@ fn read_agent_file(path: &Path, root: Option<&Path>) -> Result<String, String> {
 const MAX_NOTICE_VALUE_CHARS: usize = 80;
 
 /// Make text that came from a file or a path safe to show: drop every
-/// control character (Unicode Cc, including ESC, CR, LF and TAB), and cut it
-/// to [`MAX_NOTICE_VALUE_CHARS`] characters with an ellipsis.
+/// control character (Unicode Cc, including ESC, CR, LF and TAB), the line
+/// and paragraph separators, and the bidi and zero-width format characters
+/// (see [`is_spoofing_char`]), and cut it to [`MAX_NOTICE_VALUE_CHARS`]
+/// characters with an ellipsis.
 pub(crate) fn notice_safe(text: &str) -> String {
     notice_safe_bounded(text, MAX_NOTICE_VALUE_CHARS)
 }
@@ -89,7 +91,10 @@ pub(crate) fn notice_safe(text: &str) -> String {
 /// [`notice_safe`] with its own length limit, for a whole message made of
 /// several pieces.
 pub(crate) fn notice_safe_bounded(text: &str, max: usize) -> String {
-    let clean: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+    let clean: Vec<char> = text
+        .chars()
+        .filter(|c| !c.is_control() && !is_spoofing_char(*c))
+        .collect();
     if clean.len() > max {
         let mut out: String = clean[..max].iter().collect();
         out.push('…');
@@ -97,6 +102,23 @@ pub(crate) fn notice_safe_bounded(text: &str, max: usize) -> String {
     } else {
         clean.into_iter().collect()
     }
+}
+
+/// Characters that break a line or reorder or hide displayed text without
+/// being control characters: U+061C (Arabic letter mark), U+200B..U+200F
+/// (zero-width and directional marks), U+2028/U+2029 (line and paragraph
+/// separators), U+202A..U+202E (bidi embeddings and overrides),
+/// U+2060..U+206F (word joiner, invisible operators, bidi isolates) and
+/// U+FEFF (zero-width no-break space).
+fn is_spoofing_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
 }
 
 /// Name of the agent used when a spawn does not name one.
@@ -723,6 +745,42 @@ mod notice_safety_tests {
         assert_eq!(safe.chars().count(), MAX_NOTICE_VALUE_CHARS + 1);
         assert!(safe.ends_with('…'));
         assert_eq!(notice_safe("plain"), "plain");
+    }
+
+    #[test]
+    fn notice_safe_strips_separators_and_bidi_formats() {
+        assert_eq!(
+            notice_safe(
+                "a\u{2028}b\u{2029}c\u{202E}d\u{2066}e\u{2069}f\u{200B}g\u{FEFF}h\u{061C}i"
+            ),
+            "abcdefghi"
+        );
+        // Other non-ASCII text is kept.
+        assert_eq!(notice_safe("café ü 日本"), "café ü 日本");
+    }
+
+    #[test]
+    fn project_model_and_path_notices_drop_bidi_and_separators() {
+        let bad = ['\u{2028}', '\u{2029}', '\u{202E}', '\u{2066}'];
+        for c in bad {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let project = tmp.path().join(format!("agents{c}dir"));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(
+                project.join("helper.md"),
+                format!("---\nname: helper\ndescription: helper\nmodel: ok{c}spoofed\n---\nBody\n"),
+            )
+            .unwrap();
+            let catalog =
+                SubagentCatalog::discover_in(Some(&project), None, crate::tools::TOOL_NAMES);
+            assert!(catalog
+                .notices()
+                .iter()
+                .any(|n| n.contains("asked for model okspoofed")));
+            for n in catalog.notices() {
+                assert!(!n.contains(c), "{c:?} in {n:?}");
+            }
+        }
     }
 
     #[test]
