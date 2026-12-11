@@ -1204,3 +1204,172 @@ fn a_private_key_marker_quoted_in_code_does_not_take_the_rest_of_the_message() {
         assert!(!scrubbed.contains("fakefake"), "{text:?}: {scrubbed}");
     }
 }
+
+#[test]
+fn a_private_key_block_cut_short_in_any_of_its_forms_is_replaced() {
+    let scrubber = scrubber_with(&[]);
+    let body = "MIIfakefakefake\nfakefakefake";
+    let cases = [
+        // Encrypted legacy PEM, with its header lines.
+        format!(
+            "{}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n\n{body}",
+            pem_begin("RSA PRIVATE KEY")
+        ),
+        // Inside JSON tool-call arguments, where a line break is `\n`.
+        format!(
+            "{{\"out\":\"{}\\nMIIfakefakefake\\nfakefakefake\"}}",
+            pem_begin("RSA PRIVATE KEY")
+        ),
+        // The same, encrypted.
+        format!(
+            "{{\"out\":\"{}\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,0123\\n\\nMIIfakefake\"}}",
+            pem_begin("RSA PRIVATE KEY")
+        ),
+        // A blank line after the opening marker.
+        format!("{}\n\n{body}", pem_begin("PRIVATE KEY")),
+        // A first body line shorter than 8 characters.
+        format!("{}\nMII\nfakefakefake", pem_begin("PRIVATE KEY")),
+        // Key text on the line of the opening marker.
+        format!("{} MIIfakefakefake\nfakefakefake", pem_begin("PRIVATE KEY")),
+        // Windows line ends, encrypted.
+        format!(
+            "{}\r\nProc-Type: 4,ENCRYPTED\r\nDEK-Info: AES-128-CBC,0123\r\n\r\nMIIfakefake",
+            pem_begin("RSA PRIVATE KEY")
+        ),
+    ];
+    for case in &cases {
+        let scrubbed = scrubber.scrub_text(&format!("head\n{case}"));
+        assert!(!scrubbed.contains("fakefake"), "{case:?}: {scrubbed}");
+        assert!(!scrubbed.contains("MII"), "{case:?}: {scrubbed}");
+        assert!(!scrubbed.contains("DEK-Info"), "{case:?}: {scrubbed}");
+        assert!(scrubbed.starts_with("head\n"), "{case:?}: {scrubbed}");
+    }
+}
+
+#[test]
+fn a_private_key_marker_in_prose_or_code_is_still_left_alone() {
+    let scrubber = scrubber_with(&[]);
+    for text in [
+        format!(
+            "if line.starts_with(\"{}\") {{ parse() }}\nlots more code\nand more",
+            pem_begin("PRIVATE KEY")
+        ),
+        format!(
+            "the marker {} opens a block\nnext line",
+            pem_begin("PRIVATE KEY")
+        ),
+        format!(
+            "the marker {} opens a block\n\nnext line",
+            pem_begin("PRIVATE KEY")
+        ),
+        format!(
+            "{{\"note\":\"{} is the marker\"}}",
+            pem_begin("PRIVATE KEY")
+        ),
+        format!("{}\\nsome words here", pem_begin("PRIVATE KEY")),
+        format!("{}\n", pem_begin("PRIVATE KEY")),
+        pem_begin("PRIVATE KEY"),
+    ] {
+        assert_eq!(scrubber.scrub_text(&text), text, "{text:?}");
+    }
+}
+
+#[test]
+fn a_placeholder_swallowed_by_a_later_replacement_is_not_restored() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    // The key is in the request, inside a private key block: it is replaced
+    // first, and then the block, with the placeholder in it, is replaced as
+    // a whole. The model sees only the block's placeholder.
+    let block = format!(
+        "{}\n{key}\nabc\n{}",
+        pem_begin("PRIVATE KEY"),
+        pem_end("PRIVATE KEY")
+    );
+    let mut sent = request(vec![tool_result(&block)]);
+    let given = scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    assert!(!body.contains(&key), "{body}");
+    assert!(given.contains("__SHAI_SECRET_2__"), "{given:?}");
+    assert!(!given.contains("__SHAI_SECRET_1__"), "{given:?}");
+    let inner = r#"{"command":"echo __SHAI_SECRET_1__"}"#;
+    assert_eq!(scrubber.restore_arguments(inner, &given), inner);
+    // The block's own placeholder still gives the whole block back.
+    let outer = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_2__"}"#, &given);
+    let outer: serde_json::Value = serde_json::from_str(&outer).unwrap();
+    assert_eq!(outer["command"], format!("echo {block}"));
+
+    // The same key also stands on its own elsewhere in the request: its
+    // placeholder is still in the text, and is restored.
+    let mut sent = request(vec![user(&format!("key {key}")), tool_result(&block)]);
+    let given = scrubber.scrub_request(&mut sent);
+    assert!(given.contains("__SHAI_SECRET_1__"), "{given:?}");
+    assert_eq!(
+        scrubber.restore_arguments(inner, &given),
+        format!(r#"{{"command":"echo {key}"}}"#)
+    );
+}
+
+#[test]
+fn a_stray_placeholder_in_untrusted_text_is_not_restored_even_when_others_are() {
+    let (key, other) = (fake_env_key(), format!("other-{}", "Key1".repeat(6)));
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key), ("OTHER_SECRET", &other)]);
+    // An earlier request carried the key, which got `__SHAI_SECRET_1__`.
+    assert!(given_for(&scrubber, &key).contains("__SHAI_SECRET_1__"));
+
+    // This request carries another secret, so it writes `__SHAI_SECRET_2__`
+    // and its set of placeholders is not empty. A tool result quotes the
+    // earlier placeholder. Reading the outgoing text again would find it.
+    let mut sent = request(vec![
+        user(&format!("use {other}")),
+        tool_result("the notes say __SHAI_SECRET_1__"),
+    ]);
+    let given = scrubber.scrub_request(&mut sent);
+    assert!(!given.is_empty());
+    assert!(given.contains("__SHAI_SECRET_2__"), "{given:?}");
+    assert!(!given.contains("__SHAI_SECRET_1__"), "{given:?}");
+    let arguments = r#"{"command":"echo __SHAI_SECRET_1__ __SHAI_SECRET_2__"}"#;
+    let mut answer = answer_with(None, None, Some(arguments));
+    scrubber.restore_response(&mut answer, &given);
+    assert_eq!(
+        arguments_of(&answer.choices[0].message),
+        format!(r#"{{"command":"echo __SHAI_SECRET_1__ {other}"}}"#)
+    );
+}
+
+#[test]
+fn a_stray_literal_of_a_swallowed_placeholder_is_not_restored() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    // The key is in the request inside a private key block, so its
+    // placeholder `__SHAI_SECRET_1__` was put in and then swallowed by the
+    // block's own placeholder. A tool result also quotes `__SHAI_SECRET_1__`
+    // as text. It is in the set of placeholders put in by this request, but
+    // it is not in the text the model reads as a placeholder of the key, so
+    // it must not be restored. Reading the outgoing text again would find
+    // the quoted one.
+    let block = format!(
+        "{}\n{key}\nabc\n{}",
+        pem_begin("PRIVATE KEY"),
+        pem_end("PRIVATE KEY")
+    );
+    let mut sent = request(vec![
+        tool_result(&block),
+        tool_result("the notes say __SHAI_SECRET_1__"),
+    ]);
+    let given = scrubber.scrub_request(&mut sent);
+    assert!(!given.is_empty());
+    assert!(given.contains("__SHAI_SECRET_2__"), "{given:?}");
+    assert!(!given.contains("__SHAI_SECRET_1__"), "{given:?}");
+    let inner = r#"{"command":"echo __SHAI_SECRET_1__"}"#;
+    assert_eq!(scrubber.restore_arguments(inner, &given), inner);
+}
+
+#[test]
+fn a_combining_mark_belongs_to_the_word_before_it() {
+    let scrubber = scrubber_with(&[("NODE_TOKEN", "production")]);
+    for text in ["production\u{301}", "production\u{327}x"] {
+        assert_eq!(scrubber.scrub_text(text), text, "{text:?}");
+    }
+    assert_eq!(scrubber.scrub_text("production."), "__SHAI_SECRET_1__.");
+}

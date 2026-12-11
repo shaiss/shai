@@ -41,8 +41,10 @@
 //! of values to treat as secrets and the on/off setting (see [`remember`] and
 //! [`set_enabled`]), never a placeholder.
 //! In a server that holds several sessions, one session's configuration
-//! therefore sets them for all of them; where they disagree, the result is
-//! that more is scrubbed, not less.
+//! therefore applies to all of them. Remembered values are only ever added.
+//! The on/off setting is whatever the configuration applied last says, so a
+//! session whose configuration turns scrubbing off turns it off for every
+//! session, until another configuration is applied.
 //!
 //! What is put back is limited to the arguments of the tool calls in the
 //! answer to a request, and to the placeholders that went into that request.
@@ -341,22 +343,122 @@ static SHAPES: LazyLock<Vec<Shape>> = LazyLock::new(|| {
             false,
             false,
         ),
-        // The same cut short: the end of the block is missing (truncated
-        // output). Everything from the start of the block on is taken, and
-        // it comes after the complete blocks, which are already replaced.
-        // It counts only when the marker is followed by a line break and a
-        // line of base64, so that a marker quoted in code or in prose, which
-        // is followed by more code or words on its line, does not take the
-        // rest of the message with it.
-        shape(
-            "PEM private key (cut short)",
-            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*\r?\n[ \t]*[A-Za-z0-9+/=]{8,}.*",
-            0,
-            false,
-            false,
-        ),
     ]
 });
+
+static PEM_BEGIN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----").expect("valid PEM begin regex")
+});
+
+static PEM_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z][A-Za-z0-9-]*:[^\r\n\\]*").expect("valid PEM header regex")
+});
+
+/// True if `line` starts with base64 and, if anything follows it on the
+/// line, that is the end of a JSON string or of the text around it, not
+/// more words.
+fn is_base64_line(line: &str) -> bool {
+    let line = line.trim_matches([' ', '\t']);
+    let run = line.chars().take_while(|c| is_base64(*c)).count();
+    if run == 0 {
+        return false;
+    }
+    line[run..]
+        .chars()
+        .next()
+        .is_none_or(|c| matches!(c, '"' | '\\' | ',' | '}' | ']'))
+}
+
+fn is_base64(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')
+}
+
+/// The length of the line break at `at`, if there is one: a real line break,
+/// or the two characters `\` and `n` (or `\` and `r`) that stand for one
+/// inside a JSON string, as in tool-call arguments.
+fn line_break_len(text: &str, at: usize) -> Option<usize> {
+    let rest = text.get(at..)?;
+    if rest.starts_with("\r\n") {
+        Some(2)
+    } else if rest.starts_with('\n') || rest.starts_with('\r') {
+        Some(1)
+    } else if rest.starts_with("\\r\\n") {
+        Some(4)
+    } else if rest.starts_with("\\n") || rest.starts_with("\\r") {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// The text of the line that starts at `at`, up to the next line break.
+fn line_at(text: &str, at: usize) -> &str {
+    let rest = &text[at..];
+    let mut end = rest.len();
+    for (i, _) in rest.char_indices() {
+        if rest[i..].starts_with('\n')
+            || rest[i..].starts_with('\r')
+            || rest[i..].starts_with("\\n")
+            || rest[i..].starts_with("\\r")
+        {
+            end = i;
+            break;
+        }
+    }
+    &rest[..end]
+}
+
+/// True if what follows a private key's opening marker, from `at`, looks
+/// like the start of a key and not like code or prose that quotes the
+/// marker: base64 on the same line, or a line break followed (after blank
+/// lines and PEM header lines such as `Proc-Type:` and `DEK-Info:`) by a
+/// line that is base64.
+fn starts_key_body(text: &str, at: usize) -> bool {
+    let rest = &text[at..];
+    let same_line = rest.trim_start_matches([' ', '\t']);
+    let first_line = line_at(same_line, 0).trim_end_matches([' ', '\t']);
+    if is_base64_line(first_line) {
+        return true;
+    }
+    let mut at = at + (rest.len() - rest.trim_start_matches([' ', '\t']).len());
+    let Some(first) = line_break_len(text, at) else {
+        return false;
+    };
+    at += first;
+    // A limit on blank lines and headers, so that the scan stays short.
+    for _ in 0..16 {
+        let skipped = text[at..].len() - text[at..].trim_start_matches([' ', '\t']).len();
+        at += skipped;
+        if let Some(len) = line_break_len(text, at) {
+            at += len;
+            continue;
+        }
+        let line = line_at(text, at);
+        if PEM_HEADER.is_match(line) {
+            at += line.len();
+            match line_break_len(text, at) {
+                Some(len) => {
+                    at += len;
+                    continue;
+                }
+                None => return false,
+            }
+        }
+        return is_base64_line(line);
+    }
+    false
+}
+
+/// Where the private key blocks whose end is missing start: from there to
+/// the end of the text is taken. Complete blocks are already replaced by
+/// the shape that knows their end.
+fn cut_short_pem_starts(text: &str) -> Vec<usize> {
+    PEM_BEGIN
+        .find_iter(text)
+        .filter(|found| starts_key_body(text, found.end()))
+        .map(|found| found.start())
+        .collect()
+}
 
 fn is_token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '-'
@@ -400,8 +502,12 @@ const REGEX_SIZE_LIMIT: usize = 64 * 1024 * 1024;
 /// Characters that make a word, in any script: a known value that is itself
 /// a plain word is not replaced inside a longer one.
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_' || COMBINING.is_match(c.encode_utf8(&mut [0; 4]))
 }
+
+/// Combining marks, which belong to the letter before them.
+static COMBINING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\p{M}$").expect("valid combining mark regex"));
 
 /// How many kinds of characters `value` has: lower case, upper case, digits,
 /// anything else.
@@ -601,8 +707,15 @@ struct State {
     /// What each placeholder put into the request being scrubbed stands for,
     /// by kind: for the log.
     emitted: BTreeMap<String, String>,
-    /// Those of them that were written into the text that goes out.
-    written: HashSet<String>,
+    /// How many times each of them was written into the text that goes out
+    /// and is still there: a placeholder that a later replacement swallowed
+    /// is not.
+    written: HashMap<String, usize>,
+    /// Where the placeholders this request wrote are in the text being
+    /// scrubbed, so that a later replacement knows which of them it takes
+    /// out. A placeholder-looking string that was already in the text is not
+    /// among them.
+    spots: Vec<(usize, String)>,
     matcher: Option<Matcher>,
     /// Look for the known values one by one, as when they do not fit in one
     /// pattern: for tests of that case.
@@ -628,7 +741,7 @@ impl State {
         self.emitted
             .entry(placeholder.clone())
             .or_insert_with(|| label.to_string());
-        self.written.insert(placeholder.clone());
+        *self.written.entry(placeholder.clone()).or_insert(0) += 1;
         placeholder
     }
 
@@ -643,12 +756,18 @@ impl State {
     fn begin_request(&mut self) {
         self.emitted.clear();
         self.written.clear();
+        self.spots.clear();
     }
 
     /// End a request: the placeholders that went out with it. The log gets
     /// how many, and which variables or kinds of value they stand for.
     fn finish_request(&mut self) -> Placeholders {
-        let visible = std::mem::take(&mut self.written);
+        let written = std::mem::take(&mut self.written);
+        let visible: HashSet<String> = written
+            .into_iter()
+            .filter(|(_, count)| *count > 0)
+            .map(|(placeholder, _)| placeholder)
+            .collect();
         let emitted = std::mem::take(&mut self.emitted);
         if !visible.is_empty() {
             let mut sources: Vec<&str> = emitted
@@ -668,6 +787,7 @@ impl State {
     }
 
     fn scrub(&mut self, text: &str) -> String {
+        self.spots.clear();
         let known = self.scrub_known(text);
         self.scrub_shapes(known)
     }
@@ -681,12 +801,67 @@ impl State {
         for (start, end, index) in matcher.find(text) {
             let known = &matcher.known[index];
             out.push_str(&text[last..start]);
-            out.push_str(&self.placeholder(&known.value, &known.label));
+            let placeholder = self.placeholder(&known.value, &known.label);
+            self.spots.push((out.len(), placeholder.clone()));
+            out.push_str(&placeholder);
             last = end;
         }
         out.push_str(&text[last..]);
         self.matcher = Some(matcher);
         out
+    }
+
+    /// A replacement is about to take out `start..end` of the text being
+    /// scrubbed and put `inserted` (of `inserted_len` bytes) in its place:
+    /// the placeholders this request wrote there are no longer in the text
+    /// that goes out, unless they are written somewhere else as well, and
+    /// the ones after it move.
+    /// One pass over the text being scrubbed replaced each span
+    /// `start..end` by a placeholder. The placeholders this request wrote
+    /// inside a replaced span are no longer in the text that goes out,
+    /// unless they are written somewhere else as well, and the ones after a
+    /// span move. The spans are in the coordinates of the text before the
+    /// pass, in order and not overlapping. The placeholders written by the
+    /// pass are then where they are in the text after it.
+    fn replaced(&mut self, spans: &[(usize, usize, String)]) {
+        // Position in the text after the pass of a position before it that
+        // is not inside a span, and the places of the new placeholders.
+        let mut shift: isize = 0;
+        let mut new_spots = Vec::new();
+        let mut kept = Vec::new();
+        let mut spots = std::mem::take(&mut self.spots);
+        spots.sort_by_key(|(at, _)| *at);
+        let mut spot_index = 0;
+        // Walk spans; for each, place its new placeholder after handling the
+        // spots before and inside it.
+        let mut boundaries: Vec<(usize, usize, &String)> =
+            spans.iter().map(|(s, e, p)| (*s, *e, p)).collect();
+        boundaries.sort_by_key(|(s, _, _)| *s);
+        for (start, end, placeholder) in boundaries {
+            while spot_index < spots.len() && spots[spot_index].0 < start {
+                let (at, p) = &spots[spot_index];
+                kept.push(((at.wrapping_add_signed(shift)), p.clone()));
+                spot_index += 1;
+            }
+            while spot_index < spots.len() && spots[spot_index].0 < end {
+                let (_, p) = &spots[spot_index];
+                if let Some(count) = self.written.get_mut(p) {
+                    *count = count.saturating_sub(1);
+                }
+                spot_index += 1;
+            }
+            let at = start.wrapping_add_signed(shift);
+            new_spots.push((at, placeholder.clone()));
+            shift += placeholder.len() as isize - (end - start) as isize;
+        }
+        while spot_index < spots.len() {
+            let (at, p) = &spots[spot_index];
+            kept.push((at.wrapping_add_signed(shift), p.clone()));
+            spot_index += 1;
+        }
+        kept.extend(new_spots);
+        kept.sort_by_key(|(at, _)| *at);
+        self.spots = kept;
     }
 
     fn scrub_shapes(&mut self, mut text: String) -> String {
@@ -695,6 +870,7 @@ impl State {
                 continue;
             }
             let mut out = String::with_capacity(text.len());
+            let mut spans: Vec<(usize, usize, String)> = Vec::new();
             let mut last = 0;
             for found in shape.regex.captures_iter(&text) {
                 let Some(secret) = found.get(shape.group) else {
@@ -715,11 +891,22 @@ impl State {
                 // already replaced: it stands for the whole, with the real
                 // values in it, so that it is put back as it was.
                 let whole = self.expanded(secret.as_str());
-                out.push_str(&self.placeholder(&whole, shape.name));
+                let placeholder = self.placeholder(&whole, shape.name);
+                spans.push((secret.start(), secret.end(), placeholder.clone()));
+                out.push_str(&placeholder);
                 last = secret.end();
             }
             out.push_str(&text[last..]);
+            self.replaced(&spans);
             text = out;
+        }
+        // Private key blocks whose end is missing, from their start to the
+        // end of the text.
+        if let Some(start) = cut_short_pem_starts(&text).into_iter().next() {
+            let whole = self.expanded(&text[start..]);
+            let placeholder = self.placeholder(&whole, "PEM private key (cut short)");
+            self.replaced(&[(start, text.len(), placeholder.clone())]);
+            text = format!("{}{placeholder}", &text[..start]);
         }
         text
     }
