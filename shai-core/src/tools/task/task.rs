@@ -125,6 +125,8 @@ pub struct TaskTool {
     /// the answers it is given.
     #[cfg(test)]
     pub(crate) last_child_internal: Mutex<Option<broadcast::Sender<InternalAgentEvent>>>,
+    #[cfg(test)]
+    pub(crate) last_child_controller: Mutex<Option<AgentController>>,
 }
 
 impl Default for TaskTool {
@@ -153,6 +155,8 @@ impl TaskTool {
             last_child_events: Mutex::new(None),
             #[cfg(test)]
             last_child_internal: Mutex::new(None),
+            #[cfg(test)]
+            last_child_controller: Mutex::new(None),
         }
     }
 
@@ -394,9 +398,27 @@ pub(crate) fn finish(
         format!("{note}\n\n")
     };
     let mut prefix = notice_prefix(notices, limit);
+    // Whether the prefix has a notice in it, not just the marker for the
+    // ones left out.
+    let carries_notice = |prefix: &str| {
+        notices.is_empty()
+            || notices
+                .first()
+                .is_some_and(|n| prefix.starts_with(n.as_str()))
+    };
     match outcome {
         Outcome::Error(error) => {
-            let delivered = notices.is_empty() || !prefix.is_empty();
+            // The error is what the caller needs: what goes in front of it
+            // gives way first, as it does for a report.
+            let want = MIN_REPORT_ROOM.min(error.len());
+            let over = |p: &str, n: &str| limit != usize::MAX && p.len() + n.len() + want > limit;
+            if over(&prefix, &note) {
+                prefix.clear();
+            }
+            if over(&prefix, &note) {
+                note.clear();
+            }
+            let delivered = carries_notice(&prefix);
             let text = hard_cut(format!("{prefix}{note}{error}"), limit);
             (ToolResult::error(text), delivered)
         }
@@ -421,7 +443,7 @@ pub(crate) fn finish(
             }
             let framing = prefix.len() + note.len() + header.len();
             let body = fit_report(&report, MAX_REPORT_CHARS, limit.saturating_sub(framing));
-            let delivered = notices.is_empty() || !prefix.is_empty();
+            let delivered = carries_notice(&prefix);
             let out = hard_cut(format!("{prefix}{note}{header}{body}"), limit);
             (ToolResult::success_with_metadata(out, metadata), delivered)
         }
@@ -623,11 +645,13 @@ fn runtime_tool_name(name: &str) -> &str {
     }
 }
 
-/// Invalidates the parent's `read` cache: once a subagent ran, a cached
-/// read may hold contents from before its edits. [`Self::reset`] does it
+/// Keeps the parent's `read` cache out of use while a subagent runs, and
+/// invalidates it afterwards: a subagent may edit any file, so a cached
+/// read may hold contents from before its edits. The cache is suspended
+/// when this is created. [`Self::reset`] clears it and lifts the suspension
 /// before the call returns; if the call is dropped first (cancelled), the
-/// drop does it as far as it can without awaiting, and no cached read is
-/// served until the clear has happened.
+/// drop does the same as far as it can without awaiting, and no cached read
+/// is served until the clear has happened.
 struct ReadCacheReset {
     cache: ToolCache,
     done: bool,
@@ -635,22 +659,23 @@ struct ReadCacheReset {
 
 impl ReadCacheReset {
     fn new(link: &ParentLink) -> Self {
-        Self {
-            cache: link.tool_cache.clone(),
-            done: false,
-        }
+        let cache = link.tool_cache.clone();
+        cache.suspend_reads();
+        Self { cache, done: false }
     }
 
     async fn reset(mut self) {
+        // Dropped while waiting for the clear: the drop path finishes it.
         self.cache.invalidate_reads().await;
         self.done = true;
+        self.cache.end_suspension();
     }
 }
 
 impl Drop for ReadCacheReset {
     fn drop(&mut self) {
         if !self.done {
-            self.cache.invalidate_reads_now();
+            self.cache.resume_reads_now();
         }
     }
 }
@@ -747,6 +772,13 @@ async fn run_subagent(
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(child_internal.clone());
     }
+    #[cfg(test)]
+    {
+        *_tool
+            .last_child_controller
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(controller.clone());
+    }
     let mut parent_internal = link.internal_tx.subscribe();
     let mut guard = ChildGuard {
         controller: Some(controller.clone()),
@@ -840,10 +872,18 @@ async fn run_subagent(
         }
     };
     guard.disarm();
+    // Cancelled while the subagent was ending: the join was seen first.
+    cancelled |= cancel.is_cancelled();
 
     // Events emitted right before the end (a model error, for one).
     let mut lagged = gate.lagged();
-    drain_trailing_events(&mut events, &mut model_error, &mut denied, &mut lagged);
+    drain_trailing_events(
+        &mut events,
+        &mut model_error,
+        &mut denied,
+        &mut headless_refused,
+        &mut lagged,
+    );
 
     tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), cancelled, failed = model_error.is_some(), "subagent finished");
 
@@ -904,7 +944,7 @@ async fn run_subagent(
 }
 
 /// The error for a subagent stopped by a denied tool call.
-fn denied_message(agent: &str, headless: bool) -> String {
+pub(crate) fn denied_message(agent: &str, headless: bool) -> String {
     let hint = if headless {
         " (this session is non-interactive; pass --yes to allow it)"
     } else {
@@ -1057,6 +1097,7 @@ pub(crate) fn drain_trailing_events(
     events: &mut broadcast::Receiver<AgentEvent>,
     model_error: &mut Option<String>,
     denied: &mut bool,
+    headless_refused: &mut bool,
     lagged: &mut bool,
 ) {
     loop {
@@ -1067,10 +1108,12 @@ pub(crate) fn drain_trailing_events(
             }) => {
                 model_error.get_or_insert(error.to_string());
             }
-            Ok(AgentEvent::ToolCallCompleted { result, .. })
-                if result.is_denied() || result.is_headless_denial() =>
-            {
+            Ok(AgentEvent::ToolCallCompleted { result, .. }) if result.is_denied() => {
                 *denied = true
+            }
+            Ok(AgentEvent::ToolCallCompleted { result, .. }) if result.is_headless_denial() => {
+                *denied = true;
+                *headless_refused = true;
             }
             Ok(_) => {}
             Err(broadcast::error::TryRecvError::Lagged(_)) => *lagged = true,

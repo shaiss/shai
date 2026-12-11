@@ -1191,4 +1191,97 @@ mod tests {
             "a read that started before the invalidation was cached"
         );
     }
+
+    // ---- the cache's own rules ----
+
+    fn fresh_cache() -> crate::agent::agent::ToolCache {
+        crate::agent::agent::ToolCache::new(&Default::default())
+    }
+
+    async fn cache_with_one_entry() -> crate::agent::agent::ToolCache {
+        let cache = fresh_cache();
+        cache
+            .store_read("k".to_string(), "old".to_string(), cache.read_started())
+            .await;
+        assert_eq!(cache.cached_read("k").await.as_deref(), Some("old"));
+        cache
+    }
+
+    #[tokio::test]
+    async fn a_hit_is_not_served_while_a_clear_is_pending() {
+        // An invalidation has moved the generation but its clear has not
+        // happened (it waits for the lock): the entry is still there, and
+        // must not be returned.
+        let cache = cache_with_one_entry().await;
+        cache
+            .read_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(cache.read_cache.read().await.len(), 1);
+        assert_eq!(cache.cached_read("k").await, None);
+    }
+
+    #[tokio::test]
+    async fn an_invalidation_waiting_for_the_lock_already_hides_hits() {
+        let cache = cache_with_one_entry().await;
+        // A reader holds the lock, so the clear has to wait.
+        let held = cache.read_cache.read().await;
+        let waiting = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.invalidate_reads().await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while cache.read_started() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the invalidation did not start");
+        assert!(!waiting.is_finished());
+        assert_eq!(held.len(), 1);
+        // While it waits the entry is still there but is not served, and
+        // asking does not wait behind the writer.
+        let hit = tokio::time::timeout(std::time::Duration::from_secs(1), cache.cached_read("k"))
+            .await
+            .expect("a lookup waited behind the invalidation");
+        assert_eq!(hit, None);
+        drop(held);
+        waiting.await.unwrap();
+        assert_eq!(cache.cached_read("k").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_clear_that_could_not_be_scheduled_is_done_by_the_next_store() {
+        let cache = cache_with_one_entry().await;
+        // The generation moved, and nothing cleared (no runtime to spawn on).
+        cache
+            .read_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        cache
+            .store_read("k2".to_string(), "new".to_string(), cache.read_started())
+            .await;
+        // The old entry is gone, the new one is served.
+        assert_eq!(cache.cached_read("k").await, None);
+        assert_eq!(cache.cached_read("k2").await.as_deref(), Some("new"));
+        // A read that started before still cannot store.
+        cache
+            .store_read("k3".to_string(), "late".to_string(), 0)
+            .await;
+        assert_eq!(cache.cached_read("k3").await, None);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_served_or_stored_while_reads_are_suspended() {
+        let cache = cache_with_one_entry().await;
+        cache.suspend_reads();
+        assert_eq!(cache.cached_read("k").await, None);
+        cache
+            .store_read("k2".to_string(), "mid".to_string(), cache.read_started())
+            .await;
+        cache.resume_reads().await;
+        assert!(cache.read_cache.read().await.is_empty());
+        cache
+            .store_read("k3".to_string(), "after".to_string(), cache.read_started())
+            .await;
+        assert_eq!(cache.cached_read("k3").await.as_deref(), Some("after"));
+    }
 }

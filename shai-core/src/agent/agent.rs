@@ -84,6 +84,9 @@ pub struct ToolCache {
     /// trails `read_generation` while a clear is still pending; no cached
     /// read is served in between.
     pub read_cleared: Arc<std::sync::atomic::AtomicU64>,
+    /// How many subagents are running; while any is, the read cache is
+    /// neither served nor stored into.
+    pub read_suspended: Arc<std::sync::atomic::AtomicUsize>,
     /// Maps tool_call_id → tool call metadata for smart compaction messages
     pub tool_call_metadata: Arc<RwLock<std::collections::HashMap<String, ToolCallInfo>>>,
     pub max_cached_commands: usize,
@@ -99,6 +102,7 @@ impl ToolCache {
             read_cache: Arc::new(RwLock::new(Vec::new())),
             read_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             read_cleared: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            read_suspended: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             tool_call_metadata: Arc::new(RwLock::new(std::collections::HashMap::new())),
             max_cached_commands: compaction_config.max_cached_commands,
             max_cached_reads: compaction_config.max_cached_reads,
@@ -110,27 +114,55 @@ impl ToolCache {
         self.read_generation.load(Ordering::SeqCst)
     }
 
-    /// The cached result for `key`, unless the cache is being invalidated
-    /// (an invalidation has begun and its clear has not happened yet).
+    /// Whether cached reads must not be served or stored now: a subagent is
+    /// running (it may edit any file), or an invalidation has begun and its
+    /// clear has not happened yet.
+    fn reads_unavailable(&self) -> bool {
+        self.read_suspended.load(Ordering::SeqCst) > 0
+            || self.read_generation.load(Ordering::SeqCst)
+                != self.read_cleared.load(Ordering::SeqCst)
+    }
+
+    /// The cached result for `key`, unless cached reads are unavailable.
+    /// Checked before the lock, under it, and again once the entry is
+    /// copied, so an invalidation that begins meanwhile (it does not take
+    /// the lock to start) is not answered from before it.
     pub async fn cached_read(&self, key: &str) -> Option<String> {
-        let cache = self.read_cache.read().await;
-        if self.read_generation.load(Ordering::SeqCst) != self.read_cleared.load(Ordering::SeqCst) {
+        if self.reads_unavailable() {
             return None;
         }
-        cache
+        let cache = self.read_cache.read().await;
+        if self.reads_unavailable() {
+            return None;
+        }
+        let hit = cache
             .iter()
             .rev()
             .find(|(c, _)| c == key)
-            .map(|(_, output)| output.clone())
+            .map(|(_, output)| output.clone());
+        if self.reads_unavailable() {
+            return None;
+        }
+        hit
     }
 
-    /// Cache a `read` result, unless the cache was invalidated since the
-    /// read started (`started` is what [`Self::read_started`] returned): its
-    /// contents may be from before an edit.
+    /// Cache a `read` result, unless cached reads are suspended or the
+    /// cache was invalidated since the read started (`started` is what
+    /// [`Self::read_started`] returned): its contents may be from before an
+    /// edit. A clear still pending for the current generation (a drop that
+    /// could not schedule it) is done here, under the lock.
     pub async fn store_read(&self, key: String, output: String, started: u64) {
         let mut cache = self.read_cache.write().await;
-        if self.read_generation.load(Ordering::SeqCst) != started {
+        if self.read_suspended.load(Ordering::SeqCst) > 0 {
             return;
+        }
+        let generation = self.read_generation.load(Ordering::SeqCst);
+        if generation != started {
+            return;
+        }
+        if self.read_cleared.load(Ordering::SeqCst) < generation {
+            cache.clear();
+            self.read_cleared.fetch_max(generation, Ordering::SeqCst);
         }
         cache.push((key, output));
         if cache.len() > self.max_cached_reads {
@@ -138,19 +170,21 @@ impl ToolCache {
         }
     }
 
-    /// Drop every cached read, awaiting the clear. After it returns no read
-    /// that started earlier can store its result, and none is served from
-    /// before.
+    /// Drop every cached read, awaiting the clear. The generation moves
+    /// first, before the lock is awaited, so nothing is served from before
+    /// while the clear waits; after it returns no read that started earlier
+    /// can store its result.
     pub async fn invalidate_reads(&self) {
-        let mut cache = self.read_cache.write().await;
         let generation = self.read_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut cache = self.read_cache.write().await;
         cache.clear();
         self.read_cleared.fetch_max(generation, Ordering::SeqCst);
     }
 
     /// [`Self::invalidate_reads`] for a place that cannot await (a drop).
     /// The generation moves at once, so nothing is stored or served from
-    /// before; the clear follows as soon as the lock is free.
+    /// before; the clear follows as soon as the lock is free (or with the
+    /// next stored read, if it cannot be scheduled).
     pub fn invalidate_reads_now(&self) {
         let generation = self.read_generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut cache) = self.read_cache.try_write() {
@@ -164,6 +198,31 @@ impl ToolCache {
                 this.read_cleared.fetch_max(generation, Ordering::SeqCst);
             });
         }
+    }
+
+    /// A subagent starts: until [`Self::resume_reads`], nothing is served
+    /// from the cache or stored in it, since the subagent may edit any file
+    /// while the parent keeps reading.
+    pub fn suspend_reads(&self) {
+        self.read_suspended.fetch_add(1, Ordering::SeqCst);
+        self.invalidate_reads_now();
+    }
+
+    /// The subagent ended: clear the cache, then allow it again.
+    pub async fn resume_reads(&self) {
+        self.invalidate_reads().await;
+        self.end_suspension();
+    }
+
+    /// Lift one [`Self::suspend_reads`], after the clear it needs.
+    pub fn end_suspension(&self) {
+        self.read_suspended.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// [`Self::resume_reads`] for a place that cannot await (a drop).
+    pub fn resume_reads_now(&self) {
+        self.invalidate_reads_now();
+        self.end_suspension();
     }
 }
 

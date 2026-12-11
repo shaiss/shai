@@ -53,6 +53,9 @@ pub(crate) enum Reply {
     HoldUntilDropped(Arc<std::sync::atomic::AtomicBool>),
     /// The message, once the test signals the [`tokio::sync::Notify`].
     After(Arc<tokio::sync::Notify>, Box<ChatMessage>),
+    /// An error from the provider, once the test signals the
+    /// [`tokio::sync::Notify`].
+    FailAfter(Arc<tokio::sync::Notify>, &'static str),
 }
 
 impl From<ChatMessage> for Reply {
@@ -162,6 +165,10 @@ impl LlmProvider for ScriptedProvider {
             Some(Reply::After(go, message)) => {
                 go.notified().await;
                 *message
+            }
+            Some(Reply::FailAfter(go, reason)) => {
+                go.notified().await;
+                return Err(Box::new(APIError::InvalidRequestError(reason.to_string())));
             }
             None => text("(script exhausted)"),
         };
