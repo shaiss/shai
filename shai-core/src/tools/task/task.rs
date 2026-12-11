@@ -364,6 +364,21 @@ fn notice_prefix(notices: &[String], limit: usize) -> String {
     }
 }
 
+/// How much of `limit` an error message can use: what is left once the
+/// parent has put its "The tool failed with the following error: " in front.
+/// A limit too small for that prefix leaves the error the whole of it.
+fn error_room(limit: usize) -> usize {
+    if limit == usize::MAX {
+        return limit;
+    }
+    let display_prefix = ToolResult::error(String::new()).to_string().len();
+    if limit > display_prefix {
+        limit - display_prefix
+    } else {
+        limit
+    }
+}
+
 /// `text` cut to at most `max` bytes, on a character boundary.
 fn hard_cut(text: String, max: usize) -> String {
     if text.len() <= max {
@@ -403,10 +418,15 @@ pub(crate) fn finish(
     };
     match outcome {
         Outcome::Error(error) => {
+            // The parent shows an error as "The tool failed with the
+            // following error: ..." and cuts that text to the limit, so the
+            // prefix it adds comes out of the room. Otherwise a one-line
+            // error that fits on its own can be cut away whole.
+            let room = error_room(limit);
             // The error is what the caller needs, whole if it fits at all:
             // what goes in front of it gives way first.
             let want = error.len();
-            let over = |p: &str, n: &str| limit != usize::MAX && p.len() + n.len() + want > limit;
+            let over = |p: &str, n: &str| limit != usize::MAX && p.len() + n.len() + want > room;
             if over(&prefix, &note) {
                 prefix.clear();
             }
@@ -414,7 +434,7 @@ pub(crate) fn finish(
                 note.clear();
             }
             let delivered = carries_notice(&prefix);
-            let text = hard_cut(format!("{prefix}{note}{error}"), limit);
+            let text = hard_cut(format!("{prefix}{note}{error}"), room);
             (ToolResult::error(text), delivered)
         }
         Outcome::Report {

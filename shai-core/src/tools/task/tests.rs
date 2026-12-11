@@ -2458,7 +2458,13 @@ fn an_error_keeps_its_reason_when_room_is_short() {
         assert!(out.len() <= limit, "limit {limit}: {out:?}");
         // The reason is there whenever it could be: nothing in front of it
         // may push it out.
-        let kept = reason.len().min(limit);
+        let display_prefix = ToolResult::error(String::new()).to_string().len();
+        let room = if limit > display_prefix {
+            limit - display_prefix
+        } else {
+            limit
+        };
+        let kept = reason.len().min(room);
         assert!(out.contains(&reason[..kept]), "limit {limit}: {out:?}");
         if delivered {
             assert!(
@@ -2662,15 +2668,52 @@ async fn a_claim_lost_to_another_call_formats_the_result_again_without_notices()
 
 #[test]
 fn an_error_that_fits_is_kept_whole_over_the_skip_note() {
-    // 128-byte limit, a 40-byte note and a 100-byte error: the error fits
-    // on its own, so the note gives way and the error is not cut.
+    // A 40-byte note and a 100-byte error, with room for the error alone
+    // (128 bytes plus the 42 the parent adds in front): the note gives way
+    // and the error is not cut.
     let note = "n".repeat(40);
     let error_text = "e".repeat(100);
-    let (result, _) = task::finish(task::Outcome::Error(error_text.clone()), &note, &[], 128);
+    let (result, _) = task::finish(task::Outcome::Error(error_text.clone()), &note, &[], 170);
     assert_eq!(error(&result), error_text);
     // With room for both, the note stays in front.
     let (result, _) = task::finish(task::Outcome::Error(error_text.clone()), &note, &[], 400);
     assert_eq!(error(&result), format!("{note}\n\n{error_text}"));
+}
+
+#[test]
+fn a_one_line_error_survives_the_parents_formatting_and_compaction() {
+    use crate::config::agent::CompactionConfig;
+    use crate::runners::compacter::compact::compact_tool_result;
+    let display_prefix = ToolResult::error(String::new()).to_string().len();
+    for limit in [display_prefix + 20, 100, 128, 200, 500] {
+        // An error that fits the limit by itself but not with the prefix.
+        for len in [limit - display_prefix, limit - 10, limit] {
+            let reason = "e".repeat(len);
+            let (result, _) = task::finish(task::Outcome::Error(reason.clone()), "", &[], limit);
+            let shown = result.to_string();
+            assert!(
+                shown.len() <= limit,
+                "limit {limit}, len {len}: {}",
+                shown.len()
+            );
+            let config = CompactionConfig {
+                max_output_chars: limit,
+                ..CompactionConfig::default()
+            };
+            let kept = compact_tool_result("task", None, &shown, &config);
+            assert!(
+                !kept.contains("omitted"),
+                "limit {limit}, len {len}: {kept}"
+            );
+            // What reaches the model carries as much of the reason as the
+            // limit allows.
+            let want = reason.len().min(limit - display_prefix);
+            assert!(
+                kept.contains(&reason[..want]),
+                "limit {limit}, len {len}: {kept}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
