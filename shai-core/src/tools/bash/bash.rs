@@ -44,7 +44,8 @@ const DROP_KILL_GRACE: Duration = Duration::from_millis(100);
 /// Limits of the delayed SIGKILL:
 /// - It is lost if the shai process itself exits within the
 ///   [`DROP_KILL_GRACE`] window, because the thread dies with the process.
-///   Descendants that ignored SIGTERM would then survive.
+///   Bash and its descendants then receive only SIGTERM, so any of them that
+///   trap or ignore SIGTERM would survive.
 /// - If the group has fully exited and its ID is reused by an unrelated
 ///   process group within that window, the SIGKILL could hit the new group.
 ///   This is a theoretical risk: reuse within 100 ms is extremely unlikely.
@@ -79,6 +80,12 @@ impl Drop for ProcessGroupGuard {
         let escalated = std::thread::Builder::new()
             .name("bash-pgroup-kill".into())
             .spawn(move || {
+                // Tests may hold the escalation back until they release it.
+                #[cfg(test)]
+                if !test_hooks::wait_if_escalation_held(pgid) {
+                    std::thread::sleep(DROP_KILL_GRACE);
+                }
+                #[cfg(not(test))]
                 std::thread::sleep(DROP_KILL_GRACE);
                 unsafe {
                     libc::kill(-pgid, libc::SIGKILL);
@@ -301,6 +308,17 @@ impl BashTool {
         // Declared after `child` so it drops first and signals the whole group.
         #[cfg(unix)]
         let mut group_guard = ProcessGroupGuard::new(child.id());
+        #[cfg(unix)]
+        if group_guard.pgid.is_none() {
+            // Backstop, unreachable in practice (`child.id()` is only None once
+            // the child is reaped): without a group ID the guard cannot signal
+            // anything on drop, so make sure bash itself is killed.
+            let _ = child.start_kill();
+        }
+
+        // Test hook: simulate an error on one of the `?` paths after spawn.
+        #[cfg(all(test, unix))]
+        test_hooks::fail_after_spawn_if_requested(params.working_dir.as_deref()).await?;
 
         let stdout_buf = Arc::new(Mutex::new(DrainBuf::new()));
         let stderr_buf = Arc::new(Mutex::new(DrainBuf::new()));
@@ -506,5 +524,99 @@ impl BashTool {
                 }
             }
         }
+    }
+}
+
+/// Test-only hooks, keyed by the command's process-group ID or working
+/// directory so tests running in parallel do not affect each other.
+#[cfg(all(test, unix))]
+pub(super) mod test_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type Gate = Arc<(Mutex<bool>, Condvar)>;
+
+    fn gates() -> &'static Mutex<HashMap<i32, Gate>> {
+        static GATES: OnceLock<Mutex<HashMap<i32, Gate>>> = OnceLock::new();
+        GATES.get_or_init(Default::default)
+    }
+
+    /// Longest a held escalation waits for its release before escalating anyway.
+    const HELD_ESCALATION_LIMIT: Duration = Duration::from_secs(10);
+
+    /// Holds back the guard's SIGKILL escalation for `pgid` until the returned
+    /// guard is released or dropped (or [`HELD_ESCALATION_LIMIT`] passes).
+    pub(crate) fn hold_escalation(pgid: i32) -> EscalationHold {
+        let gate: Gate = Arc::new((Mutex::new(false), Condvar::new()));
+        gates().lock().unwrap().insert(pgid, gate);
+        EscalationHold { pgid }
+    }
+
+    pub(crate) struct EscalationHold {
+        pgid: i32,
+    }
+
+    impl EscalationHold {
+        pub(crate) fn release(self) {}
+    }
+
+    impl Drop for EscalationHold {
+        fn drop(&mut self) {
+            if let Some(gate) = gates().lock().unwrap().remove(&self.pgid) {
+                *gate.0.lock().unwrap() = true;
+                gate.1.notify_all();
+            }
+        }
+    }
+
+    /// Called on the escalation thread. Returns true if an escalation hold for
+    /// `pgid` was waited on (released or timed out), so the caller skips the
+    /// normal grace sleep.
+    pub(super) fn wait_if_escalation_held(pgid: i32) -> bool {
+        let Some(gate) = gates().lock().unwrap().get(&pgid).cloned() else {
+            return false;
+        };
+        let deadline = Instant::now() + HELD_ESCALATION_LIMIT;
+        let mut released = gate.0.lock().unwrap();
+        while !*released {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            released = gate.1.wait_timeout(released, deadline - now).unwrap().0;
+        }
+        true
+    }
+
+    fn fail_dirs() -> &'static Mutex<Vec<PathBuf>> {
+        static DIRS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+        DIRS.get_or_init(Default::default)
+    }
+
+    const FAIL_AFTER_SPAWN_MARKER: &str = ".shai-test-fail-after-spawn";
+
+    /// Makes `execute_command` return an error right after spawning, once the
+    /// test creates the "go" file in `dir` (so the test can first record PIDs).
+    pub(crate) fn fail_after_spawn_when_released(dir: &Path) {
+        fail_dirs().lock().unwrap().push(dir.to_path_buf());
+    }
+
+    pub(super) async fn fail_after_spawn_if_requested(
+        dir: Option<&str>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(dir) = dir.map(Path::new) else {
+            return Ok(());
+        };
+        if !fail_dirs().lock().unwrap().iter().any(|d| d == dir) {
+            return Ok(());
+        }
+        let go = dir.join(FAIL_AFTER_SPAWN_MARKER);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !go.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err("test hook: forced error after spawn".into())
     }
 }

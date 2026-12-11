@@ -35,7 +35,8 @@ pub(crate) struct KillRecorded(pub(crate) Vec<i32>);
 impl Drop for KillRecorded {
     fn drop(&mut self) {
         for &p in &self.0 {
-            if p > 0 {
+            // `p > 1`: never signal PID 1 or the `kill(-1)` broadcast to every process.
+            if p > 1 {
                 unsafe {
                     libc::kill(-p, libc::SIGKILL);
                     libc::kill(p, libc::SIGKILL);

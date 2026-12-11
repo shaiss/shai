@@ -592,13 +592,18 @@ mod cancel_kills_group {
     async fn dropping_the_future_lets_bash_run_its_term_trap() {
         // bash must get the SIGTERM grace period, not an immediate SIGKILL,
         // so its TERM trap runs and writes the marker.
-        // The trap waits 50 ms before writing, which fits inside the 100 ms
-        // grace but not an immediate SIGKILL, so the result does not depend
-        // on scheduling.
+        //
+        // The trap waits 25 ms before writing, so an immediate SIGKILL (as
+        // `kill_on_drop` would send) lands before the marker. The guard's
+        // SIGKILL escalation is held back by the test until the marker
+        // appears, so the result does not depend on bash being scheduled
+        // within the production 100 ms grace period. The production
+        // escalation is covered by the other tests, in particular
+        // `dropping_the_future_kills_group_that_ignores_sigterm`.
         let dir = tempfile::TempDir::new().unwrap();
         let tool = BashTool::new();
         let p = BashToolParams {
-            command: "trap 'sleep 0.05; echo done > term.marker' TERM; echo $$ > leader.pid;                       sleep 60 & echo $! > sibling.pid; wait"
+            command: "trap 'sleep 0.025; echo done > term.marker' TERM; echo $$ > leader.pid; sleep 60 & echo $! > sibling.pid; wait"
                 .to_string(),
             timeout: Some(90),
             working_dir: Some(dir.path().to_string_lossy().into_owned()),
@@ -610,8 +615,8 @@ mod cancel_kills_group {
             pids = read_pids_named(dir.path(), &["leader.pid", "sibling.pid"]) => pids,
         };
         let _cleanup = KillRecorded(pids.clone());
+        let hold = crate::tools::bash::bash::test_hooks::hold_escalation(pids[0]);
         drop(fut);
-        assert_all_dead(&pids).await;
         let marker = dir.path().join("term.marker");
         let deadline = Instant::now() + Duration::from_secs(5);
         while !marker.exists() {
@@ -621,6 +626,31 @@ mod cancel_kills_group {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        hold.release();
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn error_after_spawn_kills_group() {
+        // An error on one of the `?` paths after spawn returns from
+        // `execute_command` with the guard still armed, so the group is killed.
+        let dir = tempfile::TempDir::new().unwrap();
+        crate::tools::bash::bash::test_hooks::fail_after_spawn_when_released(dir.path());
+        let tool = BashTool::new();
+        let p = params(dir.path(), GROUP_CMD);
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            r = &mut fut => panic!("command ended before its PIDs were recorded: {r:?}"),
+            pids = read_pids(dir.path()) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        std::fs::write(dir.path().join(".shai-test-fail-after-spawn"), b"").unwrap();
+        let result = fut.await;
+        assert!(
+            error_text(&result).contains("forced error after spawn"),
+            "{result:?}"
+        );
+        assert_all_dead(&pids).await;
     }
 
     #[tokio::test]
