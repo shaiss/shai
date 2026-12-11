@@ -448,6 +448,34 @@ fn line_at(text: &str, at: usize) -> &str {
     &rest[..end]
 }
 
+/// True if the line of `text` that starts at `start` and whose break (if any)
+/// is at `end` can be the first line of a key body. A base64 line of 16 or
+/// more characters, or one that ends in `=`, is. A shorter one is a word
+/// unless what comes next says otherwise: another base64 line or the closing
+/// marker; or, at the end of the text (where a key may be cut short), a
+/// digit, `+` or `/` in it, or the start of an encoded key (`MII`, `b3Bl`).
+fn is_key_line(text: &str, start: usize, end: usize) -> bool {
+    let line = text[start..end].trim_matches([' ', '\t']);
+    if !is_base64_line(line) {
+        return false;
+    }
+    let run = &line[..line.chars().take_while(|c| is_base64(*c)).count()];
+    if run.len() >= 16 || run.ends_with('=') {
+        return true;
+    }
+    match line_break_len(text, end) {
+        Some(len) => {
+            let next = line_at(text, end + len).trim_matches([' ', '\t']);
+            is_base64_line(next) || next.starts_with("-----END")
+        }
+        None => {
+            run.chars().any(|c| c.is_ascii_digit() || c == '+' || c == '/')
+                || run.starts_with("MII")
+                || run.starts_with("b3Bl")
+        }
+    }
+}
+
 /// True if what follows a private key's opening marker, from `at`, looks
 /// like the start of a key and not like code or prose that quotes the
 /// marker: base64 on the same line, or a line break followed (after blank
@@ -456,11 +484,13 @@ fn line_at(text: &str, at: usize) -> &str {
 fn starts_key_body(text: &str, at: usize) -> bool {
     let rest = window(text, at);
     let same_line = rest.trim_start_matches([' ', '\t']);
-    let first_line = line_at(same_line, 0).trim_end_matches([' ', '\t']);
-    if is_base64_line(first_line) {
-        return true;
+    let first_start = at + (rest.len() - same_line.len());
+    let first_end = first_start + line_at(same_line, 0).len();
+    if first_end > first_start {
+        // Text on the marker's own line: a key, or words that quote it.
+        return is_key_line(text, first_start, first_end);
     }
-    let mut at = at + (rest.len() - same_line.len());
+    let mut at = first_start;
     let Some(first) = line_break_len(text, at) else {
         return false;
     };
@@ -493,7 +523,7 @@ fn starts_key_body(text: &str, at: usize) -> bool {
                 None => return false,
             }
         }
-        return is_base64_line(line);
+        return is_key_line(text, at, at + line.len());
     }
     false
 }

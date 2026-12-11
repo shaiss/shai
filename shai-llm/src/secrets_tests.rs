@@ -1447,3 +1447,50 @@ fn a_key_given_to_a_client_constructor_is_kept_out_of_requests() {
     let scrubbed = replaced.secret_scrubber().scrub_text(&key);
     assert!(!scrubbed.contains(&key), "{scrubbed}");
 }
+
+#[test]
+fn a_private_key_marker_followed_by_a_word_is_left_alone() {
+    let scrubber = scrubber_with(&[]);
+    for text in [
+        // A short word on the next line, then prose.
+        format!("{}\nThisIsNotAKey\nmore prose here", pem_begin("PRIVATE KEY")),
+        // A word on the marker's own line, then prose.
+        format!(
+            "The marker is {} below\nand the rest of the message",
+            pem_begin("PRIVATE KEY")
+        ),
+        // The same inside JSON arguments.
+        format!(
+            "{{\"text\":\"{}\\nThisIsNotAKey\\nmore prose here\"}}",
+            pem_begin("PRIVATE KEY")
+        ),
+    ] {
+        assert_eq!(scrubber.scrub_text(&text), text, "{text:?}");
+    }
+    // Fail closed: what may be a key cut short is still taken.
+    for text in [
+        // A long first line.
+        format!("{}\nMIIEvQIBADANBgkqhkiG9w0BAQEF", pem_begin("PRIVATE KEY")),
+        // A short line, then another base64 line.
+        format!("{}\nShortLine\nAAAAbbbbCCCC", pem_begin("PRIVATE KEY")),
+        // A short line, then the closing marker.
+        format!(
+            "{}\nShortLine\n{}",
+            pem_begin("PRIVATE KEY"),
+            pem_end("PRIVATE KEY")
+        ),
+        // A short last line with a digit, `+` or `/`, or an encoded start.
+        format!("{}\nab3x", pem_begin("PRIVATE KEY")),
+        format!("{}\nab+x", pem_begin("PRIVATE KEY")),
+        format!("{}\nMIIEvQ", pem_begin("PRIVATE KEY")),
+        format!("{}\nb3BlbnNz", pem_begin("OPENSSH PRIVATE KEY")),
+        // A short padded line.
+        format!("{}\nabcd==", pem_begin("PRIVATE KEY")),
+    ] {
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(
+            scrubbed.starts_with("__SHAI_SECRET_"),
+            "{text:?}: {scrubbed}"
+        );
+    }
+}
