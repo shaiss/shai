@@ -1532,3 +1532,32 @@ fn a_shorter_value_where_a_longer_one_is_turned_down_is_still_replaced() {
         }
     }
 }
+
+/// The arguments of the first tool call of `message`.
+fn arguments_of(message: &ChatMessage) -> String {
+    let ChatMessage::Assistant { tool_calls, .. } = message else {
+        unreachable!()
+    };
+    tool_calls.as_ref().unwrap()[0].function.arguments.clone()
+}
+
+#[test]
+fn a_private_key_found_by_its_shape_in_arguments_is_restored_as_it_was() {
+    let block = format!(
+        "{}\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n\"quoted\"\n{}",
+        pem_begin("PRIVATE KEY"),
+        pem_end("PRIVATE KEY")
+    );
+    let arguments = serde_json::json!({ "content": block }).to_string();
+    // Raw JSON with escapes, which a parse would not read the same way.
+    for arguments in [arguments.clone(), format!("{arguments} trailing")] {
+        let scrubber = scrubber_with(&[]);
+        let mut sent = request(vec![assistant_call(&arguments)]);
+        let given = scrubber.scrub_request(&mut sent);
+        let scrubbed = arguments_of(&sent.messages[0]);
+        assert!(!scrubbed.contains("MIIEvQ"), "{scrubbed}");
+        let mut answer = response(assistant_call(&scrubbed));
+        scrubber.restore_response(&mut answer, &given);
+        assert_eq!(arguments_of(&answer.choices[0].message), arguments);
+    }
+}

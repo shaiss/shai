@@ -784,6 +784,12 @@ impl Matcher {
     }
 }
 
+/// What `text`, written between the quotes of a JSON string, stands for;
+/// `text` as it is when it is not valid there.
+fn json_unescaped(text: &str) -> String {
+    serde_json::from_str::<String>(&format!("\"{text}\"")).unwrap_or_else(|_| text.to_string())
+}
+
 /// `text` as it is written between the quotes of a JSON string.
 fn json_escaped(text: &str) -> String {
     let quoted = serde_json::to_string(text).unwrap_or_default();
@@ -834,6 +840,11 @@ struct State {
     /// Look for the known values one by one, as when they do not fit in one
     /// pattern: for tests of that case.
     one_by_one: bool,
+    /// The text being scrubbed is the JSON of tool-call arguments, where a
+    /// secret is written with JSON escapes: what is kept for a secret found
+    /// by its shape is its value with them undone, so that putting it back
+    /// (which escapes it) gives the text as it was.
+    in_json: bool,
 }
 
 impl State {
@@ -1004,7 +1015,7 @@ impl State {
                 // A secret found by its shape can hold a known one that was
                 // already replaced: it stands for the whole, with the real
                 // values in it, so that it is put back as it was.
-                let whole = self.expanded(secret.as_str());
+                let whole = self.unescaped(self.expanded(secret.as_str()));
                 let placeholder = self.placeholder(&whole, shape.name);
                 spans.push((secret.start(), secret.end(), placeholder.clone()));
                 out.push_str(&placeholder);
@@ -1017,12 +1028,22 @@ impl State {
         // Private key blocks whose end is missing, from their start to the
         // end of the text.
         if let Some(start) = first_cut_short_pem_start(&text) {
-            let whole = self.expanded(&text[start..]);
+            let whole = self.unescaped(self.expanded(&text[start..]));
             let placeholder = self.placeholder(&whole, "PEM private key (cut short)");
             self.replaced(&[(start, text.len(), placeholder.clone())]);
             text = format!("{}{placeholder}", &text[..start]);
         }
         text
+    }
+
+    /// A secret found in the text being scrubbed, as the value it stands
+    /// for: with JSON escapes undone when the text is JSON.
+    fn unescaped(&self, found: String) -> String {
+        if self.in_json {
+            json_unescaped(&found)
+        } else {
+            found
+        }
     }
 
     /// `text` with the placeholders put into the request being scrubbed
@@ -1344,9 +1365,11 @@ fn scrub_message(state: &mut State, message: &mut ChatMessage) {
             {
                 *text = scrub(text);
             }
+            state.in_json = true;
             for call in tool_calls.iter_mut().flatten() {
-                call.function.arguments = scrub(&call.function.arguments);
+                call.function.arguments = state.scrub(&call.function.arguments);
             }
+            state.in_json = false;
         }
     }
 }
