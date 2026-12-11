@@ -22,14 +22,14 @@ You review code changes. Report each problem with its file, line and a one-line 
 | Key | Required | Description |
 |-----|----------|-------------|
 | `name` | yes | Letters, digits, `-` and `_`, at most 64 characters. `main` and `sub` are reserved. |
-| `description` | yes | What the agent is for. The main agent reads it to decide when to delegate. |
-| `tools` | no | Built-in tools it may use, as a comma-separated list, `[a, b]`, or a YAML list. Omitted: every built-in tool except `task`. `[]`: no tools. |
+| `description` | yes | What the agent is for. The main agent reads it to decide when to delegate. Line breaks become spaces, control and invisible formatting characters are removed, and it is cut to 300 characters. |
+| `tools` | no | Built-in tools it may use, as a comma-separated list, `[a, b]`, or a YAML list. Omitted: every built-in tool except `task`, `task_wait` and `task_cancel`. `[]`: no tools. |
 | `model` | no | Model to run on: a [role](auth.md) name (`reviewer`, or `@reviewer`), or `<provider>/<model>`. Several values are tried in order. |
 | `thinking-level` | no | `off`, `minimal`, `low`, `medium`, `high` or `auto` (the default: nothing is sent). Sent as `reasoning_effort` on the subagent's requests. `reasoning` is accepted as another name for it. |
 
 Other keys are ignored. Multi-line values can use `>` (folded) or `|` (literal).
 
-The subagent's system prompt is shai's usual prompt (environment, git status, the project's `AGENTS.md`, memory and skills), followed by a short note that it is a subagent, followed by the body of the file.
+The subagent's system prompt is shai's usual prompt (environment, git status, the project's `AGENTS.md`, memory and skills), followed by a short note that it is a subagent, followed by the body of the file. The note names exactly the tools the subagent was given, and tells it to report "I don't have tool X" at once when the task needs a tool it lacks.
 
 ### Where files are read from
 
@@ -41,7 +41,7 @@ The subagent's system prompt is shai's usual prompt (environment, git status, th
 
 The first definition of a name wins: project, then user, then bundled. A project file can replace a bundled agent. A file that cannot be parsed is skipped with a warning, and asking for its name returns the reason.
 
-Limits: a file larger than 64 KiB is not read. A symbolic link is read only if its target is inside the same agents folder; a link that points outside is skipped. If the project's `.shai/agents` folder is itself a symbolic link, no project agents are loaded from it, and a notice says so.
+Limits: a file larger than 64 KiB is not read. A symbolic link is read only if its target is inside the same agents folder; a link that points outside is skipped. The project folder is read only if it really is `.shai/agents` under the project root (the git root, or the working directory outside a repository): if `.shai/agents` or `.shai` is a symbolic link, no project agents are loaded from it, and a notice says so.
 
 ### Project agents
 
@@ -49,7 +49,7 @@ Limits: a file larger than 64 KiB is not read. A symbolic link is read only if i
 
 Because of this:
 
-- When the agent starts, a notice is shown for each project agent it loaded, and when a project agent replaces a user or bundled agent of the same name. The notice appears in TUI and headless output. If the agent has no event channel, the notice is put in front of the first `task` result instead. Notices are not shown over the HTTP server. Text taken from a project file or its path has control characters removed and is shortened before it goes into a notice.
+- When the agent starts, a notice is shown for each project agent it loaded, and when a project agent replaces a user or bundled agent of the same name. The notice appears in TUI and headless output. If the agent has no event channel, the notice is put in front of the first `task` result instead. Notices are not shown over the HTTP server. Text taken from a project file or its path has control characters, invisible formatting characters (such as right-to-left overrides and zero-width spaces) and line separators removed, and is shortened before it goes into a notice.
 - A `model:` in a project file is ignored, with a notice. The subagent runs on the model chosen for it otherwise (the session's model). `model:` in user files and bundled agents works as described below.
 
 The user folder is the same one that holds named agent configs (`<name>.config.json`); only `.md` files are read as subagents.
@@ -63,19 +63,48 @@ The `task` tool takes:
 | `agent` | Name of the subagent (default: `task`). |
 | `task` | What to do and what to report. |
 | `context` | Background the subagent needs. It does not see the main conversation. |
+| `background` | `true` to run it in the background (default `false`). See [Background subagents](#background-subagents). |
 
 The tool description lists every available agent with its description.
 
-The call waits until the subagent is done. When the main agent calls `task` several times in one reply, those subagents run at the same time and the main agent continues once all of them have reported.
+By default the call waits until the subagent is done. When the main agent calls `task` several times in one reply, those subagents run at the same time and the main agent continues once all of them have reported.
 
 The report is the subagent's last message, prefixed with the agent name and the model it ran on, and cut to 12,000 characters. A model error, or a turn that ended on a denied tool call without a report, is returned as a tool error.
 
-Subagents cannot start subagents: they never get the `task` tool.
+Subagents cannot start subagents: they never get `task`, `task_wait` or `task_cancel`.
 
-To turn the tool off for an agent config, add it to `tools.builtin_excluded`:
+To turn the tools off for an agent config, add `task` to `tools.builtin_excluded` (this excludes `task_wait` and `task_cancel` too):
 
 ```json
 "tools": { "builtin": ["*"], "builtin_excluded": ["task"] }
+```
+
+### Background subagents
+
+With `background: true`, `task` starts the subagent and returns at once with a task id (`bg-1`, `bg-2`, ...). The main agent can keep working, start more of them, and collect their reports later. The usual pattern is to start several in the background and then wait for all of them.
+
+`task_wait` collects reports:
+
+| Parameter | Description |
+|-----------|-------------|
+| `ids` | One task id or a list of ids (at most 32). |
+| `mode` | `all` (default): wait until every task given has finished. `any`: return as soon as one has. |
+| `timeout_secs` | Seconds to wait at most. Default 600, at most 3600. |
+
+It returns every task given: each finished one with the same report and header as a blocking call, each one still running as a line saying so, and each unknown id as a line saying so. A finished report is returned once; after that its id is unknown. Tasks still running when the wait returns (any-mode, or the timeout) keep running and can be waited for again. A wait that times out does not cancel anything.
+
+`task_cancel` takes `ids` the same way and stops the tasks that are still running. A task that has already finished is left for `task_wait`.
+
+A background subagent's start and end are shown as one-line notices in the TUI and in headless output, for example `subagents: background task bg-1 started: scout on openai/gpt-4.1-mini` and `subagents: background task bg-1 (scout) finished; collect it with task_wait`.
+
+`task_wait` and `task_cancel` come with `task`. In headless mode, `--tools` with `task` keeps them and `--remove task` removes them; in an agent config, listing `task` in `tools.builtin` adds them. Without `task_wait`, `task` refuses `background: true`.
+
+### How many run at once
+
+At most 4 subagents run at the same time in one session, counting blocking and background ones. Over that, a `task` call is refused with an error that says so; it is not queued. The main agent can wait for one, cancel one, or do the work itself. An agent config can change the limit (1 to 16):
+
+```json
+"tools": { "builtin": ["*"], "task": { "max_running": 2 } }
 ```
 
 ## Model
@@ -83,7 +112,9 @@ To turn the tool off for an agent config, add it to `tools.builtin_excluded`:
 1. The `model` in the agent's file (user files and bundled agents only; ignored in project files), each value tried in order. Values are resolved like model roles: against the `providers` and `roles` of your config, with the credentials of the matching provider entry. If none of the values can be used, the call fails; it does not fall back to another model.
 2. Otherwise, the main agent's current model.
 
-The requested and resolved model are logged under the `agent::subagent` target, and the resolved `<provider>/<model>` is shown at the top of the report.
+The requested and resolved model are logged under the `agent::subagent` target. The resolved `<provider>/<model>` is shown at the top of the report and on the `Task <agent> · <provider>/<model>` line of the TUI and headless output.
+
+For the providers with a fixed official endpoint (`openai`, `anthropic`, `mistral`, `openrouter`, `orcarouter`), a pinned model whose provider entry has no API key uses the provider's standard environment variable, as the main agent does. See [model roles](auth.md) for the exact rule.
 
 ## Permissions
 
@@ -92,6 +123,7 @@ A subagent never has more permissions than the agent that started it:
 - It starts with a copy of the main agent's permission state at the time of the call: auto-approve (sudo) mode, plan mode, and whether anyone can answer prompts.
 - When the main agent is interactive, a subagent tool call that needs approval is shown as a normal permission prompt, labelled `subagent '<name>'`, and the answer goes back to the subagent.
 - In headless mode or over HTTP, a subagent is non-interactive too: tools that need approval are refused unless `--yes` was given.
+- A background subagent is always non-interactive, even when the main agent is not: nobody may be watching when it needs an answer, so a tool call that would need approval is refused, never shown as a prompt. Auto-approve (sudo) and plan mode are inherited as for a blocking call.
 - Its tools are the ones its file asks for that the main agent also has, using the same tool instances (and so the same limits, such as the bash timeouts). MCP tools are not given to subagents.
 - It cannot change its own permissions.
 
@@ -106,3 +138,5 @@ Each subagent has its own conversation, todo list, tool-call budget (`compaction
 ## Cancelling
 
 Stopping the main agent's current task also stops every subagent it is waiting for.
+
+Background subagents belong to the turn that started them. When that turn ends (the main agent stops to wait for you, completes or fails) or is stopped, the background subagents still running are cancelled, with a notice such as `subagents: cancelled 2 background tasks still running (bg-1, bg-3): the turn ended`. Reports not collected with `task_wait` by then are dropped. When the session itself goes away, its background subagents are cancelled too. Cancelling a `task_wait` call stops only the wait, but stopping the turn it belongs to stops the tasks as above.
