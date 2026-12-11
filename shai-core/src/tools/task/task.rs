@@ -359,14 +359,14 @@ pub(crate) fn subagent_prompt_template(def: &SubagentDefinition) -> String {
 
 /// A subagent's tools: new instances of the per-agent ones, and the
 /// parent's own instances of the others.
-struct SubagentToolset {
-    fresh: Vec<Box<dyn AnyTool>>,
-    shared: Vec<Arc<dyn AnyTool>>,
+pub(crate) struct SubagentToolset {
+    pub(crate) fresh: Vec<Box<dyn AnyTool>>,
+    pub(crate) shared: Vec<Arc<dyn AnyTool>>,
 }
 
 /// The tools a subagent gets: those it asks for (or the default set) that
 /// the parent has too.
-fn subagent_tools(
+pub(crate) fn subagent_tools(
     def: &SubagentDefinition,
     link: &ParentLink,
     todo_storage: &Arc<TodoStorage>,
@@ -379,7 +379,14 @@ fn subagent_tools(
 
     let mut fresh: Vec<Box<dyn AnyTool>> = Vec::new();
     let mut shared: Vec<Arc<dyn AnyTool>> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for name in wanted {
+        let name = runtime_tool_name(name);
+        // Each tool once: a repeated name would offer the model two
+        // identical tools (and two identical schemas in structured output).
+        if !seen.insert(name) {
+            continue;
+        }
         if name == TASK_TOOL_NAME || !parent_has.contains(name) {
             tracing::debug!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), tool = %name, "tool not given: the parent agent does not have it");
             continue;
@@ -399,6 +406,15 @@ fn subagent_tools(
         }
     }
     SubagentToolset { fresh, shared }
+}
+
+/// The name a tool registers under, for a name a definition may ask for.
+/// They match except for `skills`, whose tool is called `skill`.
+fn runtime_tool_name(name: &str) -> &str {
+    match name {
+        "skills" => "skill",
+        other => other,
+    }
 }
 
 /// Terminates the subagent if the `task` call is dropped before it ends

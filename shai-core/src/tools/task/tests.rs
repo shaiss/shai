@@ -884,3 +884,103 @@ async fn without_an_event_channel_notices_go_in_front_of_the_first_result() {
     );
     assert!(!second.contains("subagents:"), "{second}");
 }
+
+// ---- review follow-ups, round 4 ----
+
+/// Tool names a subagent gets from `subagent_tools`, in order.
+fn toolset_names(def: &SubagentDefinition, link: &task::ParentLink) -> Vec<String> {
+    let toolset = task::subagent_tools(def, link, &Arc::new(TodoStorage::new()));
+    toolset
+        .fresh
+        .iter()
+        .map(|t| t.name())
+        .chain(toolset.shared.iter().map(|t| t.name()))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_skills_selector_gives_the_skill_tool() {
+    let script = Script::new(vec![]);
+    let parent = Parent::new(
+        &script,
+        vec![],
+        no_models(),
+        &["read", "skills"],
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    let link = parent.task_tool().link().unwrap();
+    // Asked for by name.
+    let names = toolset_names(&def("s", "tools: [skills]\n", "x"), &link);
+    assert_eq!(names, vec!["skill"]);
+    // In the default set.
+    let mut names = toolset_names(&def("d", "", "x"), &link);
+    names.sort();
+    assert_eq!(names, vec!["read", "skill"]);
+}
+
+#[tokio::test]
+async fn a_repeated_tool_is_given_once() {
+    let script = Script::new(vec![text("ok")]);
+    let parent = Parent::new(
+        &script,
+        vec![def("dup", "tools: [read, read, ls, read]\n", "x")],
+        no_models(),
+        &["read", "ls"],
+        ClaimManager::new(),
+    );
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "dup", "task": "t"}))
+            .await,
+    );
+    let mut offered = script.served()[0].tools.clone();
+    offered.sort();
+    assert_eq!(offered, vec!["ls", "read"]);
+
+    // Structured output builds one `oneOf` entry per tool: no duplicates.
+    let link = parent.task_tool().link().unwrap();
+    let toolset = task::subagent_tools(
+        &def("dup", "tools: [read, read]\n", "x"),
+        &link,
+        &Arc::new(TodoStorage::new()),
+    );
+    let tools: crate::tools::types::AnyToolBox = toolset
+        .fresh
+        .into_iter()
+        .map(Arc::from)
+        .chain(toolset.shared)
+        .collect();
+    let toolbox = crate::tools::types::IntoToolBox::into_toolbox(tools);
+    use shai_llm::tool::StructuredOutputBuilder;
+    let request = openai_dive::v1::resources::chat::ChatCompletionParametersBuilder::default()
+        .model("m")
+        .messages(Vec::<ChatMessage>::new())
+        .with_structured_output(&toolbox)
+        .build()
+        .unwrap();
+    let request = serde_json::to_value(&request).unwrap();
+    let one_of = find_key(&request, "oneOf").expect("no oneOf in the schema");
+    let entries = one_of.as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{one_of}");
+    let mut unique: Vec<String> = entries.iter().map(|e| e.to_string()).collect();
+    unique.dedup();
+    assert_eq!(unique.len(), entries.len());
+
+    // A single tool and an empty list are unchanged.
+    assert_eq!(
+        toolset_names(&def("one", "tools: [read]\n", "x"), &link),
+        vec!["read"]
+    );
+    assert!(toolset_names(&def("none", "tools: []\n", "x"), &link).is_empty());
+}
+
+fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get(key)
+            .or_else(|| map.values().find_map(|v| find_key(v, key))),
+        serde_json::Value::Array(items) => items.iter().find_map(|v| find_key(v, key)),
+        _ => None,
+    }
+}
