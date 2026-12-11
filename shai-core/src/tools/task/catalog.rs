@@ -608,13 +608,10 @@ mod tests {
         std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(catalog.notices().is_empty(), "{:?}", catalog.notices());
     }
-}
 
-#[cfg(test)]
-mod review_tests {
-    use super::*;
+    // ---- project notices, shadowing, limits ----
 
-    fn write(dir: &Path, file: &str, name: &str, extra: &str) {
+    fn write_with(dir: &Path, file: &str, name: &str, extra: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
             dir.join(file),
@@ -628,9 +625,9 @@ mod review_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let project = tmp.path().join("project");
         let user = tmp.path().join("user");
-        write(&project, "scout.md", "scout", "");
-        write(&project, "mine.md", "mine", "");
-        write(&user, "mine.md", "mine", "");
+        write_with(&project, "scout.md", "scout", "");
+        write_with(&project, "mine.md", "mine", "");
+        write_with(&user, "mine.md", "mine", "");
         let catalog =
             SubagentCatalog::discover_in(Some(&project), Some(&user), crate::tools::TOOL_NAMES);
         let notices = catalog.notices();
@@ -659,7 +656,7 @@ mod review_tests {
     #[test]
     fn user_and_bundled_agents_raise_no_notice() {
         let tmp = tempfile::TempDir::new().unwrap();
-        write(tmp.path(), "reviewer.md", "reviewer", "model: fast\n");
+        write_with(tmp.path(), "reviewer.md", "reviewer", "model: fast\n");
         let catalog =
             SubagentCatalog::discover_in(None, Some(tmp.path()), crate::tools::TOOL_NAMES);
         assert!(catalog.notices().is_empty(), "{:?}", catalog.notices());
@@ -669,7 +666,7 @@ mod review_tests {
     #[test]
     fn a_project_model_is_ignored_with_a_notice() {
         let tmp = tempfile::TempDir::new().unwrap();
-        write(
+        write_with(
             tmp.path(),
             "helper.md",
             "helper",
@@ -693,7 +690,7 @@ mod review_tests {
         let mut content = "---\nname: big\ndescription: big\n---\n".to_string();
         content.push_str(&"x".repeat(MAX_AGENT_FILE_BYTES as usize));
         std::fs::write(tmp.path().join("big.md"), content).unwrap();
-        write(tmp.path(), "small.md", "small", "");
+        write_with(tmp.path(), "small.md", "small", "");
         let catalog =
             SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
         assert!(catalog.get("big").is_none());
@@ -708,8 +705,8 @@ mod review_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let agents = tmp.path().join("agents");
         let outside = tmp.path().join("outside");
-        write(&outside, "leak.md", "leak", "");
-        write(&agents, "real.md", "real", "");
+        write_with(&outside, "leak.md", "leak", "");
+        write_with(&agents, "real.md", "real", "");
         std::os::unix::fs::symlink(outside.join("leak.md"), agents.join("leak.md")).unwrap();
         std::os::unix::fs::symlink(agents.join("real.md"), agents.join("alias.md")).unwrap();
         let catalog = SubagentCatalog::discover_in(Some(&agents), None, crate::tools::TOOL_NAMES);
@@ -720,11 +717,8 @@ mod review_tests {
         assert!(catalog.get("real").is_some());
         assert!(catalog.problem_for("alias").is_none());
     }
-}
 
-#[cfg(test)]
-mod notice_safety_tests {
-    use super::*;
+    // ---- notice safety ----
 
     fn assert_clean(notices: &[String]) {
         assert!(!notices.is_empty());
@@ -845,12 +839,10 @@ mod notice_safety_tests {
         let problem = catalog.problem_for("bad").unwrap();
         assert!(!problem.chars().any(char::is_control), "{problem:?}");
     }
-}
 
-#[cfg(all(test, unix))]
-mod symlink_dir_tests {
-    use super::*;
+    // ---- linked project folder ----
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_project_agents_folder_is_refused_with_a_notice() {
         let tmp = tempfile::TempDir::new().unwrap();
