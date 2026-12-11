@@ -335,7 +335,11 @@ mod tests {
                 Some("# SPDX-License-Identifier: Apache-2.0"),
                 "{file}"
             );
-            assert_eq!(lines.next(), Some("# SPDX-FileCopyrightText: OVH SAS"), "{file}");
+            assert_eq!(
+                lines.next(),
+                Some("# SPDX-FileCopyrightText: OVH SAS"),
+                "{file}"
+            );
         }
     }
 
