@@ -315,6 +315,13 @@ impl AgentBuilder {
         builder.fs_operation_log = fs_log;
         builder.mcp_status = mcp_status;
         builder.redaction_secrets = agent_redaction_secrets(&config, &resolved_env);
+        // Values from the agent file need not be in the environment: keep
+        // them out of provider requests as well.
+        for (name, value) in &builder.redaction_secrets {
+            if shai_llm::secrets::is_secret_env_name(name) || name == "MCP_ACCESS_TOKEN" {
+                shai_llm::secrets::global().remember(value);
+            }
+        }
         Ok(builder
             .tools(tools)
             .set_todo_storage(todo_storage)

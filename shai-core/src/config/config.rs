@@ -2,6 +2,7 @@ use super::advisor::AdvisorConfig;
 use super::lenient::Lenient;
 use super::prewalk::PrewalkConfig;
 use super::roles::RolesConfig;
+use super::secrets::SecretsConfig;
 use crate::tools::mcp::McpConfig;
 use json_comments::StripComments;
 use reqwest::Url;
@@ -60,6 +61,8 @@ pub struct ShaiConfig {
     pub prewalk: Lenient<PrewalkConfig>,
     /// Second model that reviews the agent's work, see [`crate::config::advisor`].
     pub advisor: Lenient<AdvisorConfig>,
+    /// Keeping secrets out of provider requests, see [`crate::config::secrets`].
+    pub secrets: Lenient<SecretsConfig>,
 }
 
 // Reading and writing are spelled out instead of derived for the sake of the
@@ -79,6 +82,7 @@ impl Serialize for ShaiConfig {
         self.roles.section().write("roles", &mut map)?;
         self.prewalk.section().write("prewalk", &mut map)?;
         self.advisor.section().write("advisor", &mut map)?;
+        self.secrets.section().write("secrets", &mut map)?;
         map.end()
     }
 }
@@ -114,6 +118,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                 let mut roles = RolesConfig::default();
                 let mut prewalk = Lenient::unset();
                 let mut advisor = Lenient::unset();
+                let mut secrets = Lenient::unset();
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -126,6 +131,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                         "roles" => roles.section_mut().push(map.next_value()?),
                         "prewalk" => prewalk.section_mut().push(map.next_value()?),
                         "advisor" => advisor.section_mut().push(map.next_value()?),
+                        "secrets" => secrets.section_mut().push(map.next_value()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -140,6 +146,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                     roles,
                     prewalk,
                     advisor,
+                    secrets,
                 })
             }
         }
@@ -159,11 +166,13 @@ impl ShaiConfig {
     ///
     /// Sections that send a session's data to additional models are opt-in,
     /// and only the user's own file may opt in: they are dropped here.
-    fn from_pulled_json(config_json: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) fn from_pulled_json(config_json: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let mut config: ShaiConfig = serde_json::from_str(config_json)?;
         config.roles = RolesConfig::default();
         config.prewalk = Lenient::unset();
         config.advisor = Lenient::unset();
+        // Scrubbing can only be turned off by the user's own file.
+        config.secrets = Lenient::unset();
         Ok(config)
     }
 
@@ -323,6 +332,7 @@ impl ShaiConfig {
     /// (e.g. an `OLLAMA_API_KEY`) behind for the env fallback to pick up.
     /// Variables the user exported themselves are left as they were.
     pub fn set_env_vars(&self) {
+        self.apply_secret_scrubbing();
         super::user_env::capture_user_env();
         let mut applied = APPLIED_ENV_VARS
             .lock()
@@ -340,6 +350,23 @@ impl ShaiConfig {
             set("SHAI_MODEL", &provider_config.model);
             // Set provider-specific environment variable
             set("SHAI_PROVIDER", &provider_config.provider);
+        }
+    }
+
+    /// Apply the `secrets` section to the process-wide scrubber, and have it
+    /// know the credentials of the configured MCP servers.
+    ///
+    /// Called by [`Self::set_env_vars`]: the config whose provider the
+    /// process exports is the one whose setting applies.
+    pub fn apply_secret_scrubbing(&self) {
+        let scrubber = shai_llm::secrets::global();
+        scrubber.set_enabled(super::secrets::scrub_enabled(&self.secrets));
+        for mcp in self.mcp_configs.values() {
+            for (name, value) in crate::advisor::mcp_settings(mcp) {
+                if name == "MCP_ACCESS_TOKEN" {
+                    scrubber.remember(&value);
+                }
+            }
         }
     }
 
@@ -477,6 +504,7 @@ impl Default for ShaiConfig {
             roles: RolesConfig::default(),
             prewalk: Lenient::unset(),
             advisor: Lenient::unset(),
+            secrets: Lenient::unset(),
         }
     }
 }
@@ -613,6 +641,7 @@ mod tests {
             roles: RolesConfig::default(),
             prewalk: Lenient::unset(),
             advisor: Lenient::unset(),
+            secrets: Lenient::unset(),
         };
         config.add_provider(
             provider.to_string(),

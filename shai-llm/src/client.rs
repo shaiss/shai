@@ -8,6 +8,7 @@ use super::providers::{
     openai::OpenAIProvider, openai_compatible::OpenAICompatibleProvider,
     openrouter::OpenRouterProvider, orcarouter::OrcaRouterProvider, ovhcloud::OvhCloudProvider,
 };
+use super::secrets::SecretScrubber;
 use openai_dive::v1::resources::chat::ChatCompletionParametersBuilder;
 use openai_dive::v1::resources::{
     chat::{ChatCompletionParameters, ChatCompletionResponse, ChatMessage, ChatMessageContent},
@@ -23,6 +24,8 @@ static THINK_REGEX: LazyLock<Regex> =
 #[derive(Debug)]
 pub struct LlmClient {
     provider: Box<dyn LlmProvider>,
+    /// Keeps secrets out of requests; `None` for [`crate::secrets::global`].
+    scrubber: Option<std::sync::Arc<SecretScrubber>>,
 }
 
 /// Provider Factory related method
@@ -32,6 +35,7 @@ impl LlmClient {
     pub fn from_env_openai() -> Option<Self> {
         OpenAIProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: None,
         })
     }
 
@@ -40,6 +44,7 @@ impl LlmClient {
     pub fn from_env_anthropic() -> Option<Self> {
         AnthropicProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: None,
         })
     }
 
@@ -48,6 +53,7 @@ impl LlmClient {
     pub fn from_env_ollama() -> Option<Self> {
         OllamaProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: None,
         })
     }
 
@@ -56,6 +62,7 @@ impl LlmClient {
     pub fn from_env_openrouter() -> Option<Self> {
         OpenRouterProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: None,
         })
     }
 
@@ -64,6 +71,7 @@ impl LlmClient {
     pub fn from_env_orcarouter() -> Option<Self> {
         OrcaRouterProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: None,
         })
     }
 
@@ -72,6 +80,7 @@ impl LlmClient {
     pub fn from_env_openai_compatible() -> Option<Self> {
         OpenAICompatibleProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: None,
         })
     }
 
@@ -80,6 +89,7 @@ impl LlmClient {
     pub fn from_env_ovhcloud() -> Option<Self> {
         OvhCloudProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: None,
         })
     }
 
@@ -88,48 +98,56 @@ impl LlmClient {
     pub fn from_env_mistral() -> Option<Self> {
         MistralProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
+            scrubber: None,
         })
     }
 
     pub fn openai(api_key: String) -> Self {
         Self {
             provider: Box::new(OpenAIProvider::new(api_key)),
+            scrubber: None,
         }
     }
 
     pub fn compatible(api_key: String, base_url: String) -> Self {
         Self {
             provider: Box::new(OpenAICompatibleProvider::new(api_key, base_url)),
+            scrubber: None,
         }
     }
 
     pub fn openrouter(api_key: String) -> Self {
         Self {
             provider: Box::new(OpenRouterProvider::new(api_key)),
+            scrubber: None,
         }
     }
 
     pub fn orcarouter(api_key: String) -> Self {
         Self {
             provider: Box::new(OrcaRouterProvider::new(api_key)),
+            scrubber: None,
         }
     }
 
     pub fn ovhcloud(api_key: String, base_url: Option<String>) -> Self {
         Self {
             provider: Box::new(OvhCloudProvider::new(api_key, base_url)),
+            scrubber: None,
         }
     }
 
     pub fn anthropic(api_key: String) -> Self {
         Self {
             provider: Box::new(AnthropicProvider::new(api_key)),
+            scrubber: None,
         }
     }
 
     pub fn ollama(base_url: String) -> Self {
         Self {
             provider: Box::new(OllamaProvider::new(Some(base_url))),
+            scrubber: None,
         }
     }
 
@@ -137,12 +155,14 @@ impl LlmClient {
     pub fn ollama_with_key(base_url: String, api_key: Option<String>) -> Self {
         Self {
             provider: Box::new(OllamaProvider::with_api_key(Some(base_url), api_key)),
+            scrubber: None,
         }
     }
 
     pub fn mistral(api_key: String) -> Self {
         Self {
             provider: Box::new(MistralProvider::new(api_key)),
+            scrubber: None,
         }
     }
 
@@ -151,7 +171,25 @@ impl LlmClient {
     /// For providers that live outside this crate, and for tests that script
     /// a provider in-process instead of talking to a server.
     pub fn from_provider(provider: Box<dyn LlmProvider>) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            scrubber: None,
+        }
+    }
+
+    /// Use `scrubber` instead of [`crate::secrets::global`] to keep secrets
+    /// out of this client's requests.
+    pub fn with_secret_scrubber(mut self, scrubber: std::sync::Arc<SecretScrubber>) -> Self {
+        self.scrubber = Some(scrubber);
+        self
+    }
+
+    /// The scrubber this client's requests go through.
+    pub fn secret_scrubber(&self) -> &SecretScrubber {
+        match &self.scrubber {
+            Some(scrubber) => scrubber,
+            None => crate::secrets::global(),
+        }
     }
 
     /// Get all available LLM clients from environment variables
@@ -431,6 +469,11 @@ impl ProviderSettings {
     }
 
     fn into_client(self) -> LlmClient {
+        // A key from the config need not be in the environment: make sure
+        // it is still kept out of what the client sends.
+        if let Some(key) = self.api_key() {
+            crate::secrets::global().remember(key);
+        }
         match self {
             Self::OpenAi { api_key } => LlmClient::openai(api_key),
             Self::Anthropic { api_key } => LlmClient::anthropic(api_key),
@@ -442,6 +485,20 @@ impl ProviderSettings {
             Self::OpenAiCompatible { api_key, base_url } => {
                 LlmClient::compatible(api_key, base_url)
             }
+        }
+    }
+
+    /// The credential of these settings, if they carry one.
+    fn api_key(&self) -> Option<&str> {
+        match self {
+            Self::OpenAi { api_key }
+            | Self::Anthropic { api_key }
+            | Self::Mistral { api_key }
+            | Self::OvhCloud { api_key, .. }
+            | Self::OpenRouter { api_key }
+            | Self::OrcaRouter { api_key }
+            | Self::OpenAiCompatible { api_key, .. } => Some(api_key),
+            Self::Ollama { api_key, .. } => api_key.as_deref(),
         }
     }
 
@@ -623,14 +680,20 @@ impl LlmClient {
         &self,
         request: ChatCompletionParameters,
     ) -> Result<ChatCompletionResponse, LlmError> {
-        let request = request.fix_mistral_alternating();
+        let mut request = request.fix_mistral_alternating();
+        let scrubber = self.secret_scrubber();
+        scrubber.scrub_request(&mut request);
 
         let max_retries = Self::max_retries_from_env();
         let mut last_error: Option<LlmError> = None;
 
         for attempt in 0..=max_retries {
             match self.provider.chat(request.clone()).await {
-                Ok(response) => return Ok(response.extract_think_content()),
+                Ok(response) => {
+                    let mut response = response.extract_think_content();
+                    scrubber.restore_response(&mut response);
+                    return Ok(response);
+                }
                 Err(error) => {
                     crate::logging::log_llm_error(&request, &error, self.provider_name());
 
@@ -661,7 +724,10 @@ impl LlmClient {
         &self,
         request: ChatCompletionParameters,
     ) -> Result<LlmStream, LlmError> {
-        let request = request.fix_mistral_alternating();
+        // Streamed answers are passed on as they come: placeholders the model
+        // repeats in them are not put back.
+        let mut request = request.fix_mistral_alternating();
+        self.secret_scrubber().scrub_request(&mut request);
 
         let max_retries = Self::max_retries_from_env();
         let mut last_error: Option<LlmError> = None;
