@@ -306,18 +306,54 @@ pub fn validate_name(name: &str) -> Result<(), String> {
 
 /// The `name` a file declares, when it can be read even though the file as
 /// a whole may not parse (best effort, for explaining a failure).
+///
+/// When another entry makes the frontmatter unreadable, the top-level
+/// `name:` lines are looked at on their own: exactly one with a valid name
+/// gives it; none, several or an invalid one give `None`.
 pub(crate) fn declared_name(content: &str) -> Option<String> {
-    let (entries, _) = split_frontmatter(content).ok()?;
-    let name = entries
-        .into_iter()
-        .find(|(key, _)| key == "name")?
-        .1
-        .scalar("name")
-        .ok()?
-        .trim()
-        .to_string();
+    let name = match split_frontmatter(content) {
+        Ok((entries, _)) => entries
+            .into_iter()
+            .find(|(key, _)| key == "name")?
+            .1
+            .scalar("name")
+            .ok()?
+            .trim()
+            .to_string(),
+        Err(_) => lone_name_line(content)?,
+    };
     validate_name(&name).ok()?;
     Some(name)
+}
+
+/// The value of the only unindented `name:` line in the frontmatter (up to
+/// its closing `---`, or the end of the file if it is not closed).
+fn lone_name_line(content: &str) -> Option<String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut lines = content.lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut found: Option<String> = None;
+    for line in lines {
+        if line.trim_end() == "---" {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() != "name" {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(unquote(value.trim()).trim().to_string());
+    }
+    found
 }
 
 /// Parse a subagent file.
@@ -361,8 +397,15 @@ pub fn parse_definition(
                     .collect();
                 // Values that are all unusable (`["@"]`) must not read as
                 // "no model pinned" and silently run on the parent's model.
+                // A project file never picks the model (the catalog drops
+                // it, with a notice): keep the raw values for that notice
+                // rather than reject the whole agent.
                 if !raw.is_empty() && model.is_empty() {
-                    return Err("'model' has no usable value".to_string());
+                    if matches!(source, SubagentSource::Project(_)) {
+                        model = raw;
+                    } else {
+                        return Err("'model' has no usable value".to_string());
+                    }
                 }
             }
             "thinking-level" | "thinking_level" | "reasoning" => {
@@ -513,16 +556,104 @@ mod tests {
         }
     }
 
+    /// Everything traced while `f` runs, as plain text.
+    fn traced(f: impl FnOnce()) -> String {
+        use std::io::Write;
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
     #[test]
     fn an_unknown_key_with_escapes_still_parses_and_is_traced_clean() {
         let key = "x\x1b[2Kevil\u{202E}";
-        let def = parse(&format!(
-            "---\nname: a\ndescription: d\n{key}: 1\n---\nBody"
-        ))
+        let mut def = None;
+        let log = traced(|| {
+            def = Some(
+                parse(&format!(
+                    "---\nname: a\ndescription: d\n{key}: 1\n---\nBody"
+                ))
+                .unwrap(),
+            );
+        });
+        assert_eq!(def.unwrap().name, "a");
+        // The emitted trace shows the key cleaned, never raw.
+        assert!(
+            log.contains("ignoring unsupported subagent setting"),
+            "{log}"
+        );
+        assert!(log.contains("x[2Kevil"), "{log}");
+        assert!(!log.contains('\x1b'), "{log:?}");
+        assert!(!log.contains('\u{202E}'), "{log:?}");
+    }
+
+    #[test]
+    fn the_declared_name_survives_a_malformed_later_field() {
+        assert_eq!(
+            declared_name("---\nname: scout\ntools: [read\ndescription: d\n---\nBody"),
+            Some("scout".to_string())
+        );
+        assert_eq!(
+            declared_name("---\nname: \"helper\"\n  bad indent\n---\nBody"),
+            Some("helper".to_string())
+        );
+        // Not closed: the lines up to the end are looked at.
+        assert_eq!(
+            declared_name("---\nname: scout\ntools: [read\n"),
+            Some("scout".to_string())
+        );
+        // Ambiguous, invalid, indented or absent: no name.
+        assert_eq!(
+            declared_name("---\nname: a\nname: b\ntools: [x\n---\nB"),
+            None
+        );
+        assert_eq!(declared_name("---\nname: a b\ntools: [x\n---\nB"), None);
+        assert_eq!(
+            declared_name("---\ndescription: |\n  name: x\ntools: [x\n---\nB"),
+            None
+        );
+        assert_eq!(declared_name("---\ntools: [x\n---\nname: y\n"), None);
+        assert_eq!(declared_name("no frontmatter\nname: y\n"), None);
+    }
+
+    #[test]
+    fn an_unusable_model_in_a_project_file_does_not_reject_it() {
+        let project = SubagentSource::Project(std::path::PathBuf::from("/p/a.md"));
+        let def = parse_definition(
+            "---\nname: a\ndescription: d\nmodel: \"@\"\n---\nBody",
+            project,
+            TOOLS,
+        )
         .unwrap();
-        assert_eq!(def.name, "a");
-        // The trace shows the key through notice_safe.
-        assert_eq!(super::super::catalog::notice_safe(key), "x[2Kevil");
+        // Kept raw so the catalog can say it ignored it.
+        assert_eq!(def.model, vec!["@"]);
+        // A user file is still rejected: it would run on the parent's model.
+        let user = SubagentSource::User(std::path::PathBuf::from("/u/a.md"));
+        assert!(parse_definition(
+            "---\nname: a\ndescription: d\nmodel: \"@\"\n---\nBody",
+            user,
+            TOOLS,
+        )
+        .unwrap_err()
+        .contains("no usable value"));
     }
 
     #[test]

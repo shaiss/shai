@@ -104,20 +104,46 @@ pub(crate) fn notice_safe_bounded(text: &str, max: usize) -> String {
     }
 }
 
-/// Characters that break a line or reorder or hide displayed text without
-/// being control characters: U+061C (Arabic letter mark), U+200B..U+200F
-/// (zero-width and directional marks), U+2028/U+2029 (line and paragraph
-/// separators), U+202A..U+202E (bidi embeddings and overrides),
-/// U+2060..U+206F (word joiner, invisible operators, bidi isolates) and
-/// U+FEFF (zero-width no-break space).
-fn is_spoofing_char(c: char) -> bool {
+/// Characters that break a line or reorder, hide or fake displayed text
+/// without being control characters: every format character (Unicode
+/// category Cf: soft hyphen, Arabic and Syriac marks, the Mongolian vowel
+/// separator, zero-width and directional marks, bidi embeddings, overrides
+/// and isolates, invisible operators, the byte order mark, interlinear
+/// annotation marks, the tag characters and the other Cf ranges), the whole
+/// tag block U+E0000..U+E007F, the line and paragraph separators
+/// U+2028/U+2029, and the Hangul fillers, which display as blank space.
+pub(crate) fn is_spoofing_char(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}'
+        // Cf (Unicode 16).
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
             | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            // The whole tag block (Cf and unassigned).
+            | '\u{E0000}'..='\u{E007F}'
+            // Line and paragraph separators (Zl, Zp).
+            | '\u{2028}'..='\u{2029}'
+            // Hangul fillers (Lo, displayed blank).
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{3164}'
+            | '\u{FFA0}'
     )
 }
 
@@ -128,16 +154,41 @@ pub const DEFAULT_AGENT: &str = "task";
 #[derive(Debug, Clone, Default)]
 pub struct SubagentCatalog {
     agents: Vec<SubagentDefinition>,
-    /// Files that could not be used, with the reason. Keyed by the file
-    /// name and by the declared agent name when it could be read, so that a
-    /// spawn by either name can say why. The number is the tier of the file
-    /// (see [`tier`]).
-    problems: Vec<(Option<String>, String, u8)>,
+    /// Files that could not be used, with the reason.
+    problems: Vec<Problem>,
+    /// Discovery position of each agent kept, by name (see [`Problem::order`]).
+    kept_order: Vec<(String, usize)>,
+    /// Files seen so far, in discovery order.
+    loaded: usize,
     /// One line per project agent that is in use, and per project `model:`
     /// that was ignored. Shown to the user when the session starts.
     notices: Vec<String>,
     /// Tier of the files being loaded, for [`Self::problems`].
     loading_tier: u8,
+}
+
+/// A file that could not be used.
+#[derive(Debug, Clone)]
+struct Problem {
+    /// The file name without `.md`.
+    stem: Option<String>,
+    /// The `name` the file declares, when it can be read.
+    declared: Option<String>,
+    /// Why it was skipped (clean and bounded).
+    reason: String,
+    /// Tier of the file (see [`tier`]).
+    tier: u8,
+    /// Position of the file in discovery order: within a tier, the first
+    /// file for a name wins.
+    order: usize,
+}
+
+impl Problem {
+    /// The agent the file was meant to define: the declared name when it
+    /// could be read, else the file name.
+    fn agent(&self) -> Option<&str> {
+        self.declared.as_deref().or(self.stem.as_deref())
+    }
 }
 
 /// Priority of a source: 0 project, 1 user, 2 bundled (lower wins).
@@ -309,6 +360,8 @@ impl SubagentCatalog {
         fallback_name: Option<&str>,
         declared_name: Option<&str>,
     ) {
+        let order = self.loaded;
+        self.loaded += 1;
         match parsed {
             Ok(mut def) => {
                 let project = matches!(def.source, SubagentSource::Project(_));
@@ -351,19 +404,20 @@ impl SubagentCatalog {
                         ));
                     }
                 }
+                self.kept_order.push((def.name.clone(), order));
                 self.agents.push(def);
             }
             Err(reason) => {
                 tracing::warn!(target: "agent::subagent", file = %notice_safe(origin), "skipping subagent file: {}", notice_safe(&reason));
                 let reason =
                     notice_safe_bounded(&format!("{origin}: {reason}"), 3 * MAX_NOTICE_VALUE_CHARS);
-                let tier = self.loading_tier;
-                self.problems
-                    .push((fallback_name.map(str::to_string), reason.clone(), tier));
-                if declared_name.is_some() && declared_name != fallback_name {
-                    self.problems
-                        .push((declared_name.map(str::to_string), reason, tier));
-                }
+                self.problems.push(Problem {
+                    stem: fallback_name.map(str::to_string),
+                    declared: declared_name.map(str::to_string),
+                    reason,
+                    tier: self.loading_tier,
+                    order,
+                });
             }
         }
     }
@@ -379,21 +433,34 @@ impl SubagentCatalog {
     }
 
     /// Why a file meant to define `name` could not be used, if one failed.
+    /// A file is found by its file name or by the name it declares.
     pub fn problem_for(&self, name: &str) -> Option<&str> {
         self.problems
             .iter()
-            .find(|(n, _, _)| n.as_deref() == Some(name))
-            .map(|(_, reason, _)| reason.as_str())
+            .find(|p| p.stem.as_deref() == Some(name) || p.declared.as_deref() == Some(name))
+            .map(|p| p.reason.as_str())
     }
 
     /// Why a file for `def`'s name was skipped, when that file would have
     /// been used instead of `def` (same or higher priority).
+    /// A file counts for the agent it was meant to define: the name it
+    /// declares when that could be read, its file name otherwise. Within a
+    /// tier, only a file discovered before `def`'s would have won.
     pub fn skipped_before(&self, def: &SubagentDefinition) -> Option<&str> {
         let used = tier(&def.source);
+        let used_order = self
+            .kept_order
+            .iter()
+            .find(|(n, _)| *n == def.name)
+            .map(|(_, o)| *o)
+            .unwrap_or(usize::MAX);
         self.problems
             .iter()
-            .find(|(n, _, t)| n.as_deref() == Some(def.name.as_str()) && *t <= used)
-            .map(|(_, reason, _)| reason.as_str())
+            .find(|p| {
+                p.agent() == Some(def.name.as_str())
+                    && (p.tier < used || (p.tier == used && p.order < used_order))
+            })
+            .map(|p| p.reason.as_str())
     }
 
     /// Names of all usable agents.
@@ -754,6 +821,49 @@ mod tests {
     }
 
     #[test]
+    fn notice_safe_strips_every_format_character_and_blank_fillers() {
+        let hidden = [
+            '\u{00AD}',
+            '\u{0600}',
+            '\u{0605}',
+            '\u{06DD}',
+            '\u{070F}',
+            '\u{0890}',
+            '\u{08E2}',
+            '\u{180E}',
+            '\u{2064}',
+            '\u{FFF9}',
+            '\u{FFFB}',
+            '\u{110BD}',
+            '\u{13430}',
+            '\u{1BCA0}',
+            '\u{1D173}',
+            '\u{E0000}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E007F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{FFA0}',
+        ];
+        for c in hidden {
+            assert_eq!(notice_safe(&format!("a{c}b")), "ab", "{:?}", c);
+        }
+        // Tag characters spelling hidden text vanish entirely.
+        let tagged: String = "evil"
+            .chars()
+            .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+            .collect();
+        assert_eq!(notice_safe(&format!("ok{tagged}")), "ok");
+        // Neighbours of the stripped ranges are kept.
+        assert_eq!(
+            notice_safe("\u{00AC}\u{00AE}\u{2065}\u{1161}"),
+            "\u{00AC}\u{00AE}\u{2065}\u{1161}"
+        );
+    }
+
+    #[test]
     fn project_model_and_path_notices_drop_bidi_and_separators() {
         let bad = ['\u{2028}', '\u{2029}', '\u{202E}', '\u{2066}'];
         for c in bad {
@@ -869,5 +979,88 @@ mod tests {
         // The same link as the user folder is still read.
         let catalog = SubagentCatalog::discover_in(None, Some(&project), crate::tools::TOOL_NAMES);
         assert!(catalog.get("evil").is_some());
+    }
+
+    #[test]
+    fn override_diagnostics_use_the_declared_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        let user = tmp.path().join("user");
+        // `scout.md` declares `reviewer` and is broken: repairing it adds
+        // `reviewer`, it does not replace the bundled `scout`.
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("scout.md"), "---\nname: reviewer\n---\nBody").unwrap();
+        write(&user, "r.md", "reviewer", "user reviewer");
+        let catalog = SubagentCatalog::discover_in(Some(&project), Some(&user), TOOLS);
+        let scout = catalog.get("scout").unwrap();
+        assert_eq!(catalog.skipped_before(scout), None);
+        let reviewer = catalog.get("reviewer").unwrap();
+        assert!(catalog
+            .skipped_before(reviewer)
+            .unwrap()
+            .contains("'description' is required"));
+        // Both names still find the problem directly.
+        assert!(catalog.problem_for("scout").is_some());
+        assert!(catalog.problem_for("reviewer").is_some());
+    }
+
+    #[test]
+    fn a_skipped_override_follows_file_order_within_a_tier() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // `a.md` provides `helper`; a broken later `z.md` would not have won.
+        let later = tmp.path().join("later");
+        write(&later, "a.md", "helper", "first");
+        std::fs::write(later.join("z.md"), "---\nname: helper\n---\nBody").unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(&later), None, TOOLS);
+        let helper = catalog.get("helper").unwrap();
+        assert_eq!(helper.description, "first");
+        assert_eq!(catalog.skipped_before(helper), None);
+        // A broken earlier `a.md` would have won over `z.md`.
+        let earlier = tmp.path().join("earlier");
+        std::fs::create_dir_all(&earlier).unwrap();
+        std::fs::write(earlier.join("a.md"), "---\nname: helper\n---\nBody").unwrap();
+        write(&earlier, "z.md", "helper", "second");
+        let catalog = SubagentCatalog::discover_in(Some(&earlier), None, TOOLS);
+        let helper = catalog.get("helper").unwrap();
+        assert_eq!(helper.description, "second");
+        assert!(catalog
+            .skipped_before(helper)
+            .unwrap()
+            .contains("'description' is required"));
+    }
+
+    #[test]
+    fn a_declared_name_before_a_malformed_field_names_the_override() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("foo.md"),
+            "---\nname: scout\ntools: [read\ndescription: d\n---\nBody",
+        )
+        .unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, TOOLS);
+        let scout = catalog.get("scout").unwrap();
+        assert!(matches!(scout.source, SubagentSource::Bundled));
+        assert!(catalog
+            .skipped_before(scout)
+            .unwrap()
+            .contains("unclosed list"));
+        assert_eq!(catalog.problem_for("foo"), catalog.problem_for("scout"));
+    }
+
+    #[test]
+    fn an_unusable_project_model_is_ignored_not_fatal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_with(tmp.path(), "helper.md", "helper", "model: \"@\"\n");
+        let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, TOOLS);
+        let helper = catalog.get("helper").expect("the agent is kept");
+        assert!(helper.model.is_empty());
+        assert!(
+            catalog
+                .notices()
+                .iter()
+                .any(|n| n.contains("project agent 'helper' asked for model @; ignored")),
+            "{:?}",
+            catalog.notices()
+        );
     }
 }
