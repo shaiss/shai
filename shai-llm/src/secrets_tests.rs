@@ -1373,3 +1373,33 @@ fn a_combining_mark_belongs_to_the_word_before_it() {
     }
     assert_eq!(scrubber.scrub_text("production."), "__SHAI_SECRET_1__.");
 }
+
+#[test]
+fn many_private_key_markers_on_one_line_are_scanned_in_bounded_time() {
+    let scrubber = scrubber_with(&[]);
+    let marker = pem_begin("PRIVATE KEY");
+    // Thousands of markers on one long line, none followed by a key.
+    let text = format!("{marker} quoted in code; ").repeat(6000);
+    assert!(text.len() > 150_000, "{}", text.len());
+    let started = std::time::Instant::now();
+    let scrubbed = scrubber.scrub_text(&text);
+    let elapsed = started.elapsed();
+    eprintln!("many markers: {} bytes in {elapsed:?}", text.len());
+    assert_eq!(scrubbed, text);
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "took {elapsed:?}"
+    );
+
+    // The same, with a real cut-short key at the end.
+    let text = format!("{text}\n{marker}\nMIIfakefakefake\nfakefake");
+    let started = std::time::Instant::now();
+    let scrubbed = scrubber.scrub_text(&text);
+    let elapsed = started.elapsed();
+    assert!(!scrubbed.contains("fakefake"), "{elapsed:?}");
+    assert!(scrubbed.starts_with(&marker), "the quoted markers stay");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "took {elapsed:?}"
+    );
+}

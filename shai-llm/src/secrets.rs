@@ -391,9 +391,26 @@ fn line_break_len(text: &str, at: usize) -> Option<usize> {
     }
 }
 
-/// The text of the line that starts at `at`, up to the next line break.
-fn line_at(text: &str, at: usize) -> &str {
+/// How far ahead a private key's opening marker is looked at. What decides
+/// whether a key follows it is at its start, so a fixed window keeps the
+/// work the same for every marker, however long the line is.
+const PEM_LOOKAHEAD: usize = 1024;
+
+/// The start of the text from `at`, at most [`PEM_LOOKAHEAD`] bytes, cut at
+/// a character boundary.
+fn window(text: &str, at: usize) -> &str {
     let rest = &text[at..];
+    let mut end = rest.len().min(PEM_LOOKAHEAD);
+    while !rest.is_char_boundary(end) {
+        end -= 1;
+    }
+    &rest[..end]
+}
+
+/// The text of the line that starts at `at`, up to the next line break, and
+/// no further than [`PEM_LOOKAHEAD`] bytes.
+fn line_at(text: &str, at: usize) -> &str {
+    let rest = window(text, at);
     let mut end = rest.len();
     for (i, _) in rest.char_indices() {
         if rest[i..].starts_with('\n')
@@ -414,20 +431,29 @@ fn line_at(text: &str, at: usize) -> &str {
 /// lines and PEM header lines such as `Proc-Type:` and `DEK-Info:`) by a
 /// line that is base64.
 fn starts_key_body(text: &str, at: usize) -> bool {
-    let rest = &text[at..];
+    let rest = window(text, at);
     let same_line = rest.trim_start_matches([' ', '\t']);
     let first_line = line_at(same_line, 0).trim_end_matches([' ', '\t']);
     if is_base64_line(first_line) {
         return true;
     }
-    let mut at = at + (rest.len() - rest.trim_start_matches([' ', '\t']).len());
+    let mut at = at + (rest.len() - same_line.len());
     let Some(first) = line_break_len(text, at) else {
         return false;
     };
     at += first;
     // A limit on blank lines and headers, so that the scan stays short.
+    let limit = at.saturating_add(PEM_LOOKAHEAD);
     for _ in 0..16 {
-        let skipped = text[at..].len() - text[at..].trim_start_matches([' ', '\t']).len();
+        if at > limit {
+            return false;
+        }
+        let ahead = window(text, at);
+        let skipped = ahead.len() - ahead.trim_start_matches([' ', '\t']).len();
+        if skipped == ahead.len() && ahead.len() == PEM_LOOKAHEAD {
+            // Nothing but spaces in the window: not the start of a key.
+            return false;
+        }
         at += skipped;
         if let Some(len) = line_break_len(text, at) {
             at += len;
@@ -452,12 +478,11 @@ fn starts_key_body(text: &str, at: usize) -> bool {
 /// Where the private key blocks whose end is missing start: from there to
 /// the end of the text is taken. Complete blocks are already replaced by
 /// the shape that knows their end.
-fn cut_short_pem_starts(text: &str) -> Vec<usize> {
+fn first_cut_short_pem_start(text: &str) -> Option<usize> {
     PEM_BEGIN
         .find_iter(text)
-        .filter(|found| starts_key_body(text, found.end()))
+        .find(|found| starts_key_body(text, found.end()))
         .map(|found| found.start())
-        .collect()
 }
 
 fn is_token_char(c: char) -> bool {
@@ -902,7 +927,7 @@ impl State {
         }
         // Private key blocks whose end is missing, from their start to the
         // end of the text.
-        if let Some(start) = cut_short_pem_starts(&text).into_iter().next() {
+        if let Some(start) = first_cut_short_pem_start(&text) {
             let whole = self.expanded(&text[start..]);
             let placeholder = self.placeholder(&whole, "PEM private key (cut short)");
             self.replaced(&[(start, text.len(), placeholder.clone())]);
