@@ -1184,7 +1184,7 @@ fn a_private_key_marker_quoted_in_code_does_not_take_the_rest_of_the_message() {
             pem_begin("PRIVATE KEY")
         ),
         format!("{}\n", pem_begin("PRIVATE KEY")),
-        format!("{}", pem_begin("PRIVATE KEY")),
+        pem_begin("PRIVATE KEY"),
     ] {
         assert_eq!(scrubber.scrub_text(&text), text, "{text:?}");
     }
