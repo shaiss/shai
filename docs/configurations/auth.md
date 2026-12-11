@@ -66,7 +66,7 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
 | `provider` | string | Provider identifier (e.g. `"ovhcloud"`, `"openai"`, `"anthropic"`, `"orcarouter"`) |
 | `env_vars` | object&lt;string, string&gt; | Environment variables passed to the provider (API keys, base URLs) |
 | `model` | string | Model identifier |
-| `tool_method` | string | Tool call method (`"Auto"`, `"FunctionCall"`, `"FunctionCallRequired"`, `"StructuredOutput"`) |
+| `tool_method` | string | Tool call method (`"Auto"`, `"FunctionCall"`, `"FunctionCallRequired"`, `"StructuredOutput"`, or `"Parsing"`) — only `"Parsing"` is accepted in config but not implemented yet; selecting it makes tool calls fail with `method not supported` |
 
 ### OrcaRouter
 
