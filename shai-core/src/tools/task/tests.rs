@@ -1945,7 +1945,11 @@ fn the_whole_result_never_exceeds_the_limit_however_small() {
                 // Errors are bounded too.
                 let (result, _) =
                     task::finish(task::Outcome::Error("e".repeat(500)), note, notices, limit);
-                assert!(error(&result).len() <= limit, "limit {limit}");
+                let text = match &result {
+                    ToolResult::Success { output, .. } => output.clone(),
+                    _ => error(&result),
+                };
+                assert!(text.len() <= limit, "limit {limit}");
             }
         }
     }
@@ -2454,7 +2458,12 @@ fn an_error_keeps_its_reason_when_room_is_short() {
             &notices,
             limit,
         );
-        let out = error(&result);
+        // A limit no larger than the display prefix returns the start of
+        // the reason as a plain result.
+        let out = match &result {
+            ToolResult::Success { output, .. } => output.clone(),
+            _ => error(&result),
+        };
         assert!(out.len() <= limit, "limit {limit}: {out:?}");
         // The reason is there whenever it could be: nothing in front of it
         // may push it out.
@@ -2747,4 +2756,53 @@ async fn a_cancel_during_the_cache_reset_is_a_cancel() {
         .await
         .expect("the call did not return");
     assert_eq!(error(&result), "subagent 'task' was cancelled");
+}
+
+#[test]
+fn an_error_reaches_the_model_as_error_text_at_every_small_limit() {
+    use crate::config::agent::CompactionConfig;
+    use crate::runners::compacter::compact::compact_tool_result;
+    let display_prefix = ToolResult::error(String::new()).to_string().len();
+    let reason = "subagent 'task' was cancelled".to_string();
+    let limits = [
+        0,
+        1,
+        5,
+        display_prefix - 1,
+        display_prefix,
+        display_prefix + 1,
+        100,
+        8_000,
+    ];
+    for limit in limits {
+        let (result, _) = task::finish(task::Outcome::Error(reason.clone()), "", &[], limit);
+        // The text of the error never grows past the original error.
+        let text = match &result {
+            ToolResult::Error { error, .. } => error.clone(),
+            ToolResult::Success { output, .. } => output.clone(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(text.len() <= reason.len(), "limit {limit}: {text:?}");
+        assert!(reason.starts_with(text.as_str()), "limit {limit}: {text:?}");
+        let shown = result.to_string();
+        assert!(shown.len() <= limit, "limit {limit}: {}", shown.len());
+        let config = CompactionConfig {
+            max_output_chars: limit,
+            ..CompactionConfig::default()
+        };
+        let kept = compact_tool_result("task", None, &shown, &config);
+        assert!(
+            !kept.contains("omitted"),
+            "limit {limit}: only an omission marker reached the model: {kept}"
+        );
+        if limit > 0 {
+            // Some of the reason, or the failure prefix, is there.
+            let has_reason = kept.contains(&reason[..1]);
+            let has_prefix = kept.starts_with("The tool failed");
+            assert!(has_reason || has_prefix, "limit {limit}: {kept}");
+            if limit < display_prefix {
+                assert!(kept.starts_with(&reason[..1]), "limit {limit}: {kept}");
+            }
+        }
+    }
 }
