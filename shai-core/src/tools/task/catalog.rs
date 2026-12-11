@@ -184,13 +184,24 @@ impl SubagentCatalog {
             ));
             return;
         }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+        // A missing folder is normal; any other error is said, so that an
+        // agent that is not found has a visible cause.
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.folder_problem(dir, &e, project);
+                return;
+            }
         };
-        let mut files: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
-            .collect();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => files.push(entry.path()),
+                Err(e) => self.folder_problem(dir, &e, project),
+            }
+        }
+        files.retain(|p| p.extension().is_some_and(|ext| ext == "md"));
         files.sort();
         let root = std::fs::canonicalize(dir).ok();
         for path in files {
@@ -202,6 +213,26 @@ impl SubagentCatalog {
                 parse_definition(&content, source(path.clone()), allowed_tools)
             });
             self.add(parsed, &path.display().to_string(), stem.as_deref());
+        }
+    }
+
+    /// Log an agents folder (or an entry in it) that cannot be read and, for
+    /// the project folder, add a notice.
+    fn folder_problem(&mut self, dir: &Path, error: &std::io::Error, project: bool) {
+        tracing::warn!(
+            target: "agent::subagent",
+            dir = %notice_safe(&dir.display().to_string()),
+            "cannot read agents folder: {}",
+            notice_safe(&error.to_string())
+        );
+        if project {
+            let line = notice_safe_bounded(
+                &format!("subagents: cannot read {}: {error}", dir.display()),
+                3 * MAX_NOTICE_VALUE_CHARS,
+            );
+            if !self.notices.contains(&line) {
+                self.notices.push(line);
+            }
         }
     }
 
@@ -376,6 +407,37 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let catalog = SubagentCatalog::discover_in(Some(&tmp.path().join("nope")), None, TOOLS);
         assert_eq!(catalog.names(), vec!["scout", "task"]);
+        assert!(catalog.notices().is_empty(), "{:?}", catalog.notices());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_project_folder_is_said() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root reads any folder: nothing to test there.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("agents");
+        write(&project, "mine.md", "mine", "mine");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(&project), None, TOOLS);
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(catalog.get("mine").is_none());
+        assert!(
+            catalog
+                .notices()
+                .iter()
+                .any(|n| n.starts_with("subagents: cannot read ")),
+            "{:?}",
+            catalog.notices()
+        );
+        // The user folder is logged only.
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let catalog = SubagentCatalog::discover_in(None, Some(&project), TOOLS);
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(catalog.notices().is_empty(), "{:?}", catalog.notices());
     }
 }
 
