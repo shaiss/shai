@@ -442,6 +442,9 @@ impl AgentCore {
 
     /// Main execution loop with single command receiver
     async fn start(&mut self) -> Result<AgentResult, AgentError> {
+        // The event channel is final now: lend it to any `task` tool.
+        self.attach_task_tools();
+
         self.handle_event(InternalAgentEvent::AgentInitialized)
             .await?;
 

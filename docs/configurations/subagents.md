@@ -1,0 +1,97 @@
+# Subagents
+
+A subagent is a second agent that the main agent starts to do one self-contained task. The main agent calls the built-in `task` tool, the subagent works on its own with a fresh conversation, and only its final message comes back to the main agent as the tool result.
+
+Subagents are useful for large, separable work: a read-only search across the codebase, a review, or an edit in one area that does not need the whole conversation. They are not useful for small or tightly coupled steps.
+
+## Defining a subagent
+
+Each subagent is a Markdown file. The frontmatter holds its settings and the body is its system prompt. The format follows [oh-my-pi](https://omp.sh/docs/subagent-authoring)'s agent files.
+
+```markdown
+---
+name: reviewer
+description: Reviews a change for bugs and missing tests. Read-only.
+tools: read, find, ls
+model: reviewer, openai/gpt-4.1
+thinking-level: high
+---
+You review code changes. Report each problem with its file, line and a one-line fix.
+```
+
+| Key | Required | Description |
+|-----|----------|-------------|
+| `name` | yes | Letters, digits, `-` and `_`, at most 64 characters. `main` and `sub` are reserved. |
+| `description` | yes | What the agent is for. The main agent reads it to decide when to delegate. |
+| `tools` | no | Built-in tools it may use, as a comma-separated list, `[a, b]`, or a YAML list. Omitted: every built-in tool except `task`. `[]`: no tools. |
+| `model` | no | Model to run on: a [role](auth.md) name (`reviewer`, or `@reviewer`), or `<provider>/<model>`. Several values are tried in order. |
+| `thinking-level` | no | `off`, `minimal`, `low`, `medium`, `high` or `auto` (the default: nothing is sent). Sent as `reasoning_effort` on the subagent's requests. `reasoning` is accepted as another name for it. |
+
+Other keys are ignored. Multi-line values can use `>` (folded) or `|` (literal).
+
+The subagent's system prompt is shai's usual prompt (environment, git status, the project's `AGENTS.md`, memory and skills), followed by a short note that it is a subagent, followed by the body of the file.
+
+### Where files are read from
+
+| Location | Scope |
+|----------|-------|
+| `<git root>/.shai/agents/*.md` | Project |
+| `~/.config/shai/agents/*.md` (or `$XDG_CONFIG_HOME/shai/agents/*.md`) | User |
+| Bundled with shai | `task` (general worker, the default) and `scout` (read-only research) |
+
+The first definition of a name wins: project, then user, then bundled. A project file can replace a bundled agent. A file that cannot be parsed is skipped with a warning, and asking for its name returns the reason.
+
+The user folder is the same one that holds named agent configs (`<name>.config.json`); only `.md` files are read as subagents.
+
+## How the main agent uses them
+
+The `task` tool takes:
+
+| Parameter | Description |
+|-----------|-------------|
+| `agent` | Name of the subagent (default: `task`). |
+| `task` | What to do and what to report. |
+| `context` | Background the subagent needs. It does not see the main conversation. |
+
+The tool description lists every available agent with its description.
+
+The call waits until the subagent is done. When the main agent calls `task` several times in one reply, those subagents run at the same time and the main agent continues once all of them have reported.
+
+The report is the subagent's last message, prefixed with the agent name and the model it ran on, and cut to 12,000 characters. A model error, or a turn that ended on a denied tool call without a report, is returned as a tool error.
+
+Subagents cannot start subagents: they never get the `task` tool.
+
+To turn the tool off for an agent config, add it to `tools.builtin_excluded`:
+
+```json
+"tools": { "builtin": ["*"], "builtin_excluded": ["task"] }
+```
+
+## Model
+
+1. The `model` in the agent's file, each value tried in order. Values are resolved like model roles: against the `providers` and `roles` of your config, with the credentials of the matching provider entry. If none of the values can be used, the call fails; it does not fall back to another model.
+2. Otherwise, the main agent's current model.
+
+The requested and resolved model are logged under the `agent::subagent` target, and the resolved `<provider>/<model>` is shown at the top of the report.
+
+## Permissions
+
+A subagent never has more permissions than the agent that started it:
+
+- It starts with a copy of the main agent's permission state at the time of the call: auto-approve (sudo) mode, plan mode, and whether anyone can answer prompts.
+- When the main agent is interactive, a subagent tool call that needs approval is shown as a normal permission prompt, labelled `subagent '<name>'`, and the answer goes back to the subagent.
+- In headless mode or over HTTP, a subagent is non-interactive too: tools that need approval are refused unless `--yes` was given.
+- Its tools are the ones its file asks for that the main agent also has, using the same tool instances (and so the same limits, such as the bash timeouts). MCP tools are not given to subagents.
+- It cannot change its own permissions.
+
+Changes to the main agent's permissions after a subagent started (for example "allow always", which turns auto-approve on) apply to later subagents, not to one that is already running.
+
+## Shared working copy
+
+Subagents run in the same process and the same directory as the main agent. Several subagents running at once can read the same files safely, but **must not edit the same files**: nothing isolates their changes from each other. The `task` tool description tells the model this, but keep it in mind when you ask for parallel work.
+
+Each subagent has its own conversation, todo list, tool-call budget (`compaction.max_tool_calls_per_turn` of the main agent) and tool result cache.
+
+## Cancelling
+
+Stopping the main agent's current task also stops every subagent it is waiting for.

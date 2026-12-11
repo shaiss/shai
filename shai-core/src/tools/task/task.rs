@@ -1,0 +1,619 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: OVH SAS
+
+//! The `task` tool: hand a self-contained task to a subagent and get its
+//! final report back.
+//!
+//! The subagent is a fresh agent in the same process and working copy. It
+//! does not see the parent's conversation, only the text the parent writes
+//! in `context` and `task`, and it gets back nothing but its last message.
+//!
+//! Security invariants:
+//! * permissions are a snapshot of the parent's [`ClaimManager`] taken at
+//!   spawn time; the subagent holds no controller and cannot change them;
+//! * the subagent's tools are a subset of the parent's built-in tools (the
+//!   same instances, so the same limits), never `task` itself and never MCP
+//!   tools;
+//! * a prompt for a tool that needs approval goes to whoever answers the
+//!   parent's prompts, under the same request id, and nowhere else; when the
+//!   parent has no one to ask, the subagent is non-interactive too.
+
+use super::catalog::{SubagentCatalog, DEFAULT_AGENT};
+use super::definition::SubagentDefinition;
+use super::model::{choose_model, ChosenModel, ConfigModels, SubagentModels};
+use crate::agent::{
+    Agent, AgentBuilder, AgentController, AgentCore, AgentEvent, Brain, ClaimManager,
+    InternalAgentEvent, PublicAgentState,
+};
+use crate::config::agent::{CompactionConfig, VerificationConfig};
+use crate::runners::coder::CoderBrain;
+use crate::tools::types::{AnyTool, Tool, ToolCapability, ToolResult};
+use crate::tools::{create_tool, FsOperationLog, TodoStorage, BUILTIN_TOOL_GROUP, TOOL_NAMES};
+use async_trait::async_trait;
+use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use shai_llm::{ToolCallMethod, ToolDescription};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{broadcast, RwLock};
+use tokio_util::sync::CancellationToken;
+
+/// Name of the tool.
+pub const TASK_TOOL_NAME: &str = "task";
+
+/// Longest report handed back to the parent, in characters.
+pub const MAX_REPORT_CHARS: usize = 12_000;
+
+/// Tools that hold per-agent state and are created fresh for a subagent
+/// rather than shared with the parent.
+const PER_AGENT_TOOLS: &[&str] = &["todo_read", "todo_write"];
+
+/// Built-in tools a subagent may be given: every built-in except `task`.
+pub fn subagent_tool_names() -> Vec<&'static str> {
+    TOOL_NAMES
+        .iter()
+        .copied()
+        .filter(|name| *name != TASK_TOOL_NAME)
+        .collect()
+}
+
+/// Parameters of the `task` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct TaskParams {
+    /// Name of the subagent to start. Defaults to `task`.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// What the subagent must do, and what its report must contain.
+    pub task: String,
+    /// Everything the subagent needs to know: it does not see this
+    /// conversation.
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+/// What a running agent lends its `task` tool. Set when the agent starts.
+#[derive(Clone)]
+pub(crate) struct ParentLink {
+    claims: Arc<RwLock<ClaimManager>>,
+    public_event_tx: Option<broadcast::Sender<AgentEvent>>,
+    internal_tx: broadcast::Sender<InternalAgentEvent>,
+    working_dir: Option<String>,
+    compaction_config: CompactionConfig,
+    verification_config: VerificationConfig,
+    fs_operation_log: Arc<FsOperationLog>,
+    brain: Arc<RwLock<Box<dyn Brain>>>,
+    /// The parent's built-in tools, minus every `task` tool.
+    pub(crate) builtin_tools: Vec<Arc<dyn AnyTool>>,
+    method: ToolCallMethod,
+}
+
+/// The `task` tool.
+pub struct TaskTool {
+    catalog: Arc<SubagentCatalog>,
+    models: Arc<dyn SubagentModels>,
+    parent: Mutex<Option<ParentLink>>,
+}
+
+impl Default for TaskTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TaskTool {
+    /// A tool with the agents found for the current project and user, and
+    /// pinned models resolved through the user's config.
+    pub fn new() -> Self {
+        Self::with_catalog(
+            SubagentCatalog::discover(&subagent_tool_names()),
+            Arc::new(ConfigModels::from_disk()),
+        )
+    }
+
+    pub fn with_catalog(catalog: SubagentCatalog, models: Arc<dyn SubagentModels>) -> Self {
+        Self {
+            catalog: Arc::new(catalog),
+            models,
+            parent: Mutex::new(None),
+        }
+    }
+
+    pub fn catalog(&self) -> &SubagentCatalog {
+        &self.catalog
+    }
+
+    fn bind(&self, link: ParentLink) {
+        *self.parent.lock().unwrap_or_else(|p| p.into_inner()) = Some(link);
+    }
+
+    pub(crate) fn link(&self) -> Option<ParentLink> {
+        self.parent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+impl AgentCore {
+    /// Lend every `task` tool of this agent what it needs to start
+    /// subagents. Called when the agent starts, once its event channel is in
+    /// place.
+    pub(crate) fn attach_task_tools(&self) {
+        let tasks: Vec<&TaskTool> = self
+            .tool_ctx
+            .available_tools
+            .iter()
+            .filter_map(|t| t.as_any().downcast_ref::<TaskTool>())
+            .collect();
+        if tasks.is_empty() {
+            return;
+        }
+        let builtin_tools: Vec<Arc<dyn AnyTool>> = self
+            .tool_ctx
+            .available_tools
+            .iter()
+            .filter(|t| {
+                t.group() == Some(BUILTIN_TOOL_GROUP)
+                    && t.name() != TASK_TOOL_NAME
+                    && t.as_any().downcast_ref::<TaskTool>().is_none()
+            })
+            .cloned()
+            .collect();
+        let link = ParentLink {
+            claims: self.tool_ctx.claims.clone(),
+            public_event_tx: self.tool_ctx.public_event_tx.clone(),
+            internal_tx: self.tool_ctx.internal_tx.clone(),
+            working_dir: self.tool_ctx.working_dir.clone(),
+            compaction_config: self.tool_ctx.compaction_config.clone(),
+            verification_config: self.tool_ctx.verification_config.clone(),
+            fs_operation_log: self.tool_ctx.fs_operation_log.clone(),
+            brain: self.brain.clone(),
+            builtin_tools,
+            method: self.method,
+        };
+        for task in tasks {
+            task.bind(link.clone());
+        }
+    }
+}
+
+impl ToolDescription for TaskTool {
+    fn name(&self) -> String {
+        TASK_TOOL_NAME.to_string()
+    }
+
+    fn description(&self) -> String {
+        let mut text = String::from(
+            "Start a subagent on a self-contained task and wait for its final report.\n\
+             The subagent starts with a blank conversation: it does not see this one. Put everything it needs \
+             (goal, constraints, relevant paths, what to report) in `context` and `task`.\n\
+             It returns only its last message. Several `task` calls in one reply run at the same time, \
+             and all of them share this working copy: never give two of them edits to the same files.\n\
+             Delegate work that is large and separable; do small or tightly coupled work yourself.\n\nAgents:",
+        );
+        for agent in self.catalog.agents() {
+            text.push_str(&format!("\n- {}: {}", agent.name, agent.description));
+        }
+        text
+    }
+
+    fn parameters_schema(&self) -> serde_json::Value {
+        let names: Vec<&str> = self.catalog.names();
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "agent": {
+                    "type": "string",
+                    "description": format!("Subagent to start (default: {DEFAULT_AGENT})."),
+                    "enum": names,
+                },
+                "task": {
+                    "type": "string",
+                    "description": "What the subagent must do, and what its report must contain."
+                },
+                "context": {
+                    "type": "string",
+                    "description": "Background the subagent needs: it does not see this conversation."
+                }
+            },
+            "required": ["task"]
+        })
+    }
+
+    fn group(&self) -> Option<&str> {
+        Some(BUILTIN_TOOL_GROUP)
+    }
+}
+
+#[async_trait]
+impl Tool for TaskTool {
+    type Params = TaskParams;
+
+    /// Starting a subagent needs no approval of its own: each tool call the
+    /// subagent makes is checked against the permissions it inherited.
+    fn capabilities(&self) -> &'static [ToolCapability] {
+        &[]
+    }
+
+    async fn execute(
+        &self,
+        params: TaskParams,
+        cancel_token: Option<CancellationToken>,
+    ) -> ToolResult {
+        let Some(link) = self.link() else {
+            return ToolResult::error(
+                "the task tool is not attached to a running agent".to_string(),
+            );
+        };
+        let name = params
+            .agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(DEFAULT_AGENT);
+        let Some(def) = self.catalog.get(name) else {
+            let mut error = format!(
+                "unknown subagent '{name}'; available: {}",
+                self.catalog.names().join(", ")
+            );
+            if let Some(problem) = self.catalog.problem_for(name) {
+                error.push_str(&format!(". A file for it could not be used: {problem}"));
+            }
+            return ToolResult::error(error);
+        };
+        if params.task.trim().is_empty() {
+            return ToolResult::error("'task' must not be empty".to_string());
+        }
+
+        let parent_model = link.brain.read().await.current_model();
+        let chosen = match choose_model(def, self.models.as_ref(), parent_model) {
+            Ok(chosen) => chosen,
+            Err(error) => return ToolResult::error(error),
+        };
+
+        run_subagent(
+            def,
+            chosen,
+            &link,
+            first_message(&params),
+            cancel_token.unwrap_or_default(),
+        )
+        .await
+    }
+}
+
+/// The subagent's first (and only) user message.
+fn first_message(params: &TaskParams) -> String {
+    match params
+        .context
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        Some(context) => format!("# Context\n\n{context}\n\n# Task\n\n{}", params.task.trim()),
+        None => params.task.trim().to_string(),
+    }
+}
+
+/// System prompt template of a subagent: shai's usual prompt (environment,
+/// AGENTS.md, memory, skills), then the subagent's own persona.
+pub(crate) fn subagent_prompt_template(def: &SubagentDefinition) -> String {
+    format!(
+        "{{{{CODER_BASE_PROMPT}}}}\n\n\
+         # Subagent: {name}\n\n\
+         You are running as the subagent \"{name}\", started by another agent to do one task. \
+         You do not see that agent's conversation: what you know about the task is in the first message. \
+         Nobody can answer questions, so work on your own until the task is done or cannot be done. \
+         Your last message is your report and the only thing the other agent receives: make it complete and self-contained.\n\n\
+         {prompt}",
+        name = def.name,
+        prompt = def.prompt
+    )
+}
+
+/// A subagent's tools: new instances of the per-agent ones, and the
+/// parent's own instances of the others.
+struct SubagentToolset {
+    fresh: Vec<Box<dyn AnyTool>>,
+    shared: Vec<Arc<dyn AnyTool>>,
+}
+
+/// The tools a subagent gets: those it asks for (or the default set) that
+/// the parent has too.
+fn subagent_tools(
+    def: &SubagentDefinition,
+    link: &ParentLink,
+    todo_storage: &Arc<TodoStorage>,
+) -> SubagentToolset {
+    let wanted: Vec<&str> = match &def.tools {
+        Some(tools) => tools.iter().map(String::as_str).collect(),
+        None => subagent_tool_names(),
+    };
+    let parent_has: HashSet<String> = link.builtin_tools.iter().map(|t| t.name()).collect();
+
+    let mut fresh: Vec<Box<dyn AnyTool>> = Vec::new();
+    let mut shared: Vec<Arc<dyn AnyTool>> = Vec::new();
+    for name in wanted {
+        if name == TASK_TOOL_NAME || !parent_has.contains(name) {
+            tracing::debug!(target: "agent::subagent", agent = %def.name, tool = %name, "tool not given: the parent agent does not have it");
+            continue;
+        }
+        if PER_AGENT_TOOLS.contains(&name) {
+            if let Some(tool) = create_tool(
+                name,
+                link.fs_operation_log.clone(),
+                todo_storage.clone(),
+                &link.compaction_config.find_exclude_patterns,
+                &Default::default(),
+            ) {
+                fresh.push(tool);
+            }
+        } else if let Some(tool) = link.builtin_tools.iter().find(|t| t.name() == name) {
+            shared.push(tool.clone());
+        }
+    }
+    SubagentToolset { fresh, shared }
+}
+
+/// Terminates the subagent if the `task` call is dropped before it ends
+/// (the parent cancelled the call).
+struct ChildGuard {
+    controller: Option<AgentController>,
+}
+
+impl ChildGuard {
+    fn disarm(&mut self) {
+        self.controller = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(controller) = self.controller.take() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = controller.terminate().await;
+                });
+            }
+        }
+    }
+}
+
+async fn run_subagent(
+    def: &SubagentDefinition,
+    chosen: ChosenModel,
+    link: &ParentLink,
+    goal: String,
+    cancel: CancellationToken,
+) -> ToolResult {
+    let label = chosen.label();
+
+    // Permissions: what the parent has right now, never more.
+    let mut claims = link.claims.read().await.clone();
+    if link.public_event_tx.is_none() {
+        claims.non_interactive();
+    }
+    let forward_prompts = !claims.is_non_interactive() && !claims.is_sudo();
+
+    let todo_storage = Arc::new(TodoStorage::new());
+    let toolset = subagent_tools(def, link, &todo_storage);
+
+    let brain = CoderBrain::with_custom_prompt(
+        chosen.llm.clone(),
+        chosen.model.clone(),
+        subagent_prompt_template(def),
+        0.0,
+    )
+    .with_reasoning_effort(def.thinking.map(|t| t.reasoning_effort()));
+
+    let mut builder = AgentBuilder::with_brain(Box::new(brain))
+        .id(&format!(
+            "subagent-{}-{}",
+            def.name,
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ))
+        .goal(&goal)
+        .tools(toolset.fresh)
+        .shared_tools(toolset.shared)
+        .permissions(claims)
+        .set_todo_storage(todo_storage);
+    builder.compaction_config = link.compaction_config.clone();
+    builder.verification_config = link.verification_config.clone();
+    builder.fs_operation_log = link.fs_operation_log.clone();
+    if let Some(dir) = &link.working_dir {
+        builder = builder.working_dir(dir.clone());
+    }
+    let mut child = builder.build();
+    child.method = link.method;
+
+    let mut events = child.watch();
+    let controller = child.controller();
+    let child_internal = child.tool_ctx.internal_tx.clone();
+    let mut parent_internal = link.internal_tx.subscribe();
+    let mut guard = ChildGuard {
+        controller: Some(controller.clone()),
+    };
+
+    tracing::info!(target: "agent::subagent", agent = %def.name, model = %label, "subagent started");
+    let run = tokio::spawn(async move { child.run().await });
+    tokio::pin!(run);
+
+    let mut forwarded: HashSet<String> = HashSet::new();
+    let mut model_error: Option<String> = None;
+    let mut denied = false;
+    let mut released = false;
+    let mut cancelled = false;
+    let mut events_open = true;
+
+    let outcome = loop {
+        tokio::select! {
+            joined = &mut run => break joined,
+            event = events.recv(), if events_open => match event {
+                Ok(event) => handle_event(
+                    event,
+                    def,
+                    link,
+                    forward_prompts,
+                    &mut forwarded,
+                    &mut model_error,
+                    &mut denied,
+                    &mut released,
+                    &controller,
+                ).await,
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => events_open = false,
+            },
+            answer = parent_internal.recv(), if forward_prompts => {
+                if let Ok(InternalAgentEvent::PermissionResponseReceived { request_id, response }) = answer {
+                    if forwarded.remove(&request_id) {
+                        let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
+                            request_id,
+                            response,
+                        });
+                    }
+                }
+            },
+            _ = cancel.cancelled(), if !cancelled => {
+                cancelled = true;
+                let _ = controller.terminate().await;
+            }
+        }
+    };
+    guard.disarm();
+
+    // Events emitted right before the end (a model error, for one).
+    while let Ok(event) = events.try_recv() {
+        match event {
+            AgentEvent::BrainResult {
+                thought: Err(error),
+                ..
+            } => {
+                model_error.get_or_insert(error.to_string());
+            }
+            AgentEvent::ToolCallCompleted { result, .. } if result.is_denied() => denied = true,
+            _ => {}
+        }
+    }
+
+    tracing::info!(target: "agent::subagent", agent = %def.name, cancelled, failed = model_error.is_some(), "subagent finished");
+
+    if cancelled {
+        return ToolResult::error(format!("subagent '{}' was cancelled", def.name));
+    }
+    let result = match outcome {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            return ToolResult::error(format!("subagent '{}' failed: {error}", def.name))
+        }
+        Err(join_error) => {
+            return ToolResult::error(format!("subagent '{}' failed: {join_error}", def.name))
+        }
+    };
+    if let Some(error) = model_error {
+        return ToolResult::error(format!(
+            "subagent '{}' stopped on a model error: {error}",
+            def.name
+        ));
+    }
+    let Some(report) = last_report(&result.trace) else {
+        // A denied tool call ends the subagent's turn, as it does the
+        // parent's, and there is nobody to tell it what to do instead.
+        return ToolResult::error(if denied {
+            format!(
+                "subagent '{}' stopped: a tool call it needed was denied",
+                def.name
+            )
+        } else {
+            format!("subagent '{}' finished without a report", def.name)
+        });
+    };
+
+    let mut metadata = HashMap::new();
+    metadata.insert("agent".to_string(), serde_json::json!(def.name));
+    metadata.insert("model".to_string(), serde_json::json!(label));
+    metadata.insert(
+        "model_source".to_string(),
+        serde_json::json!(chosen.source.to_string()),
+    );
+    ToolResult::success_with_metadata(
+        format!(
+            "[subagent {} · {} ({})]\n\n{}",
+            def.name,
+            label,
+            chosen.source,
+            truncate_report(&report, MAX_REPORT_CHARS)
+        ),
+        metadata,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_event(
+    event: AgentEvent,
+    def: &SubagentDefinition,
+    link: &ParentLink,
+    forward_prompts: bool,
+    forwarded: &mut HashSet<String>,
+    model_error: &mut Option<String>,
+    denied: &mut bool,
+    released: &mut bool,
+    controller: &AgentController,
+) {
+    match event {
+        AgentEvent::StatusChanged {
+            new_status: PublicAgentState::Paused,
+            ..
+        } if !*released => {
+            // The subagent finished its turn. Let it go: without a
+            // controller a paused agent completes.
+            *released = true;
+            let mut controller = controller.clone();
+            let _ = controller.drop().await;
+        }
+        AgentEvent::BrainResult {
+            thought: Err(error),
+            ..
+        } => {
+            model_error.get_or_insert(error.to_string());
+        }
+        AgentEvent::ToolCallCompleted { result, .. } if result.is_denied() => {
+            *denied = true;
+        }
+        AgentEvent::PermissionRequired {
+            request_id,
+            mut request,
+        } if forward_prompts => {
+            if let Some(tx) = &link.public_event_tx {
+                request.operation = format!("subagent '{}': {}", def.name, request.operation);
+                forwarded.insert(request_id.clone());
+                let _ = tx.send(AgentEvent::PermissionRequired {
+                    request_id,
+                    request,
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Text of the last assistant message that has some.
+fn last_report(trace: &[ChatMessage]) -> Option<String> {
+    trace.iter().rev().find_map(|message| match message {
+        ChatMessage::Assistant {
+            content: Some(ChatMessageContent::Text(text)),
+            ..
+        } if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    })
+}
+
+/// At most `max` characters of `report`, with a note when cut.
+pub(crate) fn truncate_report(report: &str, max: usize) -> String {
+    let total = report.chars().count();
+    if total <= max {
+        return report.to_string();
+    }
+    let kept: String = report.chars().take(max).collect();
+    format!("{kept}\n\n[report truncated: {max} of {total} characters shown]")
+}

@@ -36,6 +36,8 @@ pub(crate) struct Served {
     pub messages: Vec<ChatMessage>,
     /// Names of the tools offered with the request.
     pub tools: Vec<String>,
+    /// Reasoning effort asked for, if any.
+    pub reasoning_effort: Option<openai_dive::v1::resources::shared::ReasoningEffort>,
 }
 
 /// What a scripted client answers a request with.
@@ -130,6 +132,7 @@ impl LlmProvider for ScriptedProvider {
             state.served.push(Served {
                 client: self.name,
                 model: request.model.clone(),
+                reasoning_effort: request.reasoning_effort.clone(),
                 messages: request.messages.clone(),
                 tools: request
                     .tools
