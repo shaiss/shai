@@ -40,6 +40,9 @@
 //! counter, not a hash. What the scrubbers share process-wide is only the list
 //! of values to treat as secrets and the on/off setting (see [`remember`] and
 //! [`set_enabled`]), never a placeholder.
+//! In a server that holds several sessions, one session's configuration
+//! therefore sets them for all of them; where they disagree, the result is
+//! that more is scrubbed, not less.
 //!
 //! What is put back is limited to the arguments of the tool calls in the
 //! answer to a request, and to the placeholders that went into that request.
@@ -341,9 +344,13 @@ static SHAPES: LazyLock<Vec<Shape>> = LazyLock::new(|| {
         // The same cut short: the end of the block is missing (truncated
         // output). Everything from the start of the block on is taken, and
         // it comes after the complete blocks, which are already replaced.
+        // It counts only when the marker is followed by a line break and a
+        // line of base64, so that a marker quoted in code or in prose, which
+        // is followed by more code or words on its line, does not take the
+        // rest of the message with it.
         shape(
             "PEM private key (cut short)",
-            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*",
+            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----[ \t]*\r?\n[ \t]*[A-Za-z0-9+/=]{8,}.*",
             0,
             false,
             false,
@@ -390,10 +397,10 @@ struct Known {
 /// Biggest compiled pattern for the known values.
 const REGEX_SIZE_LIMIT: usize = 64 * 1024 * 1024;
 
-/// Characters that make a word: a known value that is itself a plain word
-/// is not replaced inside a longer one.
+/// Characters that make a word, in any script: a known value that is itself
+/// a plain word is not replaced inside a longer one.
 fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+    c.is_alphanumeric() || c == '_'
 }
 
 /// How many kinds of characters `value` has: lower case, upper case, digits,
@@ -594,8 +601,8 @@ struct State {
     /// What each placeholder put into the request being scrubbed stands for,
     /// by kind: for the log.
     emitted: BTreeMap<String, String>,
-    /// Those of them that are in the text that goes out.
-    visible: HashSet<String>,
+    /// Those of them that were written into the text that goes out.
+    written: HashSet<String>,
     matcher: Option<Matcher>,
     /// Look for the known values one by one, as when they do not fit in one
     /// pattern: for tests of that case.
@@ -604,7 +611,8 @@ struct State {
 
 impl State {
     /// The placeholder of `secret`, a value from `label` (a variable name
-    /// or a kind of value).
+    /// or a kind of value). It is about to be written into the text that
+    /// goes out, so the answer to this request may have it put back.
     fn placeholder(&mut self, secret: &str, label: &str) -> String {
         let placeholder = match self.by_secret.get(secret) {
             Some(existing) => existing.clone(),
@@ -620,6 +628,7 @@ impl State {
         self.emitted
             .entry(placeholder.clone())
             .or_insert_with(|| label.to_string());
+        self.written.insert(placeholder.clone());
         placeholder
     }
 
@@ -633,13 +642,13 @@ impl State {
     /// Start a request: nothing has been put into it yet.
     fn begin_request(&mut self) {
         self.emitted.clear();
-        self.visible.clear();
+        self.written.clear();
     }
 
     /// End a request: the placeholders that went out with it. The log gets
     /// how many, and which variables or kinds of value they stand for.
     fn finish_request(&mut self) -> Placeholders {
-        let visible = std::mem::take(&mut self.visible);
+        let visible = std::mem::take(&mut self.written);
         let emitted = std::mem::take(&mut self.emitted);
         if !visible.is_empty() {
             let mut sources: Vec<&str> = emitted
@@ -660,15 +669,7 @@ impl State {
 
     fn scrub(&mut self, text: &str) -> String {
         let known = self.scrub_known(text);
-        let out = self.scrub_shapes(known);
-        if !self.emitted.is_empty() {
-            for found in PLACEHOLDER.find_iter(&out) {
-                if self.emitted.contains_key(found.as_str()) {
-                    self.visible.insert(found.as_str().to_string());
-                }
-            }
-        }
-        out
+        self.scrub_shapes(known)
     }
 
     fn scrub_known(&mut self, text: &str) -> String {
@@ -723,16 +724,23 @@ impl State {
         text
     }
 
-    /// `text` with the placeholders this state handed out replaced by their
-    /// secrets as they are. Only for the secrets themselves, never for text
-    /// that came from a model.
+    /// `text` with the placeholders put into the request being scrubbed
+    /// (those in `emitted`) replaced by their secrets as they are. Only for
+    /// the secrets themselves, never for text that came from a model. A
+    /// placeholder that was handed out for an earlier request, and that only
+    /// looks like one in the text, stays as it is: the text is not given the
+    /// value of a secret that the request does not carry.
     fn expanded(&self, text: &str) -> String {
-        if self.by_placeholder.is_empty() || !text.contains(PLACEHOLDER_PREFIX) {
+        if self.emitted.is_empty() || !text.contains(PLACEHOLDER_PREFIX) {
             return text.to_string();
         }
         PLACEHOLDER
             .replace_all(text, |found: &regex::Captures<'_>| {
-                match self.by_placeholder.get(&found[0]) {
+                match self
+                    .by_placeholder
+                    .get(&found[0])
+                    .filter(|_| self.emitted.contains_key(&found[0]))
+                {
                     Some(secret) => secret.clone(),
                     None => found[0].to_string(),
                 }

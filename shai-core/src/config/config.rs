@@ -166,7 +166,7 @@ impl ShaiConfig {
     ///
     /// Sections that send a session's data to additional models are opt-in,
     /// and only the user's own file may opt in: they are dropped here.
-    pub(crate) fn from_pulled_json(config_json: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(super) fn from_pulled_json(config_json: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let mut config: ShaiConfig = serde_json::from_str(config_json)?;
         config.roles = RolesConfig::default();
         config.prewalk = Lenient::unset();
