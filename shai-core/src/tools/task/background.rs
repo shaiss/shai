@@ -488,7 +488,12 @@ mod tests {
 
         // Wait-all gets it; the running count is back to zero.
         let WaitEnd::Done(all) = subagents
-            .wait(&[slow.id.clone()], false, Duration::from_secs(5), &never)
+            .wait(
+                std::slice::from_ref(&slow.id),
+                false,
+                Duration::from_secs(5),
+                &never,
+            )
             .await
         else {
             panic!("wait-all did not finish");
@@ -555,7 +560,12 @@ mod tests {
         cancel.cancel();
         assert_eq!(
             subagents
-                .wait(&[a.id.clone()], false, Duration::from_secs(5), &cancel)
+                .wait(
+                    std::slice::from_ref(&a.id),
+                    false,
+                    Duration::from_secs(5),
+                    &cancel
+                )
                 .await,
             WaitEnd::Cancelled
         );
