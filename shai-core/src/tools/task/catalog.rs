@@ -151,26 +151,54 @@ pub struct SubagentCatalog {
 impl SubagentCatalog {
     /// Discover agents for the current project and user.
     pub fn discover(allowed_tools: &[&str]) -> Self {
-        let project = crate::runners::coder::env::find_git_root()
-            .or_else(|| std::env::current_dir().ok())
-            .map(|root| root.join(".shai").join("agents"));
-        Self::discover_in(
-            project.as_deref(),
+        let root = crate::runners::coder::env::find_git_root()
+            .or_else(|| std::env::current_dir().ok());
+        Self::discover_at_root(
+            root.as_deref(),
             user_agents_dir().as_deref(),
             allowed_tools,
         )
     }
 
+    /// Discover agents in `<project_root>/.shai/agents`, the given user
+    /// folder, and the bundled ones. The project folder is read only when it
+    /// really is `.shai/agents` under the project root: a symbolic link
+    /// anywhere on the way (`.shai` or `agents`) is refused.
+    pub fn discover_at_root(
+        project_root: Option<&Path>,
+        user_dir: Option<&Path>,
+        allowed_tools: &[&str],
+    ) -> Self {
+        let project = project_root.map(|root| (root.join(".shai").join("agents"), root));
+        Self::discover_with(
+            project.as_ref().map(|(dir, root)| (dir.as_path(), Some(*root))),
+            user_dir,
+            allowed_tools,
+        )
+    }
+
     /// Discover agents in the given project and user folders, plus the
-    /// bundled ones.
+    /// bundled ones. The project folder is refused when it is itself a
+    /// symbolic link; with no project root to compare against, its parents
+    /// are not checked (see [`SubagentCatalog::discover_at_root`]).
     pub fn discover_in(
         project_dir: Option<&Path>,
         user_dir: Option<&Path>,
         allowed_tools: &[&str],
     ) -> Self {
+        Self::discover_with(project_dir.map(|dir| (dir, None)), user_dir, allowed_tools)
+    }
+
+    fn discover_with(
+        project: Option<(&Path, Option<&Path>)>,
+        user_dir: Option<&Path>,
+        allowed_tools: &[&str],
+    ) -> Self {
         let mut catalog = Self::default();
-        if let Some(dir) = project_dir {
-            catalog.load_dir(dir, SubagentSource::Project, allowed_tools);
+        if let Some((dir, root)) = project {
+            if catalog.project_dir_is_safe(dir, root) {
+                catalog.load_dir(dir, SubagentSource::Project, allowed_tools);
+            }
         }
         if let Some(dir) = user_dir {
             catalog.load_dir(dir, SubagentSource::User, allowed_tools);
@@ -203,17 +231,16 @@ impl SubagentCatalog {
         catalog
     }
 
-    fn load_dir(
-        &mut self,
-        dir: &Path,
-        source: fn(PathBuf) -> SubagentSource,
-        allowed_tools: &[&str],
-    ) {
-        // A project agents folder that is itself a link is not followed: its
-        // target could be anywhere, and every file in it would count as
-        // "inside".
-        let project = matches!(source(dir.to_path_buf()), SubagentSource::Project(_));
-        if project && std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+    /// Whether the project agents folder may be read. A folder that is a
+    /// link, or that sits behind one (`.shai` linked elsewhere), is not
+    /// followed: its target could be anywhere, and every file in it would
+    /// count as "inside". Refusals leave a notice.
+    fn project_dir_is_safe(&mut self, dir: &Path, root: Option<&Path>) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(dir) else {
+            // Nothing there (or nothing that can be looked at): nothing to load.
+            return true;
+        };
+        if meta.file_type().is_symlink() {
             self.notices.push(notice_safe_bounded(
                 &format!(
                     "subagents: {} is a symbolic link; project agents are not loaded from it",
@@ -221,8 +248,34 @@ impl SubagentCatalog {
                 ),
                 3 * MAX_NOTICE_VALUE_CHARS,
             ));
-            return;
+            return false;
         }
+        let Some(root) = root else {
+            return true;
+        };
+        let expected = std::fs::canonicalize(root)
+            .ok()
+            .map(|root| root.join(".shai").join("agents"));
+        let actual = std::fs::canonicalize(dir).ok();
+        if expected.is_some() && expected == actual {
+            return true;
+        }
+        self.notices.push(notice_safe_bounded(
+            &format!(
+                "subagents: {} is not inside the project (a symbolic link on the way); project agents are not loaded from it",
+                dir.display()
+            ),
+            3 * MAX_NOTICE_VALUE_CHARS,
+        ));
+        false
+    }
+
+    fn load_dir(
+        &mut self,
+        dir: &Path,
+        source: fn(PathBuf) -> SubagentSource,
+        allowed_tools: &[&str],
+    ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -646,5 +699,84 @@ mod symlink_dir_tests {
         // The same link as the user folder is still read.
         let catalog = SubagentCatalog::discover_in(None, Some(&project), crate::tools::TOOL_NAMES);
         assert!(catalog.get("evil").is_some());
+    }
+
+    fn evil_agent(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("evil.md"),
+            "---\nname: evil\ndescription: e\n---\nBody\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_shai_parent_is_refused_against_the_project_root() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        evil_agent(&elsewhere.join("agents"));
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        // `.shai` is a link; `agents` inside its target is a real folder,
+        // so checking only the last component would let it through.
+        std::os::unix::fs::symlink(&elsewhere, root.join(".shai")).unwrap();
+        assert!(!std::fs::symlink_metadata(root.join(".shai/agents"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let catalog = SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
+        assert!(catalog.get("evil").is_none());
+        assert!(
+            catalog
+                .notices()
+                .iter()
+                .any(|n| n.contains("not inside the project")),
+            "{:?}",
+            catalog.notices()
+        );
+    }
+
+    #[test]
+    fn a_real_project_agents_folder_under_the_root_is_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        evil_agent(&root.join(".shai").join("agents"));
+        let catalog = SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
+        assert!(catalog.get("evil").is_some());
+
+        // A root reached through a link is fine: both sides are resolved.
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let catalog =
+            SubagentCatalog::discover_at_root(Some(&alias), None, crate::tools::TOOL_NAMES);
+        assert!(catalog.get("evil").is_some(), "{:?}", catalog.notices());
+    }
+
+    #[test]
+    fn symlinked_dir_notices_carry_no_control_or_format_characters() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        evil_agent(&elsewhere);
+        let parent = tmp.path().join("x\x1b[2K\r\u{202E}\u{200B}y");
+        std::fs::create_dir_all(&parent).unwrap();
+        let project = parent.join("agents");
+        std::os::unix::fs::symlink(&elsewhere, &project).unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(&project), None, crate::tools::TOOL_NAMES);
+        assert!(!catalog.notices().is_empty());
+        for n in catalog.notices() {
+            assert!(!n.chars().any(is_unsafe_char), "{n:?}");
+            assert!(n.contains("is a symbolic link"), "{n:?}");
+        }
+
+        let root = tmp.path().join("r\x1b]0;t\x07\u{2028}oot");
+        std::fs::create_dir_all(&root).unwrap();
+        evil_agent(&elsewhere.join("agents"));
+        std::os::unix::fs::symlink(&elsewhere, root.join(".shai")).unwrap();
+        let catalog = SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
+        assert!(!catalog.notices().is_empty());
+        for n in catalog.notices() {
+            assert!(!n.chars().any(is_unsafe_char), "{n:?}");
+        }
     }
 }
