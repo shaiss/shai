@@ -1573,6 +1573,10 @@ mod tests {
 
     #[test]
     fn the_primary_config_refuses_an_empty_provider_list() {
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        // An inherited or concurrent override would turn the expected error
+        // into InvalidPolicy.
+        let _policy = crate::config::test_env::AnonymousFallbackEnvGuard::cleared();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("auth.config.json");
         let legacy = dir.path().join("auth.config");
