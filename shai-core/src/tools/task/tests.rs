@@ -2565,7 +2565,15 @@ async fn the_suspension_ends_when_calls_complete_normally() {
         parent.spawn(serde_json::json!({"task": "t1"})),
         parent.spawn(serde_json::json!({"task": "t2"}))
     );
-    let _ = (r1, r2);
+    // Both calls ran to a report: the suspension was lifted by a normal
+    // completion, not by an error before the subagent started.
+    for result in [&r1, &r2] {
+        assert!(result.is_success(), "{result:?}");
+        assert!(
+            matches!(result, ToolResult::Success { output, .. } if output.starts_with("[subagent task")),
+            "{result:?}"
+        );
+    }
     assert_eq!(
         cache
             .read_suspended
