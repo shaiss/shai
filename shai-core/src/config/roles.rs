@@ -756,8 +756,14 @@ pub enum PrimaryConfigError {
     #[error("{0}")]
     InvalidPolicy(String),
 
-    /// The file or setting refused startup (for example `anonymous_fallback: deny`
-    /// with anonymous OVH or a broken `roles` section).
+    /// The file selects anonymous OVH while `anonymous_fallback` is `deny`.
+    /// Kept apart from [`Self::Other`] so a recorded result still carries the
+    /// `deny` decision for a keyless agent, as [`Self::Missing`] does.
+    #[error("{0}")]
+    AnonymousDenied(String),
+
+    /// The file or setting refused startup (for example a broken `roles`
+    /// section).
     #[error("{0}")]
     Other(String),
 }
@@ -856,10 +862,14 @@ impl ShaiConfig {
         if let Err(err @ PrimaryConfigError::InvalidPolicy(_)) = primary {
             return Err(err.clone());
         }
-        // `Missing` is only ever produced by a `deny` decision (see
-        // `primary_from_with_env`). Keep that decision even if the
-        // environment no longer says `deny` when this check runs.
-        if matches!(primary, Err(PrimaryConfigError::Missing)) {
+        // `Missing` and `AnonymousDenied` are only ever produced by a `deny`
+        // decision (see `primary_from_with_env`). Keep that decision even if
+        // the environment no longer says `deny` when this check runs. A
+        // keyed agent still passes it: that is the own-key exception.
+        if matches!(
+            primary,
+            Err(PrimaryConfigError::Missing | PrimaryConfigError::AnonymousDenied(_))
+        ) {
             resolution.mode = AnonymousFallbackMode::Deny;
         }
         if situation == FallbackSituation::AnonymousOvh {
@@ -922,7 +932,7 @@ impl ShaiConfig {
                 if resolution.mode == AnonymousFallbackMode::Deny
                     && config.selected_is_anonymous_ovh()
                 {
-                    return Err(PrimaryConfigError::Other(deny_message(
+                    return Err(PrimaryConfigError::AnonymousDenied(deny_message(
                         FallbackSituation::AnonymousOvh,
                     )));
                 }
@@ -968,6 +978,17 @@ impl ShaiConfig {
                 Self::load_for_roles_from(&config_path, &legacy_path)
             }
             _ => Err(RoleError::ConfigMissing),
+        }
+    }
+
+    /// [`ShaiConfig::load_for_roles`] for the file [`ShaiConfig::save`]
+    /// writes only: the legacy `auth.config` is never read in its place. For
+    /// a caller that has just saved and wants that file back; a missing one
+    /// is [`RoleError::ConfigMissing`].
+    pub fn load_saved_for_roles() -> Result<ShaiConfig, RoleError> {
+        match Self::config_path() {
+            Ok(config_path) => Self::load_for_roles_from(&config_path, &config_path),
+            Err(_) => Err(RoleError::ConfigMissing),
         }
     }
 
@@ -1432,6 +1453,8 @@ mod tests {
     #[test]
     fn the_primary_config_respects_anonymous_fallback_setting() {
         let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        // An inherited override would change the snapshot check below.
+        let _policy = crate::config::test_env::AnonymousFallbackEnvGuard::cleared();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("auth.config.json");
         let legacy = dir.path().join("auth.config");
@@ -2803,6 +2826,58 @@ mod tests {
             keyed_result.is_ok(),
             "an agent with its own key still loads: {keyed_result:?}"
         );
+    }
+
+    #[test]
+    fn a_recorded_file_deny_with_anonymous_ovh_keeps_deny_for_named_agents() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _policy = crate::config::test_env::AnonymousFallbackEnvGuard::cleared();
+
+        // The file itself selects anonymous OVH and sets `deny`; the
+        // environment override is unset.
+        let config: ShaiConfig = serde_json::from_str(
+            r#"{"providers":[{"provider":"ovhcloud","env_vars":{"OVH_BASE_URL":"https://example.invalid/v1"},"model":"Qwen3-32B","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+        )
+        .unwrap();
+        let recorded = ShaiConfig::primary_from_with_env(Ok(config), None).unwrap_err();
+        assert!(
+            matches!(recorded, PrimaryConfigError::AnonymousDenied(_)),
+            "{recorded:?}"
+        );
+        assert!(recorded.is_refused_start());
+
+        let keyless = std::collections::HashMap::from([(
+            "OLLAMA_BASE_URL".to_string(),
+            "http://127.0.0.1:9/v1".to_string(),
+        )]);
+        let keyed = std::collections::HashMap::from([(
+            "OPENAI_API_KEY".to_string(),
+            "sk-test-FAKE-0000".to_string(),
+        )]);
+        let keyless_result =
+            ShaiConfig::enforce_provider_anonymous_fallback("ollama", &keyless, Err(&recorded));
+        let inherits = ShaiConfig::enforce_fallback_situation(
+            FallbackSituation::MissingConfig,
+            Err(&recorded),
+        );
+        let keyed_result =
+            ShaiConfig::enforce_provider_anonymous_fallback("openai", &keyed, Err(&recorded));
+        let anonymous = ShaiConfig::enforce_provider_anonymous_fallback(
+            "ovhcloud",
+            &std::collections::HashMap::new(),
+            Err(&recorded),
+        );
+
+        assert!(
+            keyless_result.is_err(),
+            "a keyless named agent must keep the file's deny decision"
+        );
+        assert!(inherits.is_err(), "an inheriting agent must be refused too");
+        assert!(
+            keyed_result.is_ok(),
+            "an agent with its own key still loads: {keyed_result:?}"
+        );
+        assert!(anonymous.is_err(), "anonymous OVH stays refused");
     }
 
     #[test]

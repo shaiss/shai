@@ -277,14 +277,19 @@ impl SessionOptions {
     }
 
     /// Re-read the auth config after `/auth` saved it, and use it as the
-    /// snapshot that later agent switches build from.
+    /// snapshot that later agent switches build from. Only the file `/auth`
+    /// saved counts: if it has gone, the legacy `auth.config` is not read in
+    /// its place ([`StartupRefresh::SavedFileMissing`]).
     ///
     /// Without a recorded snapshot there is nothing to refresh: every load
     /// already reads the file. See [`StartupRefresh`] for what the caller
     /// gets back.
     pub fn refresh_startup_primary_from_disk(&mut self) -> StartupRefresh {
         let env_setting = env_anonymous_fallback();
-        self.refresh_startup_primary_from(ShaiConfig::load_for_roles(), env_setting.as_deref())
+        self.refresh_startup_primary_from(
+            ShaiConfig::load_saved_for_roles(),
+            env_setting.as_deref(),
+        )
     }
 
     /// [`SessionOptions::refresh_startup_primary_from_disk`] with the load
