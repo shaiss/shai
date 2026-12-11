@@ -1569,7 +1569,9 @@ mod tests {
             },
         );
         config.apply_secret_scrubbing();
-        let scrubbed = shai_llm::secrets::SecretScrubber::with_environment(vec![])
+        // A scrubber of the process environment: the one that follows what
+        // the process remembers.
+        let scrubbed = shai_llm::secrets::SecretScrubber::new()
             .scrub_text(&format!("connect with {password} to mcp.example.test"));
         assert!(!scrubbed.contains(&password), "{scrubbed}");
         assert!(scrubbed.contains("mcp.example.test"), "{scrubbed}");
@@ -1612,11 +1614,13 @@ mod tests {
     #[test]
     fn the_anonymous_fallback_guard_is_the_same_with_a_scrub_entry_or_without() {
         let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        // The variable is left unset rather than set to a value: tests that
+        // read it without the lock must not see a value this one put there.
         let previous = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
         let previous_scrub = std::env::var_os(shai_llm::secrets::DISABLE_ENV);
         std::env::remove_var(shai_llm::secrets::DISABLE_ENV);
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
         for with_scrub_entry in [false, true] {
-            std::env::set_var("SHAI_ANONYMOUS_FALLBACK", "deny");
             let snapshot = ShaiConfig::snapshot_applied_env();
             let mut cfg = config_with("openai", &[("OPENAI_API_KEY", "k")]);
             cfg.providers[0]
@@ -1629,8 +1633,8 @@ mod tests {
             }
             cfg.set_env_vars();
             assert_eq!(
-                std::env::var("SHAI_ANONYMOUS_FALLBACK").as_deref(),
-                Ok("deny"),
+                std::env::var_os("SHAI_ANONYMOUS_FALLBACK"),
+                None,
                 "with a scrub entry: {with_scrub_entry}"
             );
             assert_eq!(std::env::var("OPENAI_API_KEY").as_deref(), Ok("k"));

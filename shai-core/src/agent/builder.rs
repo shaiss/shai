@@ -733,7 +733,9 @@ mod tests {
             ("OPENAI_API_KEY".to_string(), plain_key.clone()),
         ];
         remember_agent_secrets("openai", &settings);
-        let scrubber = shai_llm::secrets::SecretScrubber::with_environment(vec![]);
+        // A scrubber of the process environment: the one that follows what
+        // the process remembers.
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
         scrubber.set_enabled(true);
         if !scrubber.is_enabled() {
             return;
