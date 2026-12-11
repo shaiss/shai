@@ -213,9 +213,9 @@ impl std::fmt::Debug for ChatClient {
 impl ChatClient {
     /// Default time to wait for TCP/TLS connect (override: `SHAI_LLM_CONNECT_TIMEOUT_SECS`).
     pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-    /// Default time limit for a full HTTP request including the response body
-    /// (override: `SHAI_LLM_REQUEST_TIMEOUT_SECS`).
-    pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+    /// Default idle time allowed between successive body reads; each successful read
+    /// resets the timer (override: `SHAI_LLM_READ_TIMEOUT_SECS`).
+    pub(crate) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
     /// Create a new chat client
     pub fn new(api_key: String, base_url: String) -> Self {
@@ -232,7 +232,7 @@ impl ChatClient {
     fn build_http_client() -> reqwest::Client {
         reqwest::Client::builder()
             .connect_timeout(Self::connect_timeout_from_env())
-            .timeout(Self::request_timeout_from_env())
+            .read_timeout(Self::read_timeout_from_env())
             .build()
             .expect("failed to build HTTP client")
     }
@@ -244,11 +244,8 @@ impl ChatClient {
         )
     }
 
-    fn request_timeout_from_env() -> Duration {
-        Self::timeout_from_env(
-            "SHAI_LLM_REQUEST_TIMEOUT_SECS",
-            Self::DEFAULT_REQUEST_TIMEOUT,
-        )
+    fn read_timeout_from_env() -> Duration {
+        Self::timeout_from_env("SHAI_LLM_READ_TIMEOUT_SECS", Self::DEFAULT_READ_TIMEOUT)
     }
 
     fn timeout_from_env(var: &str, default: Duration) -> Duration {
@@ -897,17 +894,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_error_from_reqwest_timeout_is_server_error() {
+    async fn chat_error_from_reqwest_connect_failure_is_server_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+
         let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_millis(50))
-            .timeout(Duration::from_millis(100))
+            .connect_timeout(Duration::from_millis(500))
+            .read_timeout(Duration::from_millis(500))
             .build()
             .expect("client");
         let err = client
-            .get("http://192.0.2.1:9/")
+            .get(format!("http://{addr}/"))
             .send()
             .await
-            .expect_err("expected timeout or connect error");
+            .expect_err("expected connect error");
         let chat_err = ChatClient::chat_error_from_reqwest(err);
         assert!(
             matches!(chat_err, ChatError::Api(APIError::ServerError(_))),
@@ -915,13 +918,118 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn read_timeout_allows_active_trickle_past_idle_budget() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let gap = Duration::from_millis(40);
+        let read_timeout = Duration::from_millis(150);
+        let chunks = 6usize;
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            drain_http_headers(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .expect("write headers");
+            for i in 0..chunks {
+                let payload = format!("{i:05}");
+                let chunk = format!("5\r\n{payload}\r\n");
+                socket
+                    .write_all(chunk.as_bytes())
+                    .await
+                    .expect("write chunk");
+                tokio::time::sleep(gap).await;
+            }
+            socket.write_all(b"0\r\n\r\n").await.expect("write end");
+        });
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(500))
+            .read_timeout(read_timeout)
+            .build()
+            .expect("client");
+        let response = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("request should complete");
+        let text = response.text().await.expect("body");
+        assert_eq!(text.len(), chunks * 5);
+    }
+
+    #[tokio::test]
+    async fn read_timeout_errors_when_stream_stalls() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let read_timeout = Duration::from_millis(120);
+        let stall = Duration::from_millis(400);
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            drain_http_headers(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nchunk\r\n",
+                )
+                .await
+                .expect("write first chunk");
+            tokio::time::sleep(stall).await;
+            let _ = socket.write_all(b"5\r\nchunk\r\n0\r\n\r\n").await;
+        });
+
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(500))
+            .read_timeout(read_timeout)
+            .build()
+            .expect("client");
+        let response = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("headers");
+        let err = response
+            .text()
+            .await
+            .expect_err("expected read stall timeout");
+        let chat_err = ChatClient::chat_error_from_reqwest(err);
+        assert!(
+            matches!(chat_err, ChatError::Api(APIError::ServerError(_))),
+            "{chat_err:?}"
+        );
+    }
+
+    async fn drain_http_headers(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let n = socket.read(&mut chunk).await.expect("read request");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+    }
+
     #[test]
     fn default_http_timeouts() {
         assert_eq!(ChatClient::DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(10));
-        assert_eq!(
-            ChatClient::DEFAULT_REQUEST_TIMEOUT,
-            Duration::from_secs(300)
-        );
+        assert_eq!(ChatClient::DEFAULT_READ_TIMEOUT, Duration::from_secs(120));
     }
 
     #[test]
