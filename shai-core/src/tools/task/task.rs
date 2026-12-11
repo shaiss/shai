@@ -860,6 +860,7 @@ pub(crate) fn last_report(trace: &[ChatMessage]) -> Option<String> {
 }
 
 /// At most `max` characters of `report`, with a note when cut.
+#[cfg(test)]
 pub(crate) fn truncate_report(report: &str, max: usize) -> String {
     truncate_report_within(report, max, usize::MAX)
 }
