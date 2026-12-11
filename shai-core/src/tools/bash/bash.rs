@@ -22,6 +22,63 @@ pub(crate) fn drain_truncation_marker() -> String {
     )
 }
 
+/// Grace period between SIGTERM and SIGKILL when a [`ProcessGroupGuard`] fires.
+#[cfg(unix)]
+const DROP_KILL_GRACE: Duration = Duration::from_millis(100);
+
+/// Kills the command's whole process group if it is dropped while armed.
+///
+/// `execute_command` can be abandoned at any `.await` (the caller's `select!`
+/// on a cancel token, an aborted task, a dropped session). Without a guard the
+/// future is dropped before `kill_process_group` runs, and because the command
+/// runs in its own group, `kill_on_drop` alone would only reach bash itself,
+/// not its children. Drop is synchronous, so SIGTERM is sent immediately and
+/// the SIGKILL follows from a short-lived thread, which works even if the
+/// runtime is already shutting down.
+#[cfg(unix)]
+struct ProcessGroupGuard {
+    pgid: Option<i32>,
+}
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pgid: pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 0),
+        }
+    }
+
+    /// The command finished (or was already killed explicitly): do nothing on drop.
+    fn disarm(&mut self) {
+        self.pgid = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        let Some(pgid) = self.pgid.take() else {
+            return;
+        };
+        unsafe {
+            libc::kill(-pgid, libc::SIGTERM);
+        }
+        let escalated = std::thread::Builder::new()
+            .name("bash-pgroup-kill".into())
+            .spawn(move || {
+                std::thread::sleep(DROP_KILL_GRACE);
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            });
+        if escalated.is_err() {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 struct DrainBuf {
     bytes: Vec<u8>,
     truncated: bool,
@@ -217,12 +274,16 @@ impl BashTool {
 
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(Stdio::null());
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
 
         #[cfg(unix)]
         cmd.process_group(0);
 
         let mut child = cmd.spawn()?;
+        // Declared after `child` so it drops first and signals the whole group.
+        #[cfg(unix)]
+        let mut group_guard = ProcessGroupGuard::new(child.id());
 
         let stdout_buf = Arc::new(Mutex::new(DrainBuf::new()));
         let stderr_buf = Arc::new(Mutex::new(DrainBuf::new()));
@@ -261,6 +322,9 @@ impl BashTool {
         tokio::select! {
             wait_result = child.wait() => {
                 let exit_status = wait_result?;
+                // Normal exit: leave any intentionally backgrounded children alone.
+                #[cfg(unix)]
+                group_guard.disarm();
                 // Process exited: wait for readers to finish draining the pipes.
                 // Still bound the wait so a leaked descendant cannot hang us forever.
                 Self::finish_readers(&mut stdout_task, &mut stderr_task, Duration::from_millis(200)).await;
@@ -269,12 +333,16 @@ impl BashTool {
             }
             _ = cancel_future => {
                 Self::kill_process_group(&mut child).await;
+                #[cfg(unix)]
+                group_guard.disarm();
                 Self::finish_readers(&mut stdout_task, &mut stderr_task, Duration::from_millis(200)).await;
                 Err("Command was cancelled by user".into())
             }
             timed_out = timeout_future => {
                 let timeout_secs = timed_out.expect("timeout_future only completes with Some");
                 Self::kill_process_group(&mut child).await;
+                #[cfg(unix)]
+                group_guard.disarm();
                 Self::finish_readers(&mut stdout_task, &mut stderr_task, Duration::from_millis(200)).await;
                 let stdout_output = Self::snapshot(&stdout_buf);
                 let stderr_output = Self::snapshot(&stderr_buf);

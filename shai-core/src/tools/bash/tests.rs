@@ -424,3 +424,164 @@ async fn test_secret_env_vars_not_inherited() {
         );
     }
 }
+
+// --- cancellation must take the whole process group down (unix) -------------
+
+#[cfg(unix)]
+mod cancel_kills_group {
+    use super::*;
+    use crate::tools::types::ToolResult;
+    use std::path::Path;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    /// bash (leader) -> sh (child) -> sleep (grandchild), plus a direct sleep.
+    /// Each PID is written to its own file in `dir`.
+    const GROUP_CMD: &str = "echo $$ > leader.pid; \
+         sh -c 'echo $$ > child.pid; sleep 300 & echo $! > grandchild.pid; wait' & \
+         sleep 300 & echo $! > sibling.pid; \
+         wait";
+    const PID_FILES: [&str; 4] = ["leader.pid", "child.pid", "grandchild.pid", "sibling.pid"];
+
+    fn params(dir: &Path) -> BashToolParams {
+        BashToolParams {
+            command: GROUP_CMD.to_string(),
+            timeout: Some(120),
+            working_dir: Some(dir.to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        }
+    }
+
+    async fn read_pids(dir: &Path) -> Vec<i32> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pids: Vec<i32> = PID_FILES
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if pids.len() == PID_FILES.len() {
+                return pids;
+            }
+            assert!(Instant::now() < deadline, "children never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Alive means running or stopped; a zombie awaiting reaping is dead.
+    fn is_alive(pid: i32) -> bool {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                stat.rsplit(')')
+                    .next()
+                    .and_then(|rest| rest.trim_start().chars().next())
+                    != Some('Z')
+            }
+            Err(_) => true,
+        }
+    }
+
+    async fn assert_all_dead(pids: &[i32]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive: Vec<i32> = pids.iter().copied().filter(|p| is_alive(*p)).collect();
+            if alive.is_empty() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                for p in &alive {
+                    unsafe { libc::kill(-*p, libc::SIGKILL) };
+                    unsafe { libc::kill(*p, libc::SIGKILL) };
+                }
+                panic!("processes survived cancellation: {alive:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_token_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = CancellationToken::new();
+        let tool = BashTool::new();
+        let p = params(dir.path());
+        let run = tokio::spawn({
+            let token = token.clone();
+            async move { Tool::execute(&tool, p, Some(token)).await }
+        });
+        let pids = read_pids(dir.path()).await;
+        token.cancel();
+        let result = run.await.unwrap();
+        assert!(matches!(result, ToolResult::Error { .. }), "{result:?}");
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path());
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            _ = &mut fut => panic!("command should still be running"),
+            pids = read_pids(dir.path()) => pids,
+        };
+        drop(fut);
+        assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn aborting_the_task_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path());
+        let run = tokio::spawn(async move { Tool::execute(&tool, p, None).await });
+        let pids = read_pids(dir.path()).await;
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert_all_dead(&pids).await;
+    }
+
+    #[test]
+    fn dropping_the_runtime_kills_group_including_grandchildren() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let tool = BashTool::new();
+        let p = params(dir.path());
+        rt.spawn(async move { Tool::execute(&tool, p, None).await });
+        let pids = rt.block_on(read_pids(dir.path()));
+        drop(rt);
+        let check = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        check.block_on(assert_all_dead(&pids));
+    }
+
+    #[tokio::test]
+    async fn normal_exit_leaves_backgrounded_children_alone() {
+        // Disarm on success: a deliberately backgrounded process must survive.
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = BashToolParams {
+            command: "sleep 30 >/dev/null 2>&1 & echo $! > bg.pid".to_string(),
+            timeout: Some(30),
+            working_dir: Some(dir.path().to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        };
+        let result = Tool::execute(&tool, p, None).await;
+        assert!(result.is_success(), "{result:?}");
+        let pid: i32 = std::fs::read_to_string(dir.path().join("bg.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let alive = is_alive(pid);
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        assert!(alive, "backgrounded child was killed on normal exit");
+    }
+}
