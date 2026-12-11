@@ -642,6 +642,9 @@ struct Matcher {
     needles: HashMap<String, usize>,
     /// Whether the secret at the same index is left alone inside a word.
     boundaries: Vec<bool>,
+    /// The needles by their first byte, the longest first: what else can
+    /// start where a longer one was turned down.
+    by_first_byte: HashMap<u8, Vec<(String, usize)>>,
     regex: Option<Regex>,
 }
 
@@ -672,6 +675,15 @@ impl Matcher {
                     .ok()
             })
             .flatten();
+        let mut by_first_byte: HashMap<u8, Vec<(String, usize)>> = HashMap::new();
+        for needle in &ordered {
+            if let Some(first) = needle.bytes().next() {
+                by_first_byte
+                    .entry(first)
+                    .or_default()
+                    .push(((*needle).clone(), needles[*needle]));
+            }
+        }
         let boundaries = known
             .iter()
             .map(|secret| needs_boundaries(&secret.value))
@@ -680,8 +692,22 @@ impl Matcher {
             known,
             needles,
             boundaries,
+            by_first_byte,
             regex,
         }
+    }
+
+    /// The longest needle shorter than `longer` bytes that starts at `start`
+    /// and may be replaced there: when a secret is turned down because it
+    /// runs into a word, a shorter one it begins with can still stand alone.
+    fn shorter_at(&self, text: &str, start: usize, longer: usize) -> Option<(usize, usize, usize)> {
+        let rest = &text[start..];
+        let candidates = self.by_first_byte.get(rest.as_bytes().first()?)?;
+        candidates
+            .iter()
+            .filter(|(needle, _)| needle.len() < longer && rest.starts_with(needle.as_str()))
+            .map(|(needle, index)| (start, start + needle.len(), *index))
+            .find(|(start, end, index)| self.accepts(text, *start, *end, *index))
     }
 
     /// True if the match `start..end` of the secret at `index` may be
@@ -707,9 +733,14 @@ impl Matcher {
                         break;
                     };
                     let index = self.needles[hit.as_str()];
-                    if self.accepts(text, hit.start(), hit.end(), index) {
-                        found.push((hit.start(), hit.end(), index));
-                        at = hit.end();
+                    let accepted = if self.accepts(text, hit.start(), hit.end(), index) {
+                        Some((hit.start(), hit.end(), index))
+                    } else {
+                        self.shorter_at(text, hit.start(), hit.len())
+                    };
+                    if let Some(accepted) = accepted {
+                        found.push(accepted);
+                        at = accepted.1;
                     } else {
                         // Look again from the next character.
                         let width = text[hit.start()..]
@@ -720,18 +751,23 @@ impl Matcher {
                     }
                 }
             }
-            // Too many or too large values for one pattern: look for each
-            // one, then keep the first of those that overlap, the longest
-            // first. The text is read once, so that nothing that is put in
-            // is looked at again.
+            // Too many or too large values for one pattern: look for every
+            // place each one is, also where they overlap, then keep the
+            // first of those that overlap, the longest first. The text is
+            // read once, so that nothing that is put in is looked at again.
             None => {
                 let mut candidates = Vec::new();
                 for (needle, index) in &self.needles {
-                    for (start, _) in text.match_indices(needle.as_str()) {
+                    let mut from = 0;
+                    while let Some(found) = text.get(from..).and_then(|rest| rest.find(needle.as_str())) {
+                        let start = from + found;
                         let end = start + needle.len();
                         if self.accepts(text, start, end, *index) {
                             candidates.push((start, end, *index));
                         }
+                        // On from the next character, so that a place
+                        // where it overlaps itself is not missed.
+                        from = start + text[start..].chars().next().map_or(1, |c| c.len_utf8());
                     }
                 }
                 candidates.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));

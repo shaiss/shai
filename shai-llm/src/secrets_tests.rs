@@ -1494,3 +1494,41 @@ fn a_private_key_marker_followed_by_a_word_is_left_alone() {
         );
     }
 }
+
+#[test]
+fn a_shorter_value_where_a_longer_one_is_turned_down_is_still_replaced() {
+    // Each case: the known values, the text, and what is sent. Both ways of
+    // looking for values give the same answer.
+    let cases: [(&[&str], &str, &str); 3] = [
+        // The longer value runs into a word; the shorter one it starts
+        // with stands alone.
+        (
+            &["https://example.test/A1", "https://example.test/A1/end"],
+            "see https://example.test/A1/endx now",
+            "see __SHAI_SECRET_1__/endx now",
+        ),
+        (
+            &["alpha-beta", "alpha-beta-gamma"],
+            "alpha-beta-gammax",
+            "__SHAI_SECRET_1__-gammax",
+        ),
+        // A value that overlaps itself, after another one.
+        (
+            &["Prefix9a1", "a1a1a1a1"],
+            "Prefix9a1a1a1a1a1",
+            "__SHAI_SECRET_1____SHAI_SECRET_2__",
+        ),
+    ];
+    for (values, text, expected) in cases {
+        for one_by_one in [false, true] {
+            let scrubber = scrubber_with(&[]);
+            for value in values {
+                scrubber.remember(value);
+            }
+            if one_by_one {
+                scrubber.look_for_values_one_by_one();
+            }
+            assert_eq!(scrubber.scrub_text(text), expected, "{text} {one_by_one}");
+        }
+    }
+}
