@@ -138,6 +138,54 @@ fn provider_error(prefix: &str, error: &Value) -> APIError {
 }
 
 /// Render a provider error object (`{"code": .., "message": ..}`) or plain value.
+/// True when the payload is a top-level `error` with no non-empty `choices`
+/// (OpenRouter may send this as the first SSE data event on HTTP 200).
+fn is_error_only_payload(json: &Value) -> bool {
+    let has_choices = json
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|c| !c.is_empty());
+    !has_choices && json.get("error").is_some_and(|e| !e.is_null())
+}
+
+const SSE_STREAM_DEFAULT_MAX_RETRIES: usize = 3;
+const SSE_STREAM_RETRY_BASE_DELAY_MS: u64 = 1000;
+const SSE_STREAM_MAX_RETRY_AFTER_MS: u64 = 300_000;
+
+fn sse_stream_max_retries() -> usize {
+    std::env::var("SHAI_LLM_MAX_RETRIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(SSE_STREAM_DEFAULT_MAX_RETRIES)
+}
+
+fn chat_error_is_retryable(error: &ChatError) -> bool {
+    match error {
+        ChatError::RateLimited(_) => true,
+        ChatError::Api(api_error) => chat_api_error_is_retryable(api_error),
+    }
+}
+
+fn chat_api_error_is_retryable(error: &APIError) -> bool {
+    match error {
+        APIError::InvalidRequestError(_)
+        | APIError::AuthenticationError(_)
+        | APIError::PermissionError(_)
+        | APIError::NotFoundError(_) => false,
+        APIError::UnknownError(status, _) => !matches!(status, 400 | 401 | 403 | 404),
+        _ => true,
+    }
+}
+
+fn chat_error_retry_delay_ms(error: &ChatError, attempt: usize) -> u64 {
+    if let Some(retry_after) = error.retry_after() {
+        return retry_after
+            .as_millis()
+            .min(SSE_STREAM_MAX_RETRY_AFTER_MS as u128) as u64;
+    }
+    SSE_STREAM_RETRY_BASE_DELAY_MS * (1 << attempt)
+}
+
 fn describe_provider_error(error: &Value) -> String {
     let message = error.get("message").and_then(Value::as_str);
     let code = error.get("code").map(|c| match c {
@@ -325,24 +373,25 @@ impl ChatClient {
         Ok(completion_response)
     }
 
-    /// Chat completion streaming with JSON hooks
-    pub async fn chat_completion_stream<H: JsonHooks + 'static>(
+    /// Open an SSE chat stream and read through the first data event (if any).
+    ///
+    /// An error-only first payload is returned as [`ChatError`] so callers can
+    /// retry before any chunk is yielded. Other first-event failures are queued
+    /// for the stream consumer.
+    async fn open_chat_sse_stream<H: JsonHooks>(
         &self,
-        parameters: &ChatCompletionParameters,
-        hooks: H,
+        json: &Value,
+        hooks: &H,
     ) -> Result<
-        Pin<Box<dyn Stream<Item = Result<ChatCompletionChunkResponse, APIError>> + Send>>,
+        (
+            EventSource,
+            Option<Result<ChatCompletionChunkResponse, APIError>>,
+        ),
         ChatError,
     > {
-        // Serialize to JSON and apply before_send hook
-        let mut json =
-            serde_json::to_value(parameters).map_err(|e| APIError::ParseError(e.to_string()))?;
-        json = hooks.before_send(json).await?;
-
-        // Create event source for streaming
         let mut event_source = self
             .build_request(Method::POST, "/chat/completions", "application/json")
-            .json(&json)
+            .json(json)
             .eventsource()
             .map_err(|e| APIError::ParseError(e.to_string()))?;
 
@@ -379,37 +428,121 @@ impl ChatClient {
             }
         }
 
-        // Return stream that processes events
+        let first_chunk = loop {
+            match event_source.next().await {
+                Some(Ok(Event::Open)) => continue,
+                Some(Ok(Event::Message(message))) => {
+                    if message.data == "[DONE]" {
+                        return Err(ChatError::Api(APIError::StreamError(
+                            "event stream ended before first data event".to_string(),
+                        )));
+                    }
+                    break match Self::parse_sse_data_message(message.data, hooks).await {
+                        Ok(inner) => Some(inner),
+                        Err(e) => return Err(ChatError::Api(e)),
+                    };
+                }
+                Some(Err(e)) => {
+                    return Err(ChatError::Api(APIError::StreamError(e.to_string())));
+                }
+                None => {
+                    return Err(ChatError::Api(APIError::StreamError(
+                        "event stream closed before first data event".to_string(),
+                    )));
+                }
+            }
+        };
+
+        Ok((event_source, first_chunk))
+    }
+
+    async fn parse_sse_data_message<H: JsonHooks>(
+        data: String,
+        hooks: &H,
+    ) -> Result<Result<ChatCompletionChunkResponse, APIError>, APIError> {
+        let json = serde_json::from_str::<Value>(&data)
+            .map_err(|e| APIError::ParseError(e.to_string()))?;
+        let mut modified_json = hooks.after_receive_stream(json).await?;
+        let error_only = is_error_only_payload(&modified_json);
+        if let Err(e) = normalize_finish_reasons(&mut modified_json) {
+            if error_only {
+                return Err(e);
+            }
+            return Ok(Err(e));
+        }
+        let chunk = serde_json::from_value::<ChatCompletionChunkResponse>(modified_json)
+            .map_err(|e| APIError::ParseError(e.to_string()))?;
+        Ok(Ok(chunk))
+    }
+
+    async fn process_sse_message<H: JsonHooks>(
+        data: String,
+        hooks: &H,
+    ) -> Option<Result<ChatCompletionChunkResponse, APIError>> {
+        if data == "[DONE]" {
+            return None;
+        }
+        match Self::parse_sse_data_message(data, hooks).await {
+            Ok(result) => Some(result),
+            Err(e) => Some(Err(e)),
+        }
+    }
+
+    /// Chat completion streaming with JSON hooks
+    pub async fn chat_completion_stream<H: JsonHooks + 'static>(
+        &self,
+        parameters: &ChatCompletionParameters,
+        hooks: H,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<ChatCompletionChunkResponse, APIError>> + Send>>,
+        ChatError,
+    > {
+        // Serialize to JSON and apply before_send hook
+        let mut json =
+            serde_json::to_value(parameters).map_err(|e| APIError::ParseError(e.to_string()))?;
+        json = hooks.before_send(json).await?;
+
+        let max_retries = sse_stream_max_retries();
+        let mut last_error: Option<ChatError> = None;
+        let (mut event_source, first_chunk) = 'retry: {
+            for attempt in 0..=max_retries {
+                match self.open_chat_sse_stream(&json, &hooks).await {
+                    Ok(opened) => break 'retry opened,
+                    Err(error) => {
+                        if attempt < max_retries && chat_error_is_retryable(&error) {
+                            let delay_ms = chat_error_retry_delay_ms(&error, attempt);
+                            tracing::warn!(
+                                target: "shai_llm::chat",
+                                "SSE stream failed before first chunk (attempt {}/{}), retrying in {}ms: {}",
+                                attempt + 1,
+                                max_retries + 1,
+                                delay_ms,
+                                error
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                            last_error = Some(error);
+                            continue;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            return Err(last_error.unwrap_or_else(|| {
+                ChatError::Api(APIError::StreamError("SSE stream open failed".to_string()))
+            }));
+        };
+
         let stream = async_stream::stream! {
-            let mut event_source = event_source;
+            if let Some(first) = first_chunk {
+                yield first;
+            }
             while let Some(event) = event_source.next().await {
                 match event {
                     Ok(Event::Open) => {}
                     Ok(Event::Message(message)) => {
-                        if message.data == "[DONE]" {
-                            break;
-                        }
-
-                        // Parse the event data
-                        match serde_json::from_str::<Value>(&message.data) {
-                            Ok(json) => {
-                                // Apply after_receive_stream hook
-                                match hooks.after_receive_stream(json).await {
-                                    Ok(mut modified_json) => {
-                                        if let Err(e) = normalize_finish_reasons(&mut modified_json) {
-                                            yield Err(e);
-                                            break;
-                                        }
-                                        // Deserialize the modified JSON
-                                        match serde_json::from_value::<ChatCompletionChunkResponse>(modified_json) {
-                                            Ok(chunk) => yield Ok(chunk),
-                                            Err(e) => yield Err(APIError::ParseError(e.to_string())),
-                                        }
-                                    }
-                                    Err(e) => yield Err(e),
-                                }
-                            }
-                            Err(e) => yield Err(APIError::ParseError(e.to_string())),
+                        match Self::process_sse_message(message.data, &hooks).await {
+                            Some(item) => yield item,
+                            None => break,
                         }
                     }
                     Err(e) => yield Err(APIError::StreamError(e.to_string())),
@@ -744,7 +877,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_error_only_event_keeps_provider_message() {
+    async fn stream_error_only_first_event_fails_before_stream() {
         let body = "data: {\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"}}\n\ndata: [DONE]\n\n";
         let mut server = mockito::Server::new_async().await;
         server
@@ -756,16 +889,69 @@ mod tests {
             .await;
 
         let client = ChatClient::new("test-key".into(), server.url());
-        let mut stream = client
+        let err = match client
             .chat_completion_stream(&sample_params(), NoHooks)
             .await
-            .expect("stream should open");
-        match stream.next().await.expect("first item") {
-            Err(APIError::ServerError(message)) => {
+        {
+            Err(err) => err,
+            Ok(_) => panic!("error-only first event should fail before returning the stream"),
+        };
+        match err {
+            ChatError::Api(APIError::ServerError(message)) => {
                 assert!(message.contains("Rate limit exceeded"), "{}", message)
             }
             other => panic!("expected ServerError, got {:?}", other),
         }
+    }
+
+    #[tokio::test]
+    async fn stream_retries_error_only_first_event() {
+        let error_body =
+            "data: {\"error\":{\"code\":502,\"message\":\"temporary provider failure\"}}\n\ndata: [DONE]\n\n";
+        let ok_chunk = r#"{"id":"chatcmpl-retry","object":"chat.completion.chunk","created":1700000000,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
+        let ok_body = format!("data: {}\n\ndata: [DONE]\n\n", ok_chunk);
+
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body(ok_body)
+            .create_async()
+            .await;
+        server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body(error_body)
+            .create_async()
+            .await;
+
+        let client = ChatClient::new("test-key".into(), server.url());
+        let mut stream = client
+            .chat_completion_stream(&sample_params(), NoHooks)
+            .await
+            .expect("retries should open the stream after a transient first event");
+
+        let chunk = stream
+            .next()
+            .await
+            .expect("one chunk")
+            .expect("chunk should parse");
+        assert_eq!(chunk.id.as_deref(), Some("chatcmpl-retry"));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[test]
+    fn error_only_payload_detection() {
+        let err_only = serde_json::json!({"error": {"code": 429, "message": "nope"}});
+        assert!(is_error_only_payload(&err_only));
+
+        let with_choices = serde_json::json!({
+            "error": {"code": 429, "message": "nope"},
+            "choices": [{"index": 0, "delta": {"content": "x"}}]
+        });
+        assert!(!is_error_only_payload(&with_choices));
     }
 
     #[test]
