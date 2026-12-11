@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
+use std::time::Duration;
 
 use crate::error::{retry_after_from_headers, RateLimitedError};
 
@@ -177,6 +178,14 @@ pub struct NoHooks;
 #[async_trait]
 impl JsonHooks for NoHooks {}
 
+fn timeout_from_secs_str(value: Option<&str>, default: Duration) -> Duration {
+    value
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(default)
+}
+
 /// Flexible chat client
 #[derive(Clone)]
 pub struct ChatClient {
@@ -202,15 +211,56 @@ impl std::fmt::Debug for ChatClient {
 }
 
 impl ChatClient {
+    /// Default time to wait for TCP/TLS connect (override: `SHAI_LLM_CONNECT_TIMEOUT_SECS`).
+    pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Default time limit for a full HTTP request including the response body
+    /// (override: `SHAI_LLM_REQUEST_TIMEOUT_SECS`).
+    pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
     /// Create a new chat client
     pub fn new(api_key: String, base_url: String) -> Self {
         Self {
-            http_client: reqwest::Client::new(),
+            http_client: Self::build_http_client(),
             base_url,
             api_key,
             headers: None,
             organization: None,
             project: None,
+        }
+    }
+
+    fn build_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .connect_timeout(Self::connect_timeout_from_env())
+            .timeout(Self::request_timeout_from_env())
+            .build()
+            .expect("failed to build HTTP client")
+    }
+
+    fn connect_timeout_from_env() -> Duration {
+        Self::timeout_from_env(
+            "SHAI_LLM_CONNECT_TIMEOUT_SECS",
+            Self::DEFAULT_CONNECT_TIMEOUT,
+        )
+    }
+
+    fn request_timeout_from_env() -> Duration {
+        Self::timeout_from_env(
+            "SHAI_LLM_REQUEST_TIMEOUT_SECS",
+            Self::DEFAULT_REQUEST_TIMEOUT,
+        )
+    }
+
+    fn timeout_from_env(var: &str, default: Duration) -> Duration {
+        timeout_from_secs_str(std::env::var(var).ok().as_deref(), default)
+    }
+
+    /// Map a transport-layer failure to a [`ChatError`] that the retry layer can classify.
+    pub(crate) fn chat_error_from_reqwest(error: reqwest::Error) -> ChatError {
+        if error.is_timeout() || error.is_connect() {
+            ChatError::Api(APIError::ServerError(format!("HTTP client error: {error}")))
+        } else {
+            ChatError::Api(APIError::ParseError(error.to_string()))
         }
     }
 
@@ -282,7 +332,7 @@ impl ChatClient {
                     Err(Self::error_from_status(status, retry_after, error_text))
                 }
             }
-            Err(error) => Err(ChatError::Api(APIError::ParseError(error.to_string()))),
+            Err(error) => Err(Self::chat_error_from_reqwest(error)),
         }
     }
 
@@ -310,7 +360,7 @@ impl ChatClient {
         let response_text = response
             .text()
             .await
-            .map_err(|error| APIError::ParseError(error.to_string()))?;
+            .map_err(Self::chat_error_from_reqwest)?;
 
         let mut response_json: Value = serde_json::from_str(&response_text)
             .map_err(|e| APIError::ParseError(e.to_string()))?;
@@ -824,6 +874,54 @@ mod tests {
         let mut json = serde_json::json!({"error": {"code": 401, "message": "invalid key"}});
         let err = normalize_finish_reasons(&mut json).unwrap_err();
         assert!(matches!(err, APIError::AuthenticationError(_)), "{:?}", err);
+    }
+
+    #[test]
+    fn timeout_from_secs_str_uses_default_and_parses_override() {
+        assert_eq!(
+            timeout_from_secs_str(None, Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            timeout_from_secs_str(Some("45"), Duration::from_secs(10)),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            timeout_from_secs_str(Some("nope"), Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            timeout_from_secs_str(Some("0"), Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_error_from_reqwest_timeout_is_server_error() {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(50))
+            .timeout(Duration::from_millis(100))
+            .build()
+            .expect("client");
+        let err = client
+            .get("http://192.0.2.1:9/")
+            .send()
+            .await
+            .expect_err("expected timeout or connect error");
+        let chat_err = ChatClient::chat_error_from_reqwest(err);
+        assert!(
+            matches!(chat_err, ChatError::Api(APIError::ServerError(_))),
+            "{chat_err:?}"
+        );
+    }
+
+    #[test]
+    fn default_http_timeouts() {
+        assert_eq!(ChatClient::DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(
+            ChatClient::DEFAULT_REQUEST_TIMEOUT,
+            Duration::from_secs(300)
+        );
     }
 
     #[test]
