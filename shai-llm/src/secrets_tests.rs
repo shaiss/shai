@@ -2288,10 +2288,69 @@ fn a_placeholder_dropped_when_a_key_collides_with_a_literal_placeholder_is_not_g
     let mut sent = request(vec![assistant_call(&arguments)]);
     let given = scrubber.scrub_request(&mut sent);
     let body = body_of(&sent);
-    let in_body = body.contains("__SHAI_SECRET_2__");
-    let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_2__"}"#, &given);
     assert!(
-        in_body || !restored.contains(s2),
-        "a placeholder that is not sent was put back: {restored}"
+        !body.contains("__SHAI_SECRET_2__"),
+        "__SHAI_SECRET_2__ is in the sent body: {body}"
     );
+    let written = r#"{"command":"echo __SHAI_SECRET_2__"}"#;
+    let restored = scrubber.restore_arguments(written, &given);
+    assert_eq!(
+        restored, written,
+        "a placeholder that is not sent was put back"
+    );
+    assert!(!restored.contains(s2), "{restored}");
+}
+
+#[test]
+fn a_placeholder_taken_out_by_a_later_replacement_and_rewritten_by_a_dropped_entry_is_not_given_back(
+) {
+    let key = fake_env_key();
+    let s1 = "Aqwertyuiop12345";
+    let s3 = "Mnbvcxzlkjh98765";
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key), ("TOKEN_A", s1), ("TOKEN_C", s3)]);
+    let block = format!(
+        "{}\n{key}\nabc\n{}",
+        pem_begin("PRIVATE KEY"),
+        pem_end("PRIVATE KEY")
+    );
+    let arguments = format!(
+        r#"{{"{s1}":"{key}","__SHAI_SECRET_3__":"x","c":"\u004d{}"}}"#,
+        &s3[1..]
+    );
+    let mut sent = request(vec![tool_result(&block), assistant_call(&arguments)]);
+    let given = scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    assert!(
+        !body.contains("__SHAI_SECRET_1__"),
+        "__SHAI_SECRET_1__ is in the sent body: {body}"
+    );
+    let written = r#"{"command":"echo __SHAI_SECRET_1__"}"#;
+    let restored = scrubber.restore_arguments(written, &given);
+    assert_eq!(
+        restored, written,
+        "a placeholder that is not sent was put back"
+    );
+    assert!(!restored.contains(&key), "{restored}");
+}
+
+#[test]
+fn a_placeholder_from_an_earlier_message_stays_allowed_when_later_arguments_do_not_hold_it() {
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember("EarlierValue42");
+    scrubber.remember("DemoValue42");
+    scrubber.remember("FirstValue42");
+    scrubber.remember("SecondValue42");
+    // The earlier message writes the placeholder of EarlierValue42. The later
+    // arguments do not hold it, and drop an entry by colliding keys.
+    let arguments = r#"{"DemoValue42":"FirstValue42","\u0044emoValue42":"SecondValue42"}"#;
+    let mut sent = request(vec![
+        tool_result("EarlierValue42"),
+        assistant_call(arguments),
+    ]);
+    let given = scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    assert!(body.contains("__SHAI_SECRET_1__"), "{body}");
+    assert!(given.contains("__SHAI_SECRET_1__"), "given {given:?}");
+    let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_1__"}"#, &given);
+    assert_eq!(restored, r#"{"command":"echo EarlierValue42"}"#);
 }
