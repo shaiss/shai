@@ -35,6 +35,9 @@ pub struct AppAuth {
     terminal: Option<Terminal<CrosstermBackend<io::Stdout>>>,
     state: AuthState,
     exit: bool,
+    /// Whether the view wrote the config file. Leaving without saving (Esc,
+    /// Ctrl-C) leaves it false.
+    saved: bool,
 }
 
 impl AppAuth {
@@ -45,7 +48,15 @@ impl AppAuth {
             terminal: None,
             state: AuthState::Start(config_list),
             exit: false,
+            saved: false,
         }
+    }
+
+    /// Whether the view saved a change to the auth config. A caller that
+    /// applies the saved config checks this, so cancelling does not adopt
+    /// whatever else is in the file.
+    pub fn saved(&self) -> bool {
+        self.saved
     }
 
     pub async fn run(&mut self) {
@@ -137,7 +148,9 @@ impl AppAuth {
         // Handle current state event
         match &mut self.state {
             AuthState::Start(ref mut modal_config) => {
-                match modal_config.handle_event(key_event).await {
+                let action = modal_config.handle_event(key_event).await;
+                self.saved |= modal_config.saved();
+                match action {
                     NavAction::Back | NavAction::Done => {
                         self.exit = true;
                     }
@@ -213,6 +226,9 @@ impl AppAuth {
                                 .err()
                                 .map(|e| format!("Failed to add provider: {}", e));
 
+                            if add_error.is_none() {
+                                self.saved = true;
+                            }
                             let modal_config = match add_error {
                                 Some(error) => ModalConfig::new_with_error(error),
                                 None => ModalConfig::new(),

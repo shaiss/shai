@@ -59,6 +59,11 @@ pub struct ShaiConfig {
     pub roles: RolesConfig,
     /// One-shot handoff to another model, see [`crate::config::prewalk`].
     pub prewalk: Lenient<PrewalkConfig>,
+    /// How to handle a missing config or an anonymous OVH provider.
+    /// Unset means the built-in default (`prompt`). Stored as a raw string so
+    /// an unrecognized value can be rejected after load instead of failing
+    /// the rest of the file (or silently becoming the default).
+    pub anonymous_fallback: Option<String>,
     /// Second model that reviews the agent's work, see [`crate::config::advisor`].
     pub advisor: Lenient<AdvisorConfig>,
     /// Keeping secrets out of provider requests, see [`crate::config::secrets`].
@@ -81,6 +86,9 @@ impl Serialize for ShaiConfig {
         map.serialize_entry("mcp_configs", &self.mcp_configs)?;
         self.roles.section().write("roles", &mut map)?;
         self.prewalk.section().write("prewalk", &mut map)?;
+        if let Some(ref fallback) = self.anonymous_fallback {
+            map.serialize_entry("anonymous_fallback", fallback)?;
+        }
         self.advisor.section().write("advisor", &mut map)?;
         self.secrets.section().write("secrets", &mut map)?;
         map.end()
@@ -117,6 +125,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                 let mut mcp_configs = None;
                 let mut roles = RolesConfig::default();
                 let mut prewalk = Lenient::unset();
+                let mut anonymous_fallback: Option<Option<String>> = None;
                 let mut advisor = Lenient::unset();
                 let mut secrets = Lenient::unset();
 
@@ -127,6 +136,20 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                             once(&mut selected_provider, "selected_provider", &mut map)?
                         }
                         "mcp_configs" => once(&mut mcp_configs, "mcp_configs", &mut map)?,
+                        "anonymous_fallback" => {
+                            let raw = map.next_value::<Option<serde_json::Value>>()?;
+                            if anonymous_fallback.is_some() {
+                                return Err(de::Error::duplicate_field("anonymous_fallback"));
+                            }
+                            // JSON null must not collapse to "unset" (which
+                            // would default to prompt). Keep an invalid
+                            // placeholder so resolution fails closed.
+                            anonymous_fallback = Some(Some(match raw {
+                                None => "null".to_string(),
+                                Some(serde_json::Value::String(s)) => s,
+                                Some(other) => other.to_string(),
+                            }));
+                        }
                         // Optional sections: every copy is kept as text.
                         "roles" => roles.section_mut().push(map.next_value()?),
                         "prewalk" => prewalk.section_mut().push(map.next_value()?),
@@ -145,6 +168,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                     mcp_configs: mcp_configs.unwrap_or_default(),
                     roles,
                     prewalk,
+                    anonymous_fallback: anonymous_fallback.flatten(),
                     advisor,
                     secrets,
                 })
@@ -173,6 +197,9 @@ impl ShaiConfig {
         config.advisor = Lenient::unset();
         // Scrubbing can only be turned off by the user's own file.
         config.secrets = Lenient::unset();
+        // The same selection fix a load from disk applies, so a starter is
+        // used the same way on the run that downloads it as on later runs.
+        config.validate_provider();
         Ok(config)
     }
 
@@ -305,10 +332,11 @@ impl ShaiConfig {
             .unwrap_or(false)
     }
 
-    /// Load the config, falling back to the default one.
+    /// Load the config, or the built-in default as an in-memory template.
     ///
+    /// Used by the auth wizard so a first `shai auth` has something to show.
     /// Returns a warning message only when a config file exists but could not
-    /// be loaded; a missing file is the normal first-run case.
+    /// be loaded; the default is not written unless the user saves.
     pub fn load_or_default() -> (ShaiConfig, Option<String>) {
         match Self::load() {
             Ok(config) => (config, None),
@@ -344,6 +372,10 @@ impl ShaiConfig {
                 std::env::set_var(name, value);
             };
             for (name, value) in &provider_config.env_vars {
+                // Launch policy must not be overwritten by a provider entry.
+                if name.eq_ignore_ascii_case("SHAI_ANONYMOUS_FALLBACK") {
+                    continue;
+                }
                 set(name, value);
             }
             // Set model-specific environment variable if model is specified
@@ -481,6 +513,147 @@ impl ShaiConfig {
     pub fn has_mcp_config(&self, name: &str) -> bool {
         self.mcp_configs.contains_key(name)
     }
+
+    /// True when the selected provider is OVHcloud with no effective
+    /// `OVH_API_KEY`: an explicit blank in the entry wins, a live provider's
+    /// export is ignored, and only `OVH_API_KEY` is consulted, from the same
+    /// original-user-plus-entry environment used to build the client.
+    pub fn selected_is_anonymous_ovh(&self) -> bool {
+        let Some(provider) = self.get_selected_provider() else {
+            return false;
+        };
+        Self::provider_is_anonymous_ovh(&provider.provider, &provider.env_vars)
+    }
+
+    /// True when this provider entry would talk to OVHcloud anonymously.
+    pub fn provider_is_anonymous_ovh(provider: &str, env_vars: &HashMap<String, String>) -> bool {
+        provider_is_anonymous_ovh_by(provider, env_vars, |name| env_map_key(name).into_owned())
+    }
+}
+
+/// [`ShaiConfig::provider_is_anonymous_ovh`] with the name folding passed in.
+///
+/// Only conflicting spellings of `OVH_API_KEY` itself count as no key. A
+/// conflict on another variable says nothing about the key: building the
+/// client still refuses it ([`check_env_spellings`]), but it does not make
+/// a keyed entry anonymous.
+fn provider_is_anonymous_ovh_by(
+    provider: &str,
+    env_vars: &HashMap<String, String>,
+    fold: impl Fn(&str) -> String,
+) -> bool {
+    if provider != "ovhcloud" {
+        return false;
+    }
+    // Two spellings of the key with different values could leave the client
+    // with either value: count that as no key.
+    let key = fold("OVH_API_KEY");
+    let mut values = env_vars
+        .iter()
+        .filter(|(name, _)| fold(name) == key)
+        .map(|(_, value)| value.as_str());
+    if let Some(first) = values.next() {
+        if values.any(|value| value != first) {
+            return true;
+        }
+    }
+    let env = ShaiConfig::env_vars_for_llm(env_vars);
+    !env.get(env_map_key("OVH_API_KEY").as_ref())
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+/// The first variable name that two entries of `env_vars` both stand for
+/// with different values, once names are compared the way the client map
+/// compares them ([`env_map_key`]: case-insensitive on Windows). Only the
+/// variable name is returned, never a value.
+///
+/// Such an entry is refused instead of picking one of the values, so the
+/// own-key check and the client that is built always see the same key.
+fn env_spelling_conflict_by(
+    env_vars: &HashMap<String, String>,
+    fold: impl Fn(&str) -> String,
+) -> Option<String> {
+    let mut seen: HashMap<String, &str> = HashMap::new();
+    let mut names: Vec<&String> = env_vars.keys().collect();
+    names.sort();
+    for name in names {
+        let value = env_vars[name].as_str();
+        let key = fold(name);
+        match seen.get(&key) {
+            Some(previous) if *previous != value => return Some(key),
+            Some(_) => {}
+            None => {
+                seen.insert(key, value);
+            }
+        }
+    }
+    None
+}
+
+/// Refuse an entry whose `env_vars` spell one variable more than one way
+/// with different values (see [`env_spelling_conflict_by`]).
+pub(crate) fn check_env_spellings(env_vars: &HashMap<String, String>) -> Result<(), String> {
+    check_env_spellings_by(env_vars, |name| env_map_key(name).into_owned())
+}
+
+fn check_env_spellings_by(
+    env_vars: &HashMap<String, String>,
+    fold: impl Fn(&str) -> String,
+) -> Result<(), String> {
+    match env_spelling_conflict_by(env_vars, fold) {
+        Some(name) => Err(format!(
+            "env_vars sets {name} more than once with different values; keep one spelling"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Whether `env_vars` contains a non-empty value for this provider's own
+/// declared `*_API_KEY` names from [`LlmClient::list_providers`].
+///
+/// Only the agent or provider entry is consulted: process environment keys
+/// are ignored. A key that belongs to a different provider, or a blank
+/// value, does not count. Names are compared with [`env_map_key`].
+///
+/// When several names stand for the declared key (different case on
+/// Windows), every one of them must hold the same non-blank value: a blank
+/// or different spelling could be the one the client ends up using.
+pub fn provider_env_has_own_api_key(provider: &str, env_vars: &HashMap<String, String>) -> bool {
+    provider_env_has_own_api_key_by(provider, env_vars, |name| env_map_key(name).into_owned())
+}
+
+fn provider_env_has_own_api_key_by(
+    provider: &str,
+    env_vars: &HashMap<String, String>,
+    fold: impl Fn(&str) -> String,
+) -> bool {
+    let Some(info) = LlmClient::list_providers()
+        .into_iter()
+        .find(|info| info.name == provider)
+    else {
+        return false;
+    };
+    info.env_vars.iter().any(|var| {
+        if !var.name.ends_with("_API_KEY") {
+            return false;
+        }
+        let key = fold(&var.name);
+        let mut values = env_vars
+            .iter()
+            .filter(|(name, _)| fold(name) == key)
+            .map(|(_, value)| value.as_str());
+        let Some(first) = values.next() else {
+            return false;
+        };
+        !first.trim().is_empty() && values.all(|value| value == first)
+    })
+}
+
+/// Whether an API key is set on the provider. Only the presence of a
+/// non-empty value for that provider's own declared key is checked, never
+/// the value itself.
+pub fn provider_has_api_key(provider: &ProviderConfig) -> bool {
+    provider_env_has_own_api_key(&provider.provider, &provider.env_vars)
 }
 
 impl Default for ShaiConfig {
@@ -502,6 +675,7 @@ impl Default for ShaiConfig {
             mcp_configs: HashMap::new(),
             roles: RolesConfig::default(),
             prewalk: Lenient::unset(),
+            anonymous_fallback: None,
             advisor: Lenient::unset(),
             secrets: Lenient::unset(),
         }
@@ -510,10 +684,7 @@ impl Default for ShaiConfig {
 
 impl ShaiConfig {
     pub async fn get_llm() -> Result<(LlmClient, String), Box<dyn std::error::Error>> {
-        let config = ShaiConfig::load().unwrap_or_else(|e| {
-            tracing::warn!("Failed to load config, using default: {}", e);
-            ShaiConfig::default()
-        });
+        let config = ShaiConfig::primary()?;
         config.get_llm_from_config().await
     }
 
@@ -529,8 +700,13 @@ impl ShaiConfig {
     pub async fn get_llm_from_config(
         &self,
     ) -> Result<(LlmClient, String), Box<dyn std::error::Error>> {
+        // Build the client first: a rejected entry must leave the process
+        // environment as it was. `llm_from_config` resolves against the user
+        // environment with the live exports undone, so the order does not
+        // change what the client sees.
+        let built = self.llm_from_config().await?;
         self.set_env_vars();
-        self.llm_from_config().await
+        Ok(built)
     }
 
     /// Build the LLM client and configured model without writing provider
@@ -563,6 +739,8 @@ impl ShaiConfig {
         env_vars: &HashMap<String, String>,
         model: &str,
     ) -> Result<(LlmClient, String), Box<dyn std::error::Error>> {
+        check_env_spellings(env_vars)
+            .map_err(|e| format!("Failed to create {provider} client: {e}"))?;
         let env = Self::env_vars_for_llm(env_vars);
         let llm = LlmClient::create_provider_from_map(provider, &env)
             .map_err(|e| format!("Failed to create {provider} client: {e}"))?;
@@ -639,6 +817,7 @@ mod tests {
             mcp_configs: HashMap::new(),
             roles: RolesConfig::default(),
             prewalk: Lenient::unset(),
+            anonymous_fallback: None,
             advisor: Lenient::unset(),
             secrets: Lenient::unset(),
         };
@@ -834,6 +1013,46 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn get_llm_from_config_leaves_env_alone_when_the_client_is_rejected() {
+        let _guard = ENV_TEST_LOCK.lock().await;
+        const KEY: &str = "SHAI_TEST_REJECTED_ENTRY_ENV";
+        std::env::remove_var(KEY);
+        let before_model = std::env::var_os("SHAI_MODEL");
+        let before_provider = std::env::var_os("SHAI_PROVIDER");
+        let config = config_with_model(
+            "not-a-real-provider",
+            &[(KEY, "must-not-be-exported")],
+            "rejected-model",
+        );
+        config
+            .get_llm_from_config()
+            .await
+            .expect_err("an unknown provider must fail to build");
+        assert!(std::env::var_os(KEY).is_none(), "entry variable exported");
+        assert_eq!(std::env::var_os("SHAI_MODEL"), before_model);
+        assert_eq!(std::env::var_os("SHAI_PROVIDER"), before_provider);
+    }
+
+    #[tokio::test]
+    async fn get_llm_from_config_exports_the_entry_once_the_client_is_built() {
+        let _guard = ENV_TEST_LOCK.lock().await;
+        const KEY: &str = "SHAI_TEST_ACCEPTED_ENTRY_ENV";
+        std::env::remove_var(KEY);
+        let config =
+            config_with_model("ollama", &[(KEY, "exported-after-build")], "accepted-model");
+        let (_llm, model) = config
+            .get_llm_from_config()
+            .await
+            .expect("an ollama entry builds");
+        assert_eq!(model, "accepted-model");
+        assert_eq!(std::env::var(KEY).as_deref(), Ok("exported-after-build"));
+        assert_eq!(std::env::var("SHAI_MODEL").as_deref(), Ok("accepted-model"));
+        assert_eq!(std::env::var("SHAI_PROVIDER").as_deref(), Ok("ollama"));
+        undo_set_env_vars();
+        assert!(std::env::var_os(KEY).is_none());
+    }
+
     #[test]
     fn restore_applied_env_puts_back_a_snapshot() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
@@ -1001,5 +1220,293 @@ mod tests {
         let (_, model) =
             built.expect("llm_from_config must not panic on an unrelated non-UTF-8 variable");
         assert_eq!(model, "test-model");
+    }
+
+    #[test]
+    fn anonymous_fallback_key_round_trip_and_invalid() {
+        use crate::config::anonymous_fallback::{
+            resolve_anonymous_fallback, AnonymousFallbackMode, AnonymousFallbackSource,
+        };
+
+        let missing: ShaiConfig =
+            serde_json::from_str(r#"{"providers":[],"selected_provider":0}"#).unwrap();
+        assert_eq!(missing.anonymous_fallback, None);
+        assert!(serde_json::to_value(&missing)
+            .unwrap()
+            .get("anonymous_fallback")
+            .is_none());
+
+        let deny: ShaiConfig = serde_json::from_str(
+            r#"{"providers":[],"selected_provider":0,"anonymous_fallback":"deny"}"#,
+        )
+        .unwrap();
+        assert_eq!(deny.anonymous_fallback.as_deref(), Some("deny"));
+        assert_eq!(
+            serde_json::to_value(&deny).unwrap()["anonymous_fallback"],
+            "deny"
+        );
+
+        let numeric: ShaiConfig = serde_json::from_str(
+            r#"{"providers":[],"selected_provider":0,"anonymous_fallback":1}"#,
+        )
+        .unwrap();
+        let res = resolve_anonymous_fallback(numeric.anonymous_fallback.as_deref(), None);
+        assert_eq!(res.mode, AnonymousFallbackMode::Deny);
+        assert_eq!(res.source, AnonymousFallbackSource::Config);
+        assert!(res.invalid.is_some());
+
+        let dup = serde_json::from_str::<ShaiConfig>(
+            r#"{"providers":[],"selected_provider":0,"anonymous_fallback":"prompt","anonymous_fallback":"deny"}"#,
+        );
+        assert!(dup.is_err());
+
+        let null_cfg = serde_json::from_str::<ShaiConfig>(
+            r#"{"providers":[],"selected_provider":0,"anonymous_fallback":null}"#,
+        )
+        .unwrap();
+        assert_eq!(null_cfg.anonymous_fallback.as_deref(), Some("null"));
+        let res = resolve_anonymous_fallback(null_cfg.anonymous_fallback.as_deref(), None);
+        assert_eq!(res.mode, AnonymousFallbackMode::Deny);
+        assert_eq!(res.source, AnonymousFallbackSource::Config);
+        assert!(res.invalid.is_some());
+        let msg = res.invalid.unwrap();
+        assert!(msg.contains("expected \"prompt\" or \"deny\""), "{msg}");
+        assert!(!msg.contains("null"), "{msg}");
+
+        let object_cfg = serde_json::from_str::<ShaiConfig>(
+            r#"{"providers":[],"selected_provider":0,"anonymous_fallback":{"api_key":"sk-should-not-be-echoed"}}"#,
+        )
+        .unwrap();
+        let res = resolve_anonymous_fallback(object_cfg.anonymous_fallback.as_deref(), None);
+        assert_eq!(res.mode, AnonymousFallbackMode::Deny);
+        let msg = res.invalid.unwrap();
+        assert!(msg.contains("expected \"prompt\" or \"deny\""), "{msg}");
+        assert!(!msg.contains("sk-should-not-be-echoed"), "{msg}");
+        assert!(!msg.contains("api_key"), "{msg}");
+    }
+
+    #[test]
+    fn selected_is_anonymous_ovh_detects_keyless_ovh() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous = std::env::var_os("OVH_API_KEY");
+        std::env::remove_var("OVH_API_KEY");
+
+        let def = ShaiConfig::default();
+        assert!(def.selected_is_anonymous_ovh());
+
+        let keyed = config_with("ovhcloud", &[("OVH_API_KEY", "k")]);
+        assert!(!keyed.selected_is_anonymous_ovh());
+
+        let other = config_with("openai", &[("OPENAI_API_KEY", "k")]);
+        assert!(!other.selected_is_anonymous_ovh());
+
+        // Another provider's key on an ovhcloud entry is not an OVH credential.
+        let cross = config_with("ovhcloud", &[("OPENAI_API_KEY", "k")]);
+        assert!(cross.selected_is_anonymous_ovh());
+
+        // An explicit blank entry key wins over a shell export.
+        std::env::set_var("OVH_API_KEY", "shell-key");
+        let blank = config_with("ovhcloud", &[("OVH_API_KEY", "")]);
+        assert!(blank.selected_is_anonymous_ovh());
+        let omitted = config_with("ovhcloud", &[]);
+        assert!(!omitted.selected_is_anonymous_ovh());
+
+        match previous {
+            Some(value) => std::env::set_var("OVH_API_KEY", value),
+            None => std::env::remove_var("OVH_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn provider_env_has_own_api_key_accepts_only_the_providers_declared_key() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous_ovh = std::env::var_os("OVH_API_KEY");
+        let previous_openai = std::env::var_os("OPENAI_API_KEY");
+        std::env::set_var("OVH_API_KEY", "env-ovh-key");
+        std::env::set_var("OPENAI_API_KEY", "env-openai-key");
+
+        assert!(provider_env_has_own_api_key(
+            "openai",
+            &HashMap::from([("OPENAI_API_KEY".into(), "file-k".into())]),
+        ));
+        assert!(!provider_env_has_own_api_key(
+            "openai",
+            &HashMap::from([("ANTHROPIC_API_KEY".into(), "x".into())]),
+        ));
+        assert!(!provider_env_has_own_api_key(
+            "openai",
+            &HashMap::from([("OPENAI_API_KEY".into(), "  ".into())]),
+        ));
+        assert!(!provider_env_has_own_api_key(
+            "openai",
+            &HashMap::from([("OPENAI_API_KEY".into(), "".into())]),
+        ));
+        assert!(provider_env_has_own_api_key(
+            "ovhcloud",
+            &HashMap::from([("OVH_API_KEY".into(), "k".into())]),
+        ));
+        assert!(!provider_env_has_own_api_key(
+            "ovhcloud",
+            &HashMap::from([("OPENAI_API_KEY".into(), "x".into())]),
+        ));
+        assert!(!provider_has_api_key(
+            &config_with("ovhcloud", &[("OPENAI_API_KEY", "x")]).providers[0]
+        ));
+
+        match previous_ovh {
+            Some(value) => std::env::set_var("OVH_API_KEY", value),
+            None => std::env::remove_var("OVH_API_KEY"),
+        }
+        match previous_openai {
+            Some(value) => std::env::set_var("OPENAI_API_KEY", value),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn a_downloaded_starter_selects_a_provider_that_exists() {
+        let pulled = ShaiConfig::from_pulled_json(
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"sk-test-FAKE-0000"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":1}"#,
+        )
+        .unwrap();
+        assert_eq!(pulled.selected_provider, 0);
+        assert_eq!(
+            pulled.get_selected_provider().map(|p| p.model.as_str()),
+            Some("gpt-4o")
+        );
+    }
+
+    #[test]
+    fn a_blank_or_different_spelling_of_the_provider_key_is_not_an_own_key() {
+        // Fold names the way Windows does, so this runs on every platform.
+        let fold = |name: &str| name.to_ascii_uppercase();
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let single = env(&[("OVH_API_KEY", "sk-test-FAKE-0000")]);
+        assert!(provider_env_has_own_api_key_by("ovhcloud", &single, fold));
+        assert!(check_env_spellings_by(&single, fold).is_ok());
+
+        let same = env(&[
+            ("OVH_API_KEY", "sk-test-FAKE-0000"),
+            ("ovh_api_key", "sk-test-FAKE-0000"),
+        ]);
+        assert!(provider_env_has_own_api_key_by("ovhcloud", &same, fold));
+        assert!(check_env_spellings_by(&same, fold).is_ok());
+
+        for conflicting in [
+            env(&[("OVH_API_KEY", "sk-test-FAKE-0000"), ("ovh_api_key", "")]),
+            env(&[("OVH_API_KEY", "sk-test-FAKE-0000"), ("Ovh_Api_Key", "  ")]),
+            env(&[("OVH_API_KEY", ""), ("ovh_api_key", "sk-test-FAKE-0000")]),
+            env(&[
+                ("OVH_API_KEY", "sk-test-FAKE-0000"),
+                ("ovh_api_key", "sk-test-FAKE-0001"),
+            ]),
+        ] {
+            assert!(
+                !provider_env_has_own_api_key_by("ovhcloud", &conflicting, fold),
+                "conflicting spellings must not count as an own key"
+            );
+            assert_eq!(
+                env_spelling_conflict_by(&conflicting, fold).as_deref(),
+                Some("OVH_API_KEY")
+            );
+            let message = check_env_spellings_by(&conflicting, fold).unwrap_err();
+            assert!(message.contains("OVH_API_KEY"), "{message}");
+            assert!(!message.contains("sk-test-FAKE"), "{message}");
+        }
+    }
+
+    #[test]
+    fn only_a_conflict_on_the_ovh_key_makes_an_ovh_entry_anonymous() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        // Fold names the way Windows does, so this runs on every platform.
+        let fold = |name: &str| name.to_ascii_uppercase();
+        let env = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+
+        // A valid key plus a conflict on another variable: still keyed, but
+        // the client is still refused because of the other variable.
+        let unrelated = env(&[
+            ("OVH_API_KEY", "sk-test-FAKE-0000"),
+            ("OVH_BASE_URL", "https://a.example.invalid/v1"),
+            ("ovh_base_url", "https://b.example.invalid/v1"),
+        ]);
+        assert!(!provider_is_anonymous_ovh_by("ovhcloud", &unrelated, fold));
+        let message = check_env_spellings_by(&unrelated, fold).unwrap_err();
+        assert!(message.contains("OVH_BASE_URL"), "{message}");
+
+        // A conflict on the key itself is still no key.
+        let on_key = env(&[
+            ("OVH_API_KEY", "sk-test-FAKE-0000"),
+            ("ovh_api_key", "sk-test-FAKE-0001"),
+            ("OVH_BASE_URL", "https://a.example.invalid/v1"),
+        ]);
+        assert!(provider_is_anonymous_ovh_by("ovhcloud", &on_key, fold));
+
+        // Both: the key conflict still counts, whatever sorts first.
+        let both = env(&[
+            ("AAA_OTHER", "1"),
+            ("aaa_other", "2"),
+            ("OVH_API_KEY", "sk-test-FAKE-0000"),
+            ("ovh_api_key", ""),
+        ]);
+        assert!(provider_is_anonymous_ovh_by("ovhcloud", &both, fold));
+
+        // Not OVH: never anonymous OVH.
+        assert!(!provider_is_anonymous_ovh_by("openai", &on_key, fold));
+    }
+
+    #[tokio::test]
+    async fn selected_is_anonymous_ovh_ignores_a_live_provider_export() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.lock().await;
+        let previous = std::env::var_os("OVH_API_KEY");
+        std::env::remove_var("OVH_API_KEY");
+        let snapshot = ShaiConfig::snapshot_applied_env();
+        let live = config_with("ovhcloud", &[("OVH_API_KEY", "live-export-key")]);
+        live.set_env_vars();
+        assert_eq!(
+            std::env::var("OVH_API_KEY").as_deref(),
+            Ok("live-export-key")
+        );
+        let replacement = config_with("ovhcloud", &[]);
+        assert!(
+            replacement.selected_is_anonymous_ovh(),
+            "a keyless replacement must not inherit a key only the live provider exported"
+        );
+        ShaiConfig::restore_applied_env(&snapshot);
+        match previous {
+            Some(value) => std::env::set_var("OVH_API_KEY", value),
+            None => std::env::remove_var("OVH_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn set_env_vars_does_not_export_anonymous_fallback() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        std::env::set_var("SHAI_ANONYMOUS_FALLBACK", "deny");
+        let snapshot = ShaiConfig::snapshot_applied_env();
+        let mut cfg = config_with("openai", &[("OPENAI_API_KEY", "k")]);
+        cfg.providers[0]
+            .env_vars
+            .insert("SHAI_ANONYMOUS_FALLBACK".into(), "prompt".into());
+        cfg.set_env_vars();
+        assert_eq!(
+            std::env::var("SHAI_ANONYMOUS_FALLBACK").as_deref(),
+            Ok("deny")
+        );
+        ShaiConfig::restore_applied_env(&snapshot);
+        match previous {
+            Some(value) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", value),
+            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+        }
     }
 }

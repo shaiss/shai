@@ -10,6 +10,8 @@ use ratatui::{
     Frame,
 };
 use shai_core::config::agent::AgentConfig;
+use shai_core::config::config::ShaiConfig;
+use shai_core::config::roles::PrimaryConfigError;
 
 use super::theme::ThemePalette;
 
@@ -26,19 +28,32 @@ pub struct AgentPicker {
 }
 
 impl AgentPicker {
+    #[cfg(test)]
     pub fn new(palette: ThemePalette) -> Self {
+        Self::with_primary(palette, None)
+    }
+
+    /// List the agents that load against `startup_primary`, the snapshot a
+    /// switch to them is checked against, so the picker offers only agents
+    /// the session can switch to. `None` reads the auth config.
+    pub fn with_primary(
+        palette: ThemePalette,
+        startup_primary: Option<Result<&ShaiConfig, &PrimaryConfigError>>,
+    ) -> Self {
         let agents = AgentConfig::list_agents()
             .unwrap_or_default()
             .into_iter()
             .filter_map(|name| {
-                AgentConfig::load(&name).ok().map(|config| {
-                    let desc = if config.description.is_empty() {
-                        String::new()
-                    } else {
-                        config.description
-                    };
-                    (name, desc)
-                })
+                AgentConfig::load_with_primary_result(&name, startup_primary)
+                    .ok()
+                    .map(|config| {
+                        let desc = if config.description.is_empty() {
+                            String::new()
+                        } else {
+                            config.description
+                        };
+                        (name, desc)
+                    })
             })
             .collect();
 
