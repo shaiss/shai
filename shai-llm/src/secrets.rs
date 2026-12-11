@@ -1094,7 +1094,27 @@ impl State {
     /// written as it is inside a JSON string so that the arguments stay valid
     /// JSON. Any other placeholder is left as it is.
     fn restore_arguments(&self, arguments: &str, allowed: &Placeholders) -> String {
-        if allowed.is_empty() || !arguments.contains(PLACEHOLDER_PREFIX) {
+        if allowed.is_empty() {
+            return arguments.to_string();
+        }
+        // A placeholder can be written with JSON escapes (`\u005f`), which
+        // only a parse reads as one. When the parsed arguments hold more of
+        // them than the text shows, they are put back in the parsed value.
+        if arguments.contains("\\u") {
+            if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) {
+                let in_text = PLACEHOLDER
+                    .find_iter(arguments)
+                    .filter(|found| self.restorable(found.as_str(), allowed))
+                    .count();
+                if self.count_in_value(&value, allowed) > in_text {
+                    self.restore_value(&mut value, allowed);
+                    if let Ok(restored) = serde_json::to_string(&value) {
+                        return restored;
+                    }
+                }
+            }
+        }
+        if !arguments.contains(PLACEHOLDER_PREFIX) {
             return arguments.to_string();
         }
         PLACEHOLDER
@@ -1109,6 +1129,145 @@ impl State {
                 }
             })
             .into_owned()
+    }
+
+    /// True if `placeholder` is one of `allowed` and stands for a secret.
+    fn restorable(&self, placeholder: &str, allowed: &Placeholders) -> bool {
+        allowed.contains(placeholder) && self.by_placeholder.contains_key(placeholder)
+    }
+
+    /// How many placeholders of `allowed` the strings and keys of `value`
+    /// hold.
+    fn count_in_value(&self, value: &serde_json::Value, allowed: &Placeholders) -> usize {
+        let in_text = |text: &str| {
+            PLACEHOLDER
+                .find_iter(text)
+                .filter(|found| self.restorable(found.as_str(), allowed))
+                .count()
+        };
+        match value {
+            serde_json::Value::String(text) => in_text(text),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|item| self.count_in_value(item, allowed))
+                .sum(),
+            serde_json::Value::Object(map) => map
+                .iter()
+                .map(|(key, item)| in_text(key) + self.count_in_value(item, allowed))
+                .sum(),
+            _ => 0,
+        }
+    }
+
+    /// `text`, a decoded JSON string, with the placeholders of `allowed`
+    /// replaced by their secrets as they are.
+    fn restored_text(&self, text: &str, allowed: &Placeholders) -> String {
+        PLACEHOLDER
+            .replace_all(text, |found: &regex::Captures<'_>| {
+                match self
+                    .by_placeholder
+                    .get(&found[0])
+                    .filter(|_| allowed.contains(&found[0]))
+                {
+                    Some(secret) => secret.clone(),
+                    None => found[0].to_string(),
+                }
+            })
+            .into_owned()
+    }
+
+    /// Put the secrets of `allowed` back into the strings and keys of
+    /// `value`.
+    fn restore_value(&self, value: &mut serde_json::Value, allowed: &Placeholders) {
+        match value {
+            serde_json::Value::String(text) => *text = self.restored_text(text, allowed),
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    self.restore_value(item, allowed);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (key, mut item) in std::mem::take(map) {
+                    self.restore_value(&mut item, allowed);
+                    map.insert(self.restored_text(&key, allowed), item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrub `arguments`, the JSON of a tool call. The text is scrubbed as
+    /// it is, then, when it parses, each decoded string, key and number as
+    /// well, so that a secret written with JSON escapes (`\u0044`) is found
+    /// too. A secret that is a JSON number becomes a string placeholder, so
+    /// that the arguments stay valid JSON. Malformed arguments get the first
+    /// pass only.
+    fn scrub_arguments(&mut self, arguments: &str) -> String {
+        self.in_json = true;
+        let raw = self.scrub(arguments);
+        self.in_json = false;
+        if serde_json::from_str::<serde_json::Value>(arguments).is_err() {
+            return raw;
+        }
+        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            return if self.scrub_value(&mut value) {
+                serde_json::to_string(&value).unwrap_or(raw)
+            } else {
+                raw
+            };
+        }
+        // The first pass broke the JSON (a secret was a bare number, say):
+        // scrub the decoded values of the original instead, then the text.
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(arguments) else {
+            return raw;
+        };
+        self.scrub_value(&mut value);
+        let Ok(decoded) = serde_json::to_string(&value) else {
+            return raw;
+        };
+        self.in_json = true;
+        let scrubbed = self.scrub(&decoded);
+        self.in_json = false;
+        scrubbed
+    }
+
+    /// Scrub the strings, keys and numbers of `value`; true if any changed.
+    fn scrub_value(&mut self, value: &mut serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => {
+                let scrubbed = self.scrub(text);
+                let changed = scrubbed != *text;
+                *text = scrubbed;
+                changed
+            }
+            serde_json::Value::Number(number) => {
+                let text = number.to_string();
+                let scrubbed = self.scrub(&text);
+                if scrubbed == text {
+                    return false;
+                }
+                *value = serde_json::Value::String(scrubbed);
+                true
+            }
+            serde_json::Value::Array(items) => {
+                let mut changed = false;
+                for item in items {
+                    changed |= self.scrub_value(item);
+                }
+                changed
+            }
+            serde_json::Value::Object(map) => {
+                let mut changed = false;
+                for (key, mut item) in std::mem::take(map) {
+                    changed |= self.scrub_value(&mut item);
+                    let scrubbed = self.scrub(&key);
+                    changed |= scrubbed != key;
+                    map.insert(scrubbed, item);
+                }
+                changed
+            }
+            _ => false,
+        }
     }
 }
 
@@ -1402,11 +1561,9 @@ fn scrub_message(state: &mut State, message: &mut ChatMessage) {
             {
                 *text = scrub(text);
             }
-            state.in_json = true;
             for call in tool_calls.iter_mut().flatten() {
-                call.function.arguments = state.scrub(&call.function.arguments);
+                call.function.arguments = state.scrub_arguments(&call.function.arguments);
             }
-            state.in_json = false;
         }
     }
 }

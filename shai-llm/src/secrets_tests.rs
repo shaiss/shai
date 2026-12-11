@@ -1584,3 +1584,58 @@ fn placeholders_from_another_scrubber_are_not_restored_even_with_the_same_name()
         .restore_arguments(&arguments, &given_second)
         .contains(&key_b));
 }
+
+/// The arguments of the first tool call of the first message of `request`.
+fn sent_arguments(request: &ChatCompletionParameters) -> String {
+    arguments_of(&request.messages[0])
+}
+
+#[test]
+fn a_secret_written_with_json_escapes_in_arguments_is_scrubbed() {
+    let scrubber = scrubber_with(&[("DEMO_TOKEN", "DemoValue42")]);
+    let mut sent = request(vec![assistant_call(
+        r#"{"command":"echo \u0044emoValue42"}"#,
+    )]);
+    let given = scrubber.scrub_request(&mut sent);
+    let scrubbed = sent_arguments(&sent);
+    assert!(!scrubbed.contains("emoValue42"), "{scrubbed}");
+    assert!(given.contains("__SHAI_SECRET_1__"));
+    let parsed: serde_json::Value = serde_json::from_str(&scrubbed).expect("still JSON");
+    assert_eq!(parsed["command"], "echo __SHAI_SECRET_1__");
+}
+
+#[test]
+fn a_placeholder_written_with_json_escapes_is_restored() {
+    let scrubber = scrubber_with(&[("DEMO_TOKEN", "DemoValue42")]);
+    let given = given_for(&scrubber, "DemoValue42");
+    assert!(given.contains("__SHAI_SECRET_1__"));
+    let restored =
+        scrubber.restore_arguments(r#"{"command":"echo \u005f_SHAI_SECRET_1__"}"#, &given);
+    let parsed: serde_json::Value = serde_json::from_str(&restored).expect("still JSON");
+    assert_eq!(parsed["command"], "echo DemoValue42");
+    // One the request did not carry stays as it is, escaped or not.
+    let other = r#"{"command":"echo \u005f_SHAI_SECRET_9__"}"#;
+    assert_eq!(scrubber.restore_arguments(other, &given), other);
+}
+
+#[test]
+fn a_secret_that_is_a_json_number_leaves_the_arguments_valid() {
+    let scrubber = scrubber_with(&[("PIN_SECRET", "12345678")]);
+    let mut sent = request(vec![assistant_call(r#"{"count":12345678,"other":1}"#)]);
+    scrubber.scrub_request(&mut sent);
+    let scrubbed = sent_arguments(&sent);
+    assert!(!scrubbed.contains("12345678"), "{scrubbed}");
+    let parsed: serde_json::Value = serde_json::from_str(&scrubbed).expect("still JSON");
+    assert_eq!(parsed["count"], "__SHAI_SECRET_1__");
+    assert_eq!(parsed["other"], 1);
+}
+
+#[test]
+fn malformed_arguments_are_still_scrubbed_as_text() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    let arguments = format!(r#"{{"command":"echo {key}""#);
+    let mut sent = request(vec![assistant_call(&arguments)]);
+    scrubber.scrub_request(&mut sent);
+    assert_eq!(sent_arguments(&sent), r#"{"command":"echo __SHAI_SECRET_1__""#);
+}
