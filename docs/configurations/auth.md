@@ -40,6 +40,7 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
   "prewalk": {
     "into": "planner"
   },
+  "anonymous_fallback": "prompt",
   "advisor": {
     "enabled": false
   }
@@ -55,6 +56,7 @@ Previous versions of Shai used `auth.config` (without `.json` extension). If `au
 | `mcp_configs` | object&lt;string, object&gt; | MCP server configurations |
 | `roles` | object&lt;string, string&gt; | Optional. Named secondary models, see [Roles](#roles) |
 | `prewalk` | object | Optional. One-shot handoff to another model, see [Prewalk](#prewalk) |
+| `anonymous_fallback` | string | Optional. How to handle a missing config or an anonymous OVH provider. `"prompt"` (the default) asks for confirmation in the TUI, or prints a warning and continues in headless, serve, and other non-interactive runs, but only when no config file is present. A saved anonymous OVH configuration proceeds without that confirmation or warning. `"deny"` refuses to start when the config is missing or the selected provider is anonymous OVH, except that a named agent with its own API key in the agent file may start even when no primary auth file is present. It also refuses a named agent that has no API key of its own in the agent file, including a keyless local provider such as `ollama` that has a base URL but no API key. That own-key rule applies to named agents, at process startup and when switching agents after the TUI is already running; a keyless provider selected as the primary provider in this file, such as a local `ollama`, is not refused by it. In all of those refused cases a startup exits 2, with no anonymous session and no model request, and a refused switch keeps the live agent, makes no model request, and shows a clear refusal. In the TUI the policy is read once, when the session starts, and switches use that startup result. A change you make to `anonymous_fallback` in the file by hand while the TUI is open does not apply to `/agent` switches; restart the TUI after changing it. Saving through `/auth` reads the saved file again and applies it to later switches, but only when the replacement is accepted: if it is rejected or fails to start, the previous setting stays in place, and closing `/auth` without saving changes nothing. A session that started under `deny` stays under `deny` for later `/agent` switches, even if `/auth` saves a keyed configuration with `"prompt"`; relaxing `deny` requires restarting the TUI. A refusal decided before any config is set up downloads nothing. On a fresh profile under `"prompt"`, Shai may first download a starter config; if that starter selects anonymous OVH and sets `"deny"`, startup is then refused with no model request. `OLLAMA_API_KEY` stays optional for role bindings; to use a keyless local provider as a named agent, leave this setting at the default `"prompt"` and do not set `SHAI_ANONYMOUS_FALLBACK=deny`. An unrecognized value, including JSON `null`, is treated as `"deny"` and reported as an error without echoing the supplied value. The `SHAI_ANONYMOUS_FALLBACK` environment variable overrides this key, but only to tighten: it can change `"prompt"` to `"deny"`, not the other way around. |
 | `advisor` | object | Optional. Second model that reviews the agent's steps, see [Advisor](#advisor) |
 
 ### ProviderConfig
@@ -183,6 +185,15 @@ Two cases where a session runs without an advisor that was asked for, and says s
 - **The configuration is followed.** Each time the TUI starts an agent (after `/auth`, when you pick another agent, when you restore a conversation), the advisor is set up again from the configuration as it is then, keeping what the session has already spent: its model, its limits and the credentials it must not be sent all come from the config as it is now. If the `advisor` role no longer resolves, the advisor is switched off with an `advisor off` line; it is never left on credentials or an endpoint you have just removed. An advisor that was off when the session started is not turned on this way. One that was switched off after failed reviews stays off for the agents started later. One that has used all its reviews is set up again when the next agent starts with a `max_calls` above the reviews already made. If an agent starts while it has no reviews left, it is dropped and stays off for the rest of the session. Each time it is switched off, one line says so.
 
 Not covered: a step in which a tool call was denied, and the agent's final answer, are not reviewed. In headless mode with both `-p` and piped input, the advisor is shown both as the request. HTTP server mode does not use the advisor.
+
+## LLM HTTP client environment variables
+
+`ChatClient` (Mistral, OpenRouter, OrcaRouter, and other providers built on it) reads these process environment variables when constructing its HTTP client:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SHAI_LLM_CONNECT_TIMEOUT_SECS` | `10` | Maximum time to establish a TCP/TLS connection to the provider. Invalid or zero values fall back to the default. |
+| `SHAI_LLM_READ_TIMEOUT_SECS` | `300` | Idle timeout between successive reads on a connection (including time to first response byte). Each successful read resets the timer, so long SSE streams are not cut off merely for running many minutes. Invalid or zero values fall back to the default. |
 
 ## Management
 
