@@ -239,6 +239,33 @@ impl std::fmt::Debug for ChatClient {
     }
 }
 
+/// One parsed SSE data event.
+struct SseStep {
+    item: Result<ChatCompletionChunkResponse, APIError>,
+    /// Finish-reason failures and error-only provider payloads end the stream.
+    /// JSON parse, hook, and chunk-deserialize failures do not.
+    terminal: bool,
+}
+
+/// A parsed SSE payload, before the caller decides whether an error-only
+/// provider body fails the open or is a terminal stream item.
+enum ClassifiedSse {
+    Step(SseStep),
+    ErrorOnly {
+        open_error: ChatError,
+        item: APIError,
+    },
+}
+
+/// Stream state after the HTTP open and the first data event, if any.
+struct OpenedSse {
+    event_source: EventSource,
+    first: Option<SseStep>,
+    /// Leading `[DONE]`, a terminal first event, or a transport failure
+    /// before any further events. The stream must not read past `first`.
+    finished: bool,
+}
+
 impl ChatClient {
     /// Default time to wait for TCP/TLS connect (override: `SHAI_LLM_CONNECT_TIMEOUT_SECS`).
     pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -425,22 +452,66 @@ impl ChatClient {
         Ok(completion_response)
     }
 
-    /// Open an SSE chat stream and read through the first data event (if any).
+    fn recoverable(item: Result<ChatCompletionChunkResponse, APIError>) -> ClassifiedSse {
+        ClassifiedSse::Step(SseStep {
+            item,
+            terminal: false,
+        })
+    }
+
+    fn terminal_item(item: APIError) -> ClassifiedSse {
+        ClassifiedSse::Step(SseStep {
+            item: Err(item),
+            terminal: true,
+        })
+    }
+
+    /// Classify one SSE `data` payload.
     ///
-    /// An error-only first payload is returned as [`ChatError`] so callers can
-    /// retry before any chunk is yielded. Other first-event failures are queued
-    /// for the stream consumer.
+    /// Only an error-only provider payload is [`ClassifiedSse::ErrorOnly`].
+    /// The first such event fails the open so `LlmClient` can retry it.
+    /// A later one is yielded once and the stream ends. `finish_reason`
+    /// `"error"` is terminal too. Parse, hook, and deserialize failures are
+    /// recoverable stream items.
+    async fn classify_sse_data<H: JsonHooks>(data: String, hooks: &H) -> ClassifiedSse {
+        let json = match serde_json::from_str::<Value>(&data) {
+            Ok(json) => json,
+            Err(e) => return Self::recoverable(Err(APIError::ParseError(e.to_string()))),
+        };
+        let mut modified_json = match hooks.after_receive_stream(json).await {
+            Ok(json) => json,
+            Err(error) => return Self::recoverable(Err(error)),
+        };
+        if is_error_only_payload(&modified_json) {
+            let error = modified_json
+                .get("error")
+                .filter(|e| !e.is_null())
+                .expect("is_error_only_payload implies a non-null error");
+            return ClassifiedSse::ErrorOnly {
+                open_error: chat_error_from_provider_payload(error),
+                item: provider_error("provider returned an error", error),
+            };
+        }
+        if let Err(error) = normalize_finish_reasons(&mut modified_json) {
+            return Self::terminal_item(error);
+        }
+        match serde_json::from_value::<ChatCompletionChunkResponse>(modified_json) {
+            Ok(chunk) => Self::recoverable(Ok(chunk)),
+            Err(e) => Self::recoverable(Err(APIError::ParseError(e.to_string()))),
+        }
+    }
+
+    /// Open an SSE chat stream and read through the first data event, if any.
+    ///
+    /// HTTP status and content-type failures still fail the open, as does an
+    /// error-only first payload ([`ClassifiedSse::ErrorOnly`]). A leading
+    /// `[DONE]` is an empty successful stream. Any other first event is an
+    /// item: terminal ones end the stream, recoverable ones do not.
     async fn open_chat_sse_stream<H: JsonHooks>(
         &self,
         json: &Value,
         hooks: &H,
-    ) -> Result<
-        (
-            EventSource,
-            Option<Result<ChatCompletionChunkResponse, APIError>>,
-        ),
-        ChatError,
-    > {
+    ) -> Result<OpenedSse, ChatError> {
         let mut event_source = self
             .build_request(Method::POST, "/chat/completions", "application/json")
             .json(json)
@@ -481,79 +552,67 @@ impl ChatClient {
             }
         }
 
-        let first_chunk = loop {
+        loop {
             match event_source.next().await {
                 Some(Ok(Event::Open)) => continue,
                 Some(Ok(Event::Message(message))) => {
                     if message.data == "[DONE]" {
-                        return Err(ChatError::Api(APIError::StreamError(
-                            "event stream ended before first data event".to_string(),
-                        )));
+                        return Ok(OpenedSse {
+                            event_source,
+                            first: None,
+                            finished: true,
+                        });
                     }
-                    break match Self::parse_sse_data_message(message.data, hooks, true).await {
-                        Ok(inner) => Some(inner),
-                        Err(e) => return Err(e),
-                    };
+                    match Self::classify_sse_data(message.data, hooks).await {
+                        ClassifiedSse::ErrorOnly { open_error, .. } => return Err(open_error),
+                        ClassifiedSse::Step(step) => {
+                            return Ok(OpenedSse {
+                                finished: step.terminal,
+                                first: Some(step),
+                                event_source,
+                            });
+                        }
+                    }
                 }
-                Some(Err(e)) => {
-                    return Err(ChatError::Api(APIError::StreamError(e.to_string())));
+                Some(Err(error)) => {
+                    return Ok(OpenedSse {
+                        event_source,
+                        first: Some(SseStep {
+                            item: Err(Self::api_error_from_eventsource(error)),
+                            terminal: true,
+                        }),
+                        finished: true,
+                    });
                 }
                 None => {
-                    return Err(ChatError::Api(APIError::StreamError(
-                        "event stream closed before first data event".to_string(),
-                    )));
+                    return Ok(OpenedSse {
+                        event_source,
+                        first: Some(SseStep {
+                            item: Err(APIError::StreamError(
+                                "event stream closed before first data event".to_string(),
+                            )),
+                            terminal: true,
+                        }),
+                        finished: true,
+                    });
                 }
             }
-        };
-
-        Ok((event_source, first_chunk))
+        }
     }
 
-    async fn parse_sse_data_message<H: JsonHooks>(
-        data: String,
-        hooks: &H,
-        fail_open_on_error_only: bool,
-    ) -> Result<Result<ChatCompletionChunkResponse, APIError>, ChatError> {
-        let json = serde_json::from_str::<Value>(&data)
-            .map_err(|e| ChatError::Api(APIError::ParseError(e.to_string())))?;
-        let mut modified_json = hooks
-            .after_receive_stream(json)
-            .await
-            .map_err(ChatError::Api)?;
-        if is_error_only_payload(&modified_json) {
-            let error = modified_json
-                .get("error")
-                .filter(|e| !e.is_null())
-                .expect("is_error_only_payload implies a non-null error");
-            if fail_open_on_error_only {
-                return Err(chat_error_from_provider_payload(error));
-            }
-            return Ok(Err(provider_error("provider returned an error", error)));
-        }
-        if let Err(e) = normalize_finish_reasons(&mut modified_json) {
-            return Ok(Err(e));
-        }
-        let chunk = serde_json::from_value::<ChatCompletionChunkResponse>(modified_json)
-            .map_err(|e| ChatError::Api(APIError::ParseError(e.to_string())))?;
-        Ok(Ok(chunk))
-    }
-
-    async fn process_sse_message<H: JsonHooks>(
-        data: String,
-        hooks: &H,
-    ) -> Option<Result<ChatCompletionChunkResponse, APIError>> {
+    /// `None` means `[DONE]`. Otherwise the step's `terminal` flag says
+    /// whether the stream ends after this item.
+    async fn process_sse_message<H: JsonHooks>(data: String, hooks: &H) -> Option<SseStep> {
         if data == "[DONE]" {
             return None;
         }
-        match Self::parse_sse_data_message(data, hooks, false).await {
-            Ok(result) => Some(result),
-            Err(e) => Some(Err(match e {
-                ChatError::Api(api) => api,
-                ChatError::RateLimited(rate_limited) => {
-                    APIError::ServerError(rate_limited.to_string())
-                }
-            })),
-        }
+        Some(match Self::classify_sse_data(data, hooks).await {
+            ClassifiedSse::Step(step) => step,
+            ClassifiedSse::ErrorOnly { item, .. } => SseStep {
+                item: Err(item),
+                terminal: true,
+            },
+        })
     }
 
     /// Chat completion streaming with JSON hooks
@@ -570,38 +629,37 @@ impl ChatClient {
             serde_json::to_value(parameters).map_err(|e| APIError::ParseError(e.to_string()))?;
         json = hooks.before_send(json).await?;
 
-        let (mut event_source, first_chunk) = self.open_chat_sse_stream(&json, &hooks).await?;
+        let OpenedSse {
+            mut event_source,
+            first,
+            finished,
+        } = self.open_chat_sse_stream(&json, &hooks).await?;
 
-        // The first data event is already in hand. Anything after it that fails
-        // (finish_reason "error", a later error-only payload, or a transport
-        // error) is yielded once and the stream ends, so a caller cannot observe
-        // further chunks from the same response.
         let stream = async_stream::stream! {
-            let mut stop = false;
-            if let Some(first) = first_chunk {
-                stop = first.is_err();
-                yield first;
+            if let Some(step) = first {
+                yield step.item;
             }
-            if !stop {
-                while let Some(event) = event_source.next().await {
-                    match event {
-                        Ok(Event::Open) => {}
-                        Ok(Event::Message(message)) => {
-                            match Self::process_sse_message(message.data, &hooks).await {
-                                Some(item) => {
-                                    stop = item.is_err();
-                                    yield item;
-                                    if stop {
-                                        break;
-                                    }
+            if finished {
+                return;
+            }
+            while let Some(event) = event_source.next().await {
+                match event {
+                    Ok(Event::Open) => {}
+                    Ok(Event::Message(message)) => {
+                        match Self::process_sse_message(message.data, &hooks).await {
+                            Some(step) => {
+                                let terminal = step.terminal;
+                                yield step.item;
+                                if terminal {
+                                    break;
                                 }
-                                None => break,
                             }
+                            None => break,
                         }
-                        Err(e) => {
-                            yield Err(Self::api_error_from_eventsource(e));
-                            break;
-                        }
+                    }
+                    Err(e) => {
+                        yield Err(Self::api_error_from_eventsource(e));
+                        break;
                     }
                 }
             }
@@ -937,6 +995,127 @@ mod tests {
             "stream must end after the mid-stream error"
         );
         assert_eq!(posts.load(Ordering::SeqCst), 1, "must not re-POST");
+        mock.assert_async().await;
+    }
+
+    fn sse_chunk(id: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{{"index":0,"delta":{{"role":"assistant","content":"x"}},"finish_reason":null}}]}}"#
+        )
+    }
+
+    async fn sse_posts(
+        body: String,
+    ) -> (
+        mockito::ServerGuard,
+        ChatClient,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        mockito::Mock,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut server = mockito::Server::new_async().await;
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_cb = posts.clone();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                posts_cb.fetch_add(1, Ordering::SeqCst);
+                body.clone().into_bytes()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let client = ChatClient::new("test-key".into(), server.url());
+        (server, client, posts, mock)
+    }
+
+    #[tokio::test]
+    async fn leading_done_is_an_empty_stream() {
+        use std::sync::atomic::Ordering;
+
+        let (_server, client, posts, mock) = sse_posts("data: [DONE]\n\n".to_string()).await;
+        let mut stream = client
+            .chat_completion_stream(&sample_params(), NoHooks)
+            .await
+            .expect("leading [DONE] is a normal completion");
+        assert!(stream.next().await.is_none(), "stream should be empty");
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn mid_stream_parse_error_does_not_end_the_stream() {
+        use std::sync::atomic::Ordering;
+
+        let body = format!(
+            "data: {}\n\ndata: not-json\n\ndata: {}\n\ndata: [DONE]\n\n",
+            sse_chunk("gen-ok-1"),
+            sse_chunk("gen-ok-2"),
+        );
+        let (_server, client, posts, mock) = sse_posts(body).await;
+        let mut stream = client
+            .chat_completion_stream(&sample_params(), NoHooks)
+            .await
+            .expect("stream should open");
+
+        let first = stream.next().await.expect("first chunk");
+        let Ok(chunk) = first else {
+            panic!("expected Ok chunk, got {first:?}");
+        };
+        assert_eq!(chunk.id.as_deref(), Some("gen-ok-1"));
+
+        match stream.next().await.expect("parse error") {
+            Err(APIError::ParseError(_)) => {}
+            other => panic!("expected ParseError, got {other:?}"),
+        }
+
+        let third = stream.next().await.expect("chunk after parse error");
+        let Ok(chunk) = third else {
+            panic!("parse error must not end the stream, got {third:?}");
+        };
+        assert_eq!(chunk.id.as_deref(), Some("gen-ok-2"));
+        assert!(stream.next().await.is_none());
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        mock.assert_async().await;
+    }
+
+    /// N3: a first event with `finish_reason: "error"` is a terminal stream
+    /// item, not an open failure. #52 retries only an error-only payload
+    /// (no choices). Later chunks in the same response are not delivered.
+    #[tokio::test]
+    async fn first_event_finish_reason_error_ends_the_stream() {
+        use std::sync::atomic::Ordering;
+
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+            OPENROUTER_ERROR_CHUNK,
+            sse_chunk("gen-ok-2"),
+            sse_chunk("gen-ok-3"),
+        );
+        let (_server, client, posts, mock) = sse_posts(body).await;
+        let mut stream = client
+            .chat_completion_stream(&sample_params(), NoHooks)
+            .await
+            .expect("finish_reason error must not fail the open");
+
+        match stream.next().await.expect("terminal error item") {
+            Err(APIError::ServerError(message)) => {
+                assert!(
+                    message.contains("Provider disconnected unexpectedly"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+        assert!(
+            stream.next().await.is_none(),
+            "stream must end on the first-event finish_reason error"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
         mock.assert_async().await;
     }
 

@@ -1609,4 +1609,76 @@ mod provider_settings_tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         mock.assert_async().await;
     }
+
+    /// A malformed first SSE event is a stream item. `LlmClient` must not
+    /// retry it: the following chunk arrives on the same POST.
+    #[tokio::test]
+    async fn chat_stream_yields_first_event_parse_error_without_retry() {
+        use crate::chat::ChatClient;
+        use crate::providers::openrouter::OpenRouterProvider;
+        use futures::StreamExt;
+        use openai_dive::v1::error::APIError;
+        use openai_dive::v1::resources::chat::{
+            ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let ok = r#"{"id":"chatcmpl-after-parse","object":"chat.completion.chunk","created":1700000000,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
+        let body = format!("data: not-json\n\ndata: {ok}\n\ndata: [DONE]\n\n");
+
+        let mut server = mockito::Server::new_async().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = attempts.clone();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                attempts_cb.fetch_add(1, Ordering::SeqCst);
+                body.clone().into_bytes()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let mut provider = OpenRouterProvider::new("test-key".into());
+        provider.client = ChatClient::new("test-key".into(), server.url());
+        let llm = LlmClient {
+            provider: Box::new(provider),
+        };
+        let request = ChatCompletionParametersBuilder::default()
+            .model("test-model".to_string())
+            .messages(vec![ChatMessage::User {
+                content: ChatMessageContent::Text("hello".into()),
+                name: None,
+            }])
+            .build()
+            .expect("valid chat parameters");
+
+        // A mistaken open failure is retryable (`ParseError`), so a second
+        // POST would mean the cap loop ran. Read the cap on this worker.
+        let _env = test_env::guard(&[("SHAI_LLM_MAX_RETRIES", "1")]);
+        let mut stream = match llm.chat_stream(request).await {
+            Ok(stream) => stream,
+            Err(_) => panic!("a malformed first event must not fail the open"),
+        };
+
+        match stream.next().await.expect("parse error item") {
+            Err(error) => {
+                let api = error
+                    .downcast_ref::<APIError>()
+                    .expect("stream item error should be APIError");
+                assert!(matches!(api, APIError::ParseError(_)), "{api:?}");
+            }
+            Ok(_) => panic!("expected ParseError before the valid chunk"),
+        }
+        match stream.next().await.expect("chunk after parse error") {
+            Ok(chunk) => assert_eq!(chunk.id.as_deref(), Some("chatcmpl-after-parse")),
+            Err(_) => panic!("the stream must continue after a first-event parse error"),
+        }
+        assert!(stream.next().await.is_none());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        mock.assert_async().await;
+    }
 }
