@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- SPDX-FileCopyrightText: OVH SAS -->
+
 # Subagents
 
 A subagent is a second agent that the main agent starts to do one self-contained task. The main agent calls the built-in `task` tool, the subagent works on its own with a fresh conversation, and only its final message comes back to the main agent as the tool result.
@@ -39,7 +42,7 @@ The subagent's system prompt is shai's usual prompt (environment, git status, th
 | `~/.config/shai/agents/*.md` (or `$XDG_CONFIG_HOME/shai/agents/*.md`) | User |
 | Bundled with shai | `task` (general worker, the default) and `scout` (read-only research) |
 
-The first definition of a name wins: project, then user, then bundled. A project file can replace a bundled agent. A file that cannot be parsed is skipped with a warning. If a lower-priority definition of the same name exists, that one is used and each `task` result for that name starts with a note giving the reason; if none exists, asking for the name returns the reason. The name is the file name or the `name:` the file declares, when it can be read.
+The first definition of a name wins: project, then user, then bundled. A project file can replace a bundled agent. A file that cannot be parsed is skipped with a warning. If a lower-priority definition of the same name exists, that one is used and each `task` result for that name starts with a note giving the reason; if none exists, asking for the name returns the reason. A file counts for the `name:` it declares when that line can be read (even if another line of the file is broken), and for its file name otherwise. Within one folder, files are read in name order and the first definition of a name wins, so the note is given only for a broken file that would have won.
 
 Limits: a file larger than 64 KiB is not read. A symbolic link is read only if its target is a regular file inside the same agents folder; any other link is skipped. If the project's `.shai/agents` folder is itself a symbolic link, or is reached through one (a linked `.shai`), no project agents are loaded from it, and a notice says so.
 
@@ -49,8 +52,8 @@ Limits: a file larger than 64 KiB is not read. A symbolic link is read only if i
 
 Because of this:
 
-- When the agent starts, a notice is shown for each project agent it loaded, and when a project agent replaces a user or bundled agent of the same name. The notice appears in TUI and headless output. If the agent has no event channel, the notice is put in front of the first `task` result instead. Notices are not shown over the HTTP server. Text taken from a project file or its path has control characters removed and is shortened before it goes into a notice.
-- A `model:` in a project file is ignored, with a notice. The subagent runs on the model chosen for it otherwise (the session's model). `model:` in user files and bundled agents works as described below.
+- When the agent starts, a notice is shown for each project agent it loaded, and when a project agent replaces a user or bundled agent of the same name. The notice appears in TUI and headless output. If the agent has no event channel, the notices are put in front of the first `task` result instead, up to a quarter of the tool-output limit, with a line saying how many more were not shown. Notices are not shown over the HTTP server. Text taken from a project file or its path has control characters removed and is shortened before it goes into a notice.
+- A `model:` in a project file is ignored, with a notice, even when it has no usable value (such as `"@"`). The subagent runs on the model chosen for it otherwise (the session's model). `model:` in user files and bundled agents works as described below.
 
 The user folder is the same one that holds named agent configs (`<name>.config.json`); only `.md` files are read as subagents.
 
@@ -68,7 +71,7 @@ The tool description lists every available agent with its description.
 
 The call waits until the subagent is done. When the main agent calls `task` several times in one reply, those subagents run at the same time and the main agent continues once all of them have reported.
 
-The report is the subagent's last message, prefixed with the agent name and the model it ran on, and cut to 12,000 characters, or shorter so that the whole result fits the main agent's tool-output limit (`compaction.max_output_chars`, 8,000 bytes by default) with about 1 KiB to spare; a cut report ends with a note saying how much was shown. A model error, or a turn that ended on a denied tool call without a report, is returned as a tool error.
+The report is the subagent's last message, prefixed with the agent name and the model it ran on, and cut to 12,000 characters, or shorter so that the whole result fits the main agent's tool-output limit (`compaction.max_output_chars`, 8,000 bytes by default) together with everything in front of the report (the header, a skipped-file note, and any notices); a cut report ends with a note saying how much was shown. A model error is returned as a tool error, and so is any denied tool call: once a tool call of the subagent is denied, the call returns that error, never the subagent's text, even if the subagent wrote a report.
 
 Subagents cannot start subagents: they never get the `task` tool.
 
@@ -77,6 +80,8 @@ To turn the tool off for an agent config, add it to `tools.builtin_excluded`:
 ```json
 "tools": { "builtin": ["*"], "builtin_excluded": ["task"] }
 ```
+
+If an MCP server you use provides a tool named `task`, the built-in `task` tool takes precedence over it. To keep the MCP tool reachable, add `task` to `tools.builtin_excluded` (`"builtin_excluded": ["task"]`); this also turns off delegation for that agent config.
 
 ## Model
 
