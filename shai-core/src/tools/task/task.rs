@@ -25,7 +25,7 @@ use super::definition::SubagentDefinition;
 use super::model::{choose_model, ChosenModel, ConfigModels, SubagentModels};
 use crate::agent::{
     Agent, AgentBuilder, AgentController, AgentCore, AgentEvent, Brain, ClaimManager,
-    InternalAgentEvent, PublicAgentState,
+    InternalAgentEvent, PermissionResponse, PublicAgentState,
 };
 use crate::config::agent::{CompactionConfig, VerificationConfig};
 use crate::runners::coder::CoderBrain;
@@ -607,6 +607,8 @@ async fn run_subagent(
     let mut cancelled = false;
     let mut lagged = false;
     let mut events_open = true;
+    // When to abort the subagent's task if it has not ended after a lag.
+    let mut abort_at: Option<tokio::time::Instant> = None;
 
     let outcome = loop {
         tokio::select! {
@@ -616,7 +618,8 @@ async fn run_subagent(
                     event,
                     def,
                     link,
-                    forward_prompts,
+                    forward_prompts && !lagged,
+                    &child_internal,
                     &mut forwarded,
                     &mut model_error,
                     &mut denied,
@@ -626,14 +629,32 @@ async fn run_subagent(
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     // Events were dropped, possibly a permission prompt. The
                     // subagent would then wait for an answer nobody was
-                    // shown: stop it now instead.
+                    // shown: stop it now instead. Prompts already shown are
+                    // denied, so a later approval cannot run a tool after
+                    // events were missed, and no prompt is forwarded again.
                     tracing::warn!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), missed, "subagent events missed; stopping it");
-                    lagged = true;
-                    let _ = controller.terminate().await;
+                    if !lagged {
+                        lagged = true;
+                        for request_id in forwarded.drain() {
+                            let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
+                                request_id,
+                                response: PermissionResponse::Forbidden,
+                            });
+                        }
+                        abort_at = Some(match controller.terminate().await {
+                            Ok(()) => tokio::time::Instant::now() + LAG_STOP_GRACE,
+                            Err(_) => tokio::time::Instant::now(),
+                        });
+                    }
                 }
                 Err(broadcast::error::RecvError::Closed) => events_open = false,
             },
-            answer = parent_internal.recv(), if forward_prompts => {
+            _ = tokio::time::sleep_until(abort_at.unwrap_or_else(tokio::time::Instant::now)), if abort_at.is_some() => {
+                // `terminate` failed or the subagent did not stop in time.
+                abort_at = None;
+                run.abort();
+            },
+            answer = parent_internal.recv(), if forward_prompts && !lagged => {
                 if let Ok(InternalAgentEvent::PermissionResponseReceived { request_id, response }) = answer {
                     if forwarded.remove(&request_id) {
                         let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
@@ -652,18 +673,7 @@ async fn run_subagent(
     guard.disarm();
 
     // Events emitted right before the end (a model error, for one).
-    while let Ok(event) = events.try_recv() {
-        match event {
-            AgentEvent::BrainResult {
-                thought: Err(error),
-                ..
-            } => {
-                model_error.get_or_insert(error.to_string());
-            }
-            AgentEvent::ToolCallCompleted { result, .. } if result.is_denied() => denied = true,
-            _ => {}
-        }
-    }
+    drain_trailing_events(&mut events, &mut model_error, &mut denied, &mut lagged);
 
     tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), cancelled, failed = model_error.is_some(), "subagent finished");
 
@@ -727,12 +737,43 @@ async fn run_subagent(
     )
 }
 
+/// How long a subagent gets to stop after a lag before its task is aborted.
+const LAG_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Read what is left on the subagent's event channel once it ended. A lag
+/// here also means events were missed (a trailing model error or denial
+/// among them, perhaps), as it does while the subagent runs.
+pub(crate) fn drain_trailing_events(
+    events: &mut broadcast::Receiver<AgentEvent>,
+    model_error: &mut Option<String>,
+    denied: &mut bool,
+    lagged: &mut bool,
+) {
+    loop {
+        match events.try_recv() {
+            Ok(AgentEvent::BrainResult {
+                thought: Err(error),
+                ..
+            }) => {
+                model_error.get_or_insert(error.to_string());
+            }
+            Ok(AgentEvent::ToolCallCompleted { result, .. }) if result.is_denied() => {
+                *denied = true
+            }
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Lagged(_)) => *lagged = true,
+            Err(_) => break,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_event(
     event: AgentEvent,
     def: &SubagentDefinition,
     link: &ParentLink,
     forward_prompts: bool,
+    child_internal: &broadcast::Sender<InternalAgentEvent>,
     forwarded: &mut HashSet<String>,
     model_error: &mut Option<String>,
     denied: &mut bool,
@@ -763,14 +804,31 @@ async fn handle_event(
             request_id,
             mut request,
         } if forward_prompts => {
-            if let Some(tx) = &link.public_event_tx {
+            let shown = link.public_event_tx.as_ref().is_some_and(|tx| {
                 request.operation = format!("subagent '{}': {}", def.name, request.operation);
                 forwarded.insert(request_id.clone());
-                let _ = tx.send(AgentEvent::PermissionRequired {
-                    request_id,
+                tx.send(AgentEvent::PermissionRequired {
+                    request_id: request_id.clone(),
                     request,
+                })
+                .is_ok()
+            });
+            if !shown {
+                // Nobody can see the prompt (no receiver left): deny it now
+                // instead of leaving the subagent waiting for an answer.
+                forwarded.remove(&request_id);
+                let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
+                    request_id,
+                    response: PermissionResponse::Forbidden,
                 });
             }
+        }
+        AgentEvent::PermissionRequired { request_id, .. } => {
+            // Not forwarded (events were missed): deny rather than wait.
+            let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
+                request_id,
+                response: PermissionResponse::Forbidden,
+            });
         }
         _ => {}
     }

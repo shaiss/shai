@@ -1367,3 +1367,110 @@ async fn a_method_switch_reaches_the_task_tool() {
     let _ = controller.terminate().await;
     let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
 }
+
+#[tokio::test]
+async fn a_prompt_nobody_can_see_is_denied_at_once() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let script = Script::new(vec![write_call(&target), text("done")]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("writer", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::new(),
+    );
+    // The event channel exists, but its only receiver is gone.
+    drop(parent.agent.watch());
+    assert!(parent.agent.tool_ctx.public_event_tx.is_some());
+    let result = parent
+        .spawn(serde_json::json!({"agent": "writer", "task": "write"}))
+        .await;
+    assert_eq!(
+        error(&result),
+        "subagent 'writer' stopped: a tool call it needed was denied"
+    );
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn an_approval_after_missed_events_does_not_run_the_tool() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let script = Script::new(vec![write_call(&target), text("done")]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("writer", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::new(),
+    );
+    let mut events = parent.agent.watch();
+    let internal = parent.agent.tool_ctx.internal_tx.clone();
+    parent.agent.attach_task_tools();
+    let params: TaskParams =
+        serde_json::from_value(serde_json::json!({"agent": "writer", "task": "write"})).unwrap();
+    let tool = parent.task_tool();
+    let call = tool.execute(params, None);
+    tokio::pin!(call);
+
+    // The prompt reaches the parent's listener, which holds its answer.
+    let request_id = tokio::select! {
+        _ = &mut call => panic!("finished before the prompt"),
+        id = async {
+            loop {
+                if let Ok(AgentEvent::PermissionRequired { request_id, .. }) = events.recv().await {
+                    break request_id;
+                }
+            }
+        } => id,
+    };
+    // Flood the subagent's channel so the follower misses events.
+    {
+        let guard = tool.last_child_events.lock().unwrap();
+        let tx = guard.as_ref().unwrap();
+        for _ in 0..1100 {
+            let _ = tx.send(AgentEvent::ThinkingStart);
+        }
+    }
+    // Let the follower see the lag, then approve the old prompt.
+    let early = tokio::select! {
+        result = &mut call => Some(result),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => None,
+    };
+    let _ = internal.send(InternalAgentEvent::PermissionResponseReceived {
+        request_id,
+        response: PermissionResponse::Allow,
+    });
+    let result = match early {
+        Some(result) => result,
+        None => tokio::time::timeout(Duration::from_secs(10), &mut call)
+            .await
+            .expect("the subagent hung after its events were missed"),
+    };
+    assert_eq!(
+        error(&result),
+        "subagent 'writer' was stopped: some of its events were missed, possibly a permission prompt"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!target.exists(), "an approval after the lag ran the tool");
+}
+
+#[test]
+fn a_lag_after_the_end_counts_as_missed_events() {
+    let (tx, mut rx) = tokio::sync::broadcast::channel::<AgentEvent>(4);
+    for _ in 0..10 {
+        let _ = tx.send(AgentEvent::ThinkingStart);
+    }
+    let (mut model_error, mut denied, mut lagged) = (None, false, false);
+    task::drain_trailing_events(&mut rx, &mut model_error, &mut denied, &mut lagged);
+    assert!(lagged);
+    assert!(model_error.is_none() && !denied);
+
+    // No lag: nothing set.
+    let (tx, mut rx) = tokio::sync::broadcast::channel::<AgentEvent>(4);
+    let _ = tx.send(AgentEvent::ThinkingStart);
+    let mut lagged = false;
+    task::drain_trailing_events(&mut rx, &mut model_error, &mut denied, &mut lagged);
+    assert!(!lagged);
+}
