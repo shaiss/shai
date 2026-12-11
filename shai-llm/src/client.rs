@@ -506,14 +506,26 @@ mod test_env {
 
     /// Run `f` with `vars` as the whole environment seen by this thread.
     pub(super) fn with<T>(vars: &[(&str, &str)], f: impl FnOnce() -> T) -> T {
+        let _guard = guard(vars);
+        f()
+    }
+
+    /// Hold a fake environment for the current thread until the guard is dropped.
+    pub(super) fn guard(vars: &[(&str, &str)]) -> EnvGuard {
         let vars = vars
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         FAKE_ENV.with(|fake| *fake.borrow_mut() = Some(vars));
-        let result = f();
-        FAKE_ENV.with(|fake| *fake.borrow_mut() = None);
-        result
+        EnvGuard
+    }
+
+    pub(super) struct EnvGuard;
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            FAKE_ENV.with(|fake| *fake.borrow_mut() = None);
+        }
     }
 }
 
@@ -696,8 +708,7 @@ impl LlmClient {
     /// Read the max retries override from the `SHAI_LLM_MAX_RETRIES` env var.
     /// Falls back to [`DEFAULT_MAX_RETRIES`].
     fn max_retries_from_env() -> usize {
-        std::env::var("SHAI_LLM_MAX_RETRIES")
-            .ok()
+        Self::process_env("SHAI_LLM_MAX_RETRIES")
             .and_then(|v| v.parse().ok())
             .unwrap_or(Self::DEFAULT_MAX_RETRIES)
     }
@@ -1461,5 +1472,76 @@ mod provider_settings_tests {
         .expect("isolated client");
         isolated.models().await.expect("models");
         anonymous.assert_async().await;
+    }
+
+    /// Prove `LlmClient::chat_stream` retries an error-only first SSE event once,
+    /// without a nested retry loop in `ChatClient`.
+    #[tokio::test]
+    async fn chat_stream_retries_error_only_first_sse_event() {
+        use crate::chat::ChatClient;
+        use crate::providers::openrouter::OpenRouterProvider;
+        use futures::StreamExt;
+        use openai_dive::v1::resources::chat::{
+            ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let _env = test_env::guard(&[("SHAI_LLM_MAX_RETRIES", "1")]);
+
+        let error_body = "data: {\"error\":{\"code\":502,\"message\":\"temporary provider failure\"}}\n\ndata: [DONE]\n\n";
+        let ok_chunk = r#"{"id":"chatcmpl-retry","object":"chat.completion.chunk","created":1700000000,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
+        let ok_body = format!("data: {}\n\ndata: [DONE]\n\n", ok_chunk);
+
+        let mut server = mockito::Server::new_async().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = attempts.clone();
+        let error_body = error_body.to_string();
+        let ok_body = ok_body.clone();
+        let _mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                if attempts_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+                    error_body.clone().into_bytes()
+                } else {
+                    ok_body.clone().into_bytes()
+                }
+            })
+            .expect(2)
+            .create_async()
+            .await;
+
+        let mut provider = OpenRouterProvider::new("test-key".into());
+        provider.client = ChatClient::new("test-key".into(), server.url());
+        let llm = LlmClient {
+            provider: Box::new(provider),
+        };
+
+        let request = ChatCompletionParametersBuilder::default()
+            .model("test-model".to_string())
+            .messages(vec![ChatMessage::User {
+                content: ChatMessageContent::Text("hello".into()),
+                name: None,
+            }])
+            .build()
+            .expect("valid chat parameters");
+
+        let mut stream = llm
+            .chat_stream(request)
+            .await
+            .expect("outer retry loop should open the stream");
+
+        let chunk = stream
+            .next()
+            .await
+            .expect("one chunk")
+            .expect("chunk should parse");
+        assert_eq!(chunk.id.as_deref(), Some("chatcmpl-retry"));
+        assert!(stream.next().await.is_none());
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        _mock.assert_async().await;
     }
 }

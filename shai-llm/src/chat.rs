@@ -137,7 +137,6 @@ fn provider_error(prefix: &str, error: &Value) -> APIError {
     }
 }
 
-/// Render a provider error object (`{"code": .., "message": ..}`) or plain value.
 /// True when the payload is a top-level `error` with no non-empty `choices`
 /// (OpenRouter may send this as the first SSE data event on HTTP 200).
 fn is_error_only_payload(json: &Value) -> bool {
@@ -148,44 +147,26 @@ fn is_error_only_payload(json: &Value) -> bool {
     !has_choices && json.get("error").is_some_and(|e| !e.is_null())
 }
 
-const SSE_STREAM_DEFAULT_MAX_RETRIES: usize = 3;
-const SSE_STREAM_RETRY_BASE_DELAY_MS: u64 = 1000;
-const SSE_STREAM_MAX_RETRY_AFTER_MS: u64 = 300_000;
-
-fn sse_stream_max_retries() -> usize {
-    std::env::var("SHAI_LLM_MAX_RETRIES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(SSE_STREAM_DEFAULT_MAX_RETRIES)
-}
-
-fn chat_error_is_retryable(error: &ChatError) -> bool {
-    match error {
-        ChatError::RateLimited(_) => true,
-        ChatError::Api(api_error) => chat_api_error_is_retryable(api_error),
+/// Map a provider `error` object from an error-only SSE payload to [`ChatError`],
+/// mirroring HTTP status handling where numeric codes are present.
+fn chat_error_from_provider_payload(error: &Value) -> ChatError {
+    let message = format!(
+        "provider returned an error: {}",
+        describe_provider_error(error)
+    );
+    match error.get("code").and_then(Value::as_u64) {
+        Some(status @ (429 | 503)) => {
+            ChatError::RateLimited(RateLimitedError::new(status as u16, None, message))
+        }
+        Some(400 | 413 | 422) => ChatError::Api(APIError::InvalidRequestError(message)),
+        Some(401) => ChatError::Api(APIError::AuthenticationError(message)),
+        Some(402 | 403) => ChatError::Api(APIError::PermissionError(message)),
+        Some(404) => ChatError::Api(APIError::NotFoundError(message)),
+        _ => ChatError::Api(provider_error("provider returned an error", error)),
     }
 }
 
-fn chat_api_error_is_retryable(error: &APIError) -> bool {
-    match error {
-        APIError::InvalidRequestError(_)
-        | APIError::AuthenticationError(_)
-        | APIError::PermissionError(_)
-        | APIError::NotFoundError(_) => false,
-        APIError::UnknownError(status, _) => !matches!(status, 400 | 401 | 403 | 404),
-        _ => true,
-    }
-}
-
-fn chat_error_retry_delay_ms(error: &ChatError, attempt: usize) -> u64 {
-    if let Some(retry_after) = error.retry_after() {
-        return retry_after
-            .as_millis()
-            .min(SSE_STREAM_MAX_RETRY_AFTER_MS as u128) as u64;
-    }
-    SSE_STREAM_RETRY_BASE_DELAY_MS * (1 << attempt)
-}
-
+/// Render a provider error object (`{"code": .., "message": ..}`) or plain value.
 fn describe_provider_error(error: &Value) -> String {
     let message = error.get("message").and_then(Value::as_str);
     let code = error.get("code").map(|c| match c {
@@ -437,9 +418,9 @@ impl ChatClient {
                             "event stream ended before first data event".to_string(),
                         )));
                     }
-                    break match Self::parse_sse_data_message(message.data, hooks).await {
+                    break match Self::parse_sse_data_message(message.data, hooks, true).await {
                         Ok(inner) => Some(inner),
-                        Err(e) => return Err(ChatError::Api(e)),
+                        Err(e) => return Err(e),
                     };
                 }
                 Some(Err(e)) => {
@@ -459,19 +440,29 @@ impl ChatClient {
     async fn parse_sse_data_message<H: JsonHooks>(
         data: String,
         hooks: &H,
-    ) -> Result<Result<ChatCompletionChunkResponse, APIError>, APIError> {
+        fail_open_on_error_only: bool,
+    ) -> Result<Result<ChatCompletionChunkResponse, APIError>, ChatError> {
         let json = serde_json::from_str::<Value>(&data)
-            .map_err(|e| APIError::ParseError(e.to_string()))?;
-        let mut modified_json = hooks.after_receive_stream(json).await?;
-        let error_only = is_error_only_payload(&modified_json);
-        if let Err(e) = normalize_finish_reasons(&mut modified_json) {
-            if error_only {
-                return Err(e);
+            .map_err(|e| ChatError::Api(APIError::ParseError(e.to_string())))?;
+        let mut modified_json = hooks
+            .after_receive_stream(json)
+            .await
+            .map_err(ChatError::Api)?;
+        if is_error_only_payload(&modified_json) {
+            let error = modified_json
+                .get("error")
+                .filter(|e| !e.is_null())
+                .expect("is_error_only_payload implies a non-null error");
+            if fail_open_on_error_only {
+                return Err(chat_error_from_provider_payload(error));
             }
+            return Ok(Err(provider_error("provider returned an error", error)));
+        }
+        if let Err(e) = normalize_finish_reasons(&mut modified_json) {
             return Ok(Err(e));
         }
         let chunk = serde_json::from_value::<ChatCompletionChunkResponse>(modified_json)
-            .map_err(|e| APIError::ParseError(e.to_string()))?;
+            .map_err(|e| ChatError::Api(APIError::ParseError(e.to_string())))?;
         Ok(Ok(chunk))
     }
 
@@ -482,9 +473,14 @@ impl ChatClient {
         if data == "[DONE]" {
             return None;
         }
-        match Self::parse_sse_data_message(data, hooks).await {
+        match Self::parse_sse_data_message(data, hooks, false).await {
             Ok(result) => Some(result),
-            Err(e) => Some(Err(e)),
+            Err(e) => Some(Err(match e {
+                ChatError::Api(api) => api,
+                ChatError::RateLimited(rate_limited) => {
+                    APIError::ServerError(rate_limited.to_string())
+                }
+            })),
         }
     }
 
@@ -502,35 +498,7 @@ impl ChatClient {
             serde_json::to_value(parameters).map_err(|e| APIError::ParseError(e.to_string()))?;
         json = hooks.before_send(json).await?;
 
-        let max_retries = sse_stream_max_retries();
-        let mut last_error: Option<ChatError> = None;
-        let (mut event_source, first_chunk) = 'retry: {
-            for attempt in 0..=max_retries {
-                match self.open_chat_sse_stream(&json, &hooks).await {
-                    Ok(opened) => break 'retry opened,
-                    Err(error) => {
-                        if attempt < max_retries && chat_error_is_retryable(&error) {
-                            let delay_ms = chat_error_retry_delay_ms(&error, attempt);
-                            tracing::warn!(
-                                target: "shai_llm::chat",
-                                "SSE stream failed before first chunk (attempt {}/{}), retrying in {}ms: {}",
-                                attempt + 1,
-                                max_retries + 1,
-                                delay_ms,
-                                error
-                            );
-                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                            last_error = Some(error);
-                            continue;
-                        }
-                        return Err(error);
-                    }
-                }
-            }
-            return Err(last_error.unwrap_or_else(|| {
-                ChatError::Api(APIError::StreamError("SSE stream open failed".to_string()))
-            }));
-        };
+        let (mut event_source, first_chunk) = self.open_chat_sse_stream(&json, &hooks).await?;
 
         let stream = async_stream::stream! {
             if let Some(first) = first_chunk {
@@ -897,49 +865,12 @@ mod tests {
             Ok(_) => panic!("error-only first event should fail before returning the stream"),
         };
         match err {
-            ChatError::Api(APIError::ServerError(message)) => {
-                assert!(message.contains("Rate limit exceeded"), "{}", message)
+            ChatError::RateLimited(rate_limited) => {
+                assert_eq!(rate_limited.status, 429);
+                assert!(rate_limited.message.contains("Rate limit exceeded"));
             }
-            other => panic!("expected ServerError, got {:?}", other),
+            other => panic!("expected RateLimited, got {:?}", other),
         }
-    }
-
-    #[tokio::test]
-    async fn stream_retries_error_only_first_event() {
-        let error_body =
-            "data: {\"error\":{\"code\":502,\"message\":\"temporary provider failure\"}}\n\ndata: [DONE]\n\n";
-        let ok_chunk = r#"{"id":"chatcmpl-retry","object":"chat.completion.chunk","created":1700000000,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}"#;
-        let ok_body = format!("data: {}\n\ndata: [DONE]\n\n", ok_chunk);
-
-        let mut server = mockito::Server::new_async().await;
-        server
-            .mock("POST", "/chat/completions")
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(ok_body)
-            .create_async()
-            .await;
-        server
-            .mock("POST", "/chat/completions")
-            .with_status(200)
-            .with_header("content-type", "text/event-stream")
-            .with_body(error_body)
-            .create_async()
-            .await;
-
-        let client = ChatClient::new("test-key".into(), server.url());
-        let mut stream = client
-            .chat_completion_stream(&sample_params(), NoHooks)
-            .await
-            .expect("retries should open the stream after a transient first event");
-
-        let chunk = stream
-            .next()
-            .await
-            .expect("one chunk")
-            .expect("chunk should parse");
-        assert_eq!(chunk.id.as_deref(), Some("chatcmpl-retry"));
-        assert!(stream.next().await.is_none());
     }
 
     #[test]

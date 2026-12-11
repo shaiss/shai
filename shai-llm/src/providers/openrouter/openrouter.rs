@@ -14,7 +14,7 @@ const OPENROUTER_API_BASE: &str = "https://openrouter.ai/api/v1";
 pub struct OpenRouterProvider {
     /// Uses shai's ChatClient (not openai_dive's) so OpenRouter-specific
     /// finish_reason values such as "error" are handled instead of failing to parse.
-    client: ChatClient,
+    pub(crate) client: ChatClient,
     api_key: String,
     base_url: String,
     http_client: reqwest::Client,
