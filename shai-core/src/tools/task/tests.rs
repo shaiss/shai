@@ -1284,3 +1284,48 @@ async fn the_parent_rereads_a_file_a_subagent_edited() {
     assert!(reread.contains("beta"), "{reread}");
     assert!(!reread.contains("alpha"), "{reread}");
 }
+
+#[tokio::test]
+async fn a_method_switch_reaches_the_task_tool() {
+    let script = Script::new(vec![]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    let task: Arc<dyn AnyTool> = parent
+        .agent
+        .tool_ctx
+        .available_tools
+        .iter()
+        .find(|t| t.as_any().downcast_ref::<TaskTool>().is_some())
+        .unwrap()
+        .clone();
+    let method = |task: &Arc<dyn AnyTool>| {
+        task.as_any()
+            .downcast_ref::<TaskTool>()
+            .unwrap()
+            .link()
+            .unwrap()
+            .method
+    };
+    assert!(matches!(method(&task), ToolCallMethod::FunctionCall));
+
+    let mut agent = parent.agent;
+    let controller = agent.controller();
+    let run = tokio::spawn(async move { agent.run().await });
+    let switched = tokio::time::timeout(
+        Duration::from_secs(10),
+        controller.set_method(Some(ToolCallMethod::StructuredOutput)),
+    )
+    .await
+    .expect("switch timed out")
+    .unwrap();
+    assert!(matches!(switched, ToolCallMethod::StructuredOutput));
+    assert!(matches!(method(&task), ToolCallMethod::StructuredOutput));
+    let _ = controller.terminate().await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), run).await;
+}

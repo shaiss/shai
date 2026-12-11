@@ -613,6 +613,8 @@ impl AgentCore {
             AgentRequest::SwitchToolCallMethod { method } => {
                 if let Some(method) = method {
                     self.method = method;
+                    // Subagents started from now on use the new method too.
+                    self.refresh_task_tool_method();
                 }
                 Ok(AgentResponse::Method {
                     method: self.method,

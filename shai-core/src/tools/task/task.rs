@@ -90,7 +90,7 @@ pub(crate) struct ParentLink {
     read_cache: ReadCache,
     /// The parent's built-in tools, minus every `task` tool.
     pub(crate) builtin_tools: Vec<Arc<dyn AnyTool>>,
-    method: ToolCallMethod,
+    pub(crate) method: ToolCallMethod,
 }
 
 /// The `task` tool.
@@ -137,6 +137,18 @@ impl TaskTool {
         &self.catalog
     }
 
+    /// Tool-call method for subagents started from now on.
+    fn set_method(&self, method: ToolCallMethod) {
+        if let Some(link) = self
+            .parent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            link.method = method;
+        }
+    }
+
     fn bind(&self, link: ParentLink) {
         *self.parent.lock().unwrap_or_else(|p| p.into_inner()) = Some(link);
     }
@@ -150,6 +162,16 @@ impl TaskTool {
 }
 
 impl AgentCore {
+    /// Pass a tool-call method switch on to every `task` tool of this agent.
+    /// Not a re-attach, which would announce the project agents again.
+    pub(crate) fn refresh_task_tool_method(&self) {
+        for tool in &self.tool_ctx.available_tools {
+            if let Some(task) = tool.as_any().downcast_ref::<TaskTool>() {
+                task.set_method(self.method);
+            }
+        }
+    }
+
     /// Lend every `task` tool of this agent what it needs to start
     /// subagents. Called when the agent starts, once its event channel is in
     /// place.
