@@ -665,13 +665,16 @@ fn resolved_credential<'a>(resolved: &'a HashMap<String, String>, key: &str) -> 
 /// settings, by the rules used for the environment: a value whose name says
 /// it is a credential (a plain word under a name that only suggests one is
 /// not), the password of any URL value, and, whatever their form, the
-/// provider's own credentials and MCP access tokens.
+/// provider's own API keys and MCP access tokens. A base URL is not a key:
+/// only the password in it is remembered, so a plain `http://localhost:11434`
+/// stays readable.
 fn remember_agent_secrets(provider: &str, settings: &[(String, String)]) {
     let credentials = provider_credential_names(provider);
     for (name, value) in settings {
+        let is_key = credentials.contains(&name.as_str()) && !name.ends_with("_BASE_URL");
         if shai_llm::secrets::env_value_is_secret(name, value)
             || name == "MCP_ACCESS_TOKEN"
-            || credentials.contains(&name.as_str())
+            || is_key
         {
             shai_llm::secrets::remember(value);
         }
@@ -734,12 +737,14 @@ mod tests {
         ];
         remember_agent_secrets("openai", &settings);
         // A scrubber of the process environment: the one that follows what
-        // the process remembers.
+        // the process remembers. Scrubbing must be on for this to mean
+        // anything: fail rather than pass without checking.
+        shai_llm::secrets::set_enabled(true);
         let scrubber = shai_llm::secrets::SecretScrubber::new();
-        scrubber.set_enabled(true);
-        if !scrubber.is_enabled() {
-            return;
-        }
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
         // A plain word under a name that only suggests a credential.
         assert_eq!(
             scrubber.scrub_text("Deploy to production"),
@@ -751,6 +756,41 @@ mod tests {
         assert!(scrubbed.contains("db.example.test"), "{scrubbed}");
         // The provider's key.
         assert!(!scrubber.scrub_text(&plain_key).contains(&plain_key));
+    }
+
+    #[test]
+    fn a_named_agents_base_url_is_not_hidden_but_its_password_is() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let password = format!("url{}", "Pass5word".repeat(2));
+        let plain = "http://localhost:11434".to_string();
+        let with_password = format!("http://bot:{password}@models.example.test:8080/v1");
+        for (provider, base_name) in [
+            ("ollama", "OLLAMA_BASE_URL"),
+            ("openai_compatible", "OPENAI_COMPATIBLE_BASE_URL"),
+            ("ovhcloud", "OVH_BASE_URL"),
+        ] {
+            remember_agent_secrets(provider, &[(base_name.to_string(), plain.clone())]);
+        }
+        remember_agent_secrets(
+            "openai_compatible",
+            &[(
+                "OPENAI_COMPATIBLE_BASE_URL".to_string(),
+                with_password.clone(),
+            )],
+        );
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        // A plain base URL is not scrubbed, whole or in a command.
+        let text = format!("curl {plain}/api/tags");
+        assert_eq!(scrubber.scrub_text(&text), text);
+        // The password of one that carries it is, and the host stays.
+        let scrubbed = scrubber.scrub_text(&format!("use {with_password} now"));
+        assert!(!scrubbed.contains(&password), "{scrubbed}");
+        assert!(scrubbed.contains("models.example.test"), "{scrubbed}");
     }
 
     fn openai_primary(key: &str) -> ShaiConfig {
