@@ -1230,6 +1230,8 @@ async fn handle_serve(
         }
     }
 
+    apply_startup_scrub_policy(primary.as_ref());
+
     // Initialize tracing for HTTP server logs
     tracing_subscriber::fmt()
         .with_target(false)
@@ -1254,6 +1256,16 @@ async fn handle_serve(
     shai_http::start_server(config).await?;
 
     Ok(())
+}
+
+/// Apply the startup config's `secrets` setting before any session starts,
+/// so a named session (whose builder exports no provider variables) runs
+/// under the same setting as an unnamed one. Nothing is exported. Without a
+/// startup config scrubbing keeps its default: on.
+fn apply_startup_scrub_policy(primary: Option<&ShaiConfig>) {
+    if let Some(primary) = primary {
+        primary.apply_secret_scrubbing();
+    }
 }
 
 fn list_agents() {
@@ -1347,6 +1359,27 @@ fn list_skills() {
 mod cli_tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn serve_applies_the_startup_scrub_setting_without_exporting() {
+        // Tests that change the process-wide setting hold this lock.
+        let _lock = crate::tui::app::tests::CONFIG_HOME_LOCK.blocking_lock();
+        let before = shai_llm::secrets::enabled();
+        let off: ShaiConfig = serde_json::from_str(
+            r#"{"providers":[{"provider":"openai","env_vars":{"SHAI_SERVE_TEST_KEY":"k"},"model":"m","tool_method":"FunctionCall"}],"selected_provider":0,"secrets":{"scrub":false}}"#,
+        )
+        .unwrap();
+        apply_startup_scrub_policy(Some(&off));
+        let applied = shai_llm::secrets::enabled();
+        let exported = std::env::var_os("SHAI_SERVE_TEST_KEY");
+        shai_llm::secrets::set_enabled(true);
+        apply_startup_scrub_policy(None);
+        let without = shai_llm::secrets::enabled();
+        shai_llm::secrets::set_enabled(before);
+        assert!(!applied, "the startup setting applies");
+        assert!(exported.is_none(), "nothing is exported");
+        assert!(without, "no startup config keeps scrubbing on");
+    }
 
     #[test]
     fn a_starter_that_could_not_be_saved_is_reported() {
