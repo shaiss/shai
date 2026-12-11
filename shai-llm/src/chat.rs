@@ -272,12 +272,10 @@ impl ChatClient {
     }
 
     fn api_error_from_eventsource(error: reqwest_eventsource::Error) -> APIError {
-        match Self::chat_error_from_eventsource(error) {
-            ChatError::Api(api_error) => api_error,
-            ChatError::RateLimited(_) => APIError::StreamError(
-                "unexpected rate-limit classification on event source transport".into(),
-            ),
-        }
+        let ChatError::Api(api_error) = Self::chat_error_from_eventsource(error) else {
+            panic!("event source transport is never rate-limited");
+        };
+        api_error
     }
 
     fn chat_error_from_eventsource(error: reqwest_eventsource::Error) -> ChatError {
@@ -936,6 +934,7 @@ mod tests {
 
     #[tokio::test]
     async fn chat_completion_connect_failure_is_server_error() {
+        // Raw listener: need a refused connection; mockito always accepts.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -961,6 +960,7 @@ mod tests {
     async fn chat_completion_errors_when_response_body_stalls() {
         use tokio::io::AsyncWriteExt;
 
+        // Raw socket: mockito cannot pause mid-chunked body past a read timeout.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1000,6 +1000,7 @@ mod tests {
     async fn read_timeout_allows_active_trickle_past_idle_budget() {
         use tokio::io::AsyncWriteExt;
 
+        // Raw socket: need timed gaps between chunk writes; mockito has no trickle API.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1050,6 +1051,7 @@ mod tests {
         use std::sync::Arc;
         use tokio::io::AsyncWriteExt;
 
+        // Raw socket: stalled SSE after the first event; mockito cannot hold the stream open.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -1057,28 +1059,24 @@ mod tests {
         let posts = Arc::new(AtomicUsize::new(0));
         let posts_in_server = posts.clone();
         let read_timeout = Duration::from_millis(120);
+        const SSE_CHUNK: &[u8] = b"data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
 
         tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = match listener.accept().await {
-                    Ok(conn) => conn,
-                    Err(_) => break,
-                };
-                posts_in_server.fetch_add(1, Ordering::SeqCst);
-                drain_http_headers(&mut socket).await;
-                socket
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n",
-                    )
-                    .await
-                    .expect("write sse headers");
-                socket
-                    .write_all(
-                        b"data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
-                    )
-                    .await
-                    .expect("write sse event");
-                tokio::time::sleep(Duration::from_secs(30)).await;
+            while let Ok((socket, _)) = listener.accept().await {
+                let posts = posts_in_server.clone();
+                tokio::spawn(async move {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    let mut socket = socket;
+                    drain_http_headers(&mut socket).await;
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n",
+                        )
+                        .await
+                        .expect("write sse headers");
+                    socket.write_all(SSE_CHUNK).await.expect("write sse event");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
             }
         });
 
@@ -1088,23 +1086,32 @@ mod tests {
             read_timeout,
         );
 
-        let outcome = tokio::time::timeout(Duration::from_secs(2), async {
+        let first_err = tokio::time::timeout(Duration::from_secs(2), async {
             let mut stream = client
                 .chat_completion_stream(&sample_params(), NoHooks)
                 .await
                 .expect("stream opens");
-            loop {
-                match stream.next().await {
-                    Some(Err(err)) => return err,
-                    Some(Ok(_)) => continue,
-                    None => panic!("stream ended without error"),
+            let mut first_err = None;
+            let observe_until = tokio::time::Instant::now() + Duration::from_millis(900);
+            while tokio::time::Instant::now() < observe_until {
+                let remaining =
+                    observe_until.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, stream.next()).await {
+                    Ok(Some(Err(err))) if first_err.is_none() => first_err = Some(err),
+                    Ok(Some(Err(_))) | Ok(Some(Ok(_))) => {}
+                    Ok(None) => break,
+                    Err(_) => break,
                 }
             }
+            first_err.expect("expected a stream error before observe window ended")
         })
         .await
         .expect("stall should surface within bounded time");
 
-        assert!(matches!(outcome, APIError::ServerError(_)), "{outcome:?}");
+        assert!(
+            matches!(first_err, APIError::ServerError(_)),
+            "{first_err:?}"
+        );
         assert_eq!(posts.load(Ordering::SeqCst), 1, "must not re-POST on stall");
     }
 
