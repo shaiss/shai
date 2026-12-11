@@ -1722,37 +1722,39 @@ fn a_placeholder_written_only_in_reasoning_or_a_refusal_is_not_restored() {
 }
 
 #[test]
-fn an_address_is_hidden_whole_only_when_it_carries_more_than_a_password() {
+fn an_address_is_hidden_whole_unless_it_is_a_plain_host_and_path() {
     let token = format!("tok{}", "Fake9Token".repeat(2));
     let segment = format!("Ab1{}", "xY7q".repeat(5));
-    // Nothing to hide beyond a password, if there is one.
     for plain in [
         "http://localhost:11434".to_string(),
         "http://localhost:11434/".to_string(),
         "http://[::1]:11434/v1".to_string(),
         "https://models.example.test/openai/deployments/chat-model/v1".to_string(),
         "https://models.example.test/api/v1beta/openai-compatible-gateway".to_string(),
-        format!("https://bot:{token}@models.example.test:8080/v1"),
+        "  http://localhost:11434/v1  ".to_string(),
         "localhost:11434".to_string(),
         String::new(),
     ] {
-        assert!(!address_has_secret_beyond_password(&plain), "{plain}");
+        assert!(!address_is_hidden_whole(&plain), "{plain}");
     }
-    // A secret that is not the password.
-    for secret in [
+    for hidden in [
+        // Any userinfo.
+        format!("https://bot:{token}@models.example.test:8080/v1"),
+        format!("https://{token}@models.example.test/v1"),
+        format!("https://{token}:@models.example.test/v1"),
+        format!("https://:{token}@models.example.test/v1"),
+        format!("{token}@models.example.test"),
+        // A query, on a name host and on an IPv6 one, or a fragment.
         format!("https://models.example.test/v1?api_key={token}"),
         format!("http://[::1]:11434/v1?token={token}"),
         "https://models.example.test/v1?".to_string(),
         format!("https://models.example.test/v1#{token}"),
-        format!("https://{token}@models.example.test/v1"),
-        format!("https://{token}:@models.example.test/v1"),
-        format!("{token}@models.example.test"),
+        // A token in the path.
         format!("https://models.example.test/{segment}/v1"),
         format!("https://models.example.test/v1/{segment}"),
-        format!("https://bot:{token}@models.example.test/v1?key=1"),
         format!("  https://{token}@models.example.test/v1  "),
     ] {
-        assert!(address_has_secret_beyond_password(&secret), "{secret}");
+        assert!(address_is_hidden_whole(&hidden), "{hidden}");
     }
 }
 

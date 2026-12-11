@@ -244,34 +244,19 @@ pub fn url_password_forms(value: &str) -> Vec<String> {
     forms
 }
 
-/// True if an address carries a secret beyond the password of its userinfo,
-/// so that the whole address has to be hidden and not only that password:
-/// a query (`?api_key=…`) or a fragment, a user name without a password
-/// (`https://TOKEN@host`), or a path segment that looks like a token
-/// (`/v1/Zk3…/chat`). A plain `http://localhost:11434/v1` carries none, and
-/// neither does an address whose only secret is its password.
-pub fn address_has_secret_beyond_password(value: &str) -> bool {
+/// True if an address has to be hidden whole and not only by its password:
+/// it has any userinfo (`user:password@host` or `https://TOKEN@host`), a
+/// query (`?api_key=…`), a fragment, or a path segment that looks like a
+/// token (`/v1/Zk3…/chat`). A plain `scheme://host[:port]/path` carries none
+/// of these and stays readable.
+pub fn address_is_hidden_whole(value: &str) -> bool {
     let value = value.trim();
     if value.contains('?') || value.contains('#') {
         return true;
     }
-    let (has_scheme, rest) = match value.split_once("://") {
-        Some((_, rest)) => (true, rest),
-        None => (false, value),
-    };
-    let (authority, path) = match rest.split_once('/') {
-        Some((authority, path)) => (authority, path),
-        None => (rest, ""),
-    };
-    if let Some((userinfo, _)) = authority.rsplit_once('@') {
-        // Only a `scheme://user:password@host` address has a password that
-        // `url_password_forms` finds, so only there may the rest stay.
-        match userinfo.split_once(':') {
-            Some((_, password)) if has_scheme && !password.is_empty() => {}
-            _ => return true,
-        }
-    }
-    path.split('/').any(is_token_like_segment)
+    let rest = value.split_once("://").map_or(value, |(_, rest)| rest);
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    authority.contains('@') || path.split('/').any(is_token_like_segment)
 }
 
 /// True if a path segment looks like a token and not a word: at least

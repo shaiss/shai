@@ -666,10 +666,9 @@ fn resolved_credential<'a>(resolved: &'a HashMap<String, String>, key: &str) -> 
 /// it is a credential (a plain word under a name that only suggests one is
 /// not), the password of any URL value, and, whatever their form, the
 /// provider's own API keys and MCP access tokens. A base URL is not a key:
-/// a plain `http://localhost:11434` stays readable and, when its only secret
-/// is a password, only that is remembered. One with a query or fragment, a
-/// user name without a password, or a token-like path segment is remembered
-/// whole.
+/// a plain `http://localhost:11434/v1` stays readable. One with any userinfo,
+/// a query, a fragment or a token-like path segment is remembered whole, and
+/// the password in it as well.
 fn remember_agent_secrets(provider: &str, settings: &[(String, String)]) {
     let credentials = provider_credential_names(provider);
     for (name, value) in settings {
@@ -677,7 +676,7 @@ fn remember_agent_secrets(provider: &str, settings: &[(String, String)]) {
         let is_key = named && !name.ends_with("_BASE_URL");
         let is_address = named
             && name.ends_with("_BASE_URL")
-            && shai_llm::secrets::address_has_secret_beyond_password(value);
+            && shai_llm::secrets::address_is_hidden_whole(value);
         if shai_llm::secrets::env_value_is_secret(name, value)
             || name == "MCP_ACCESS_TOKEN"
             || is_key
@@ -765,93 +764,53 @@ mod tests {
         assert!(!scrubber.scrub_text(&plain_key).contains(&plain_key));
     }
 
+    /// What the process-wide scrubber does to `use <url> now`, for a named
+    /// agent whose base URL is `url`. Fails rather than passes when
+    /// scrubbing is off.
+    fn scrubbed_base_url(url: &str) -> String {
+        remember_agent_secrets(
+            "openai_compatible",
+            &[("OPENAI_COMPATIBLE_BASE_URL".to_string(), url.to_string())],
+        );
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        scrubber.scrub_text(&format!("use {url} now"))
+    }
+
+    /// A base URL of this shape is replaced whole, and what is replaced
+    /// holds none of `secrets`.
+    fn assert_hidden_whole(url: &str, secrets: &[&str]) {
+        let scrubbed = scrubbed_base_url(url);
+        assert!(scrubbed.starts_with("use ") && scrubbed.ends_with(" now"));
+        assert!(!scrubbed.contains("example.test"), "{scrubbed}");
+        assert!(!scrubbed.contains("::1"), "{scrubbed}");
+        for secret in secrets {
+            assert!(!scrubbed.contains(secret), "{scrubbed}");
+        }
+    }
+
     #[test]
-    fn a_named_agents_base_url_is_not_hidden_but_its_password_is() {
+    fn a_named_agents_plain_base_url_is_not_hidden() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
-        let password = format!("url{}", "Pass5word".repeat(2));
-        let plain = "http://localhost:11434".to_string();
-        let with_password = format!("http://bot:{password}@models.example.test:8080/v1");
+        let urls = [
+            "http://localhost:11434",
+            "http://localhost:11434/v1",
+            "http://[::1]:11434/v1",
+            "https://models.example.test:8080/openai/deployments/chat-model/v1",
+            "https://models.example.test/api/v1beta/openai-compatible-gateway",
+        ];
         for (provider, base_name) in [
             ("ollama", "OLLAMA_BASE_URL"),
             ("openai_compatible", "OPENAI_COMPATIBLE_BASE_URL"),
             ("ovhcloud", "OVH_BASE_URL"),
         ] {
-            remember_agent_secrets(provider, &[(base_name.to_string(), plain.clone())]);
-        }
-        remember_agent_secrets(
-            "openai_compatible",
-            &[(
-                "OPENAI_COMPATIBLE_BASE_URL".to_string(),
-                with_password.clone(),
-            )],
-        );
-        shai_llm::secrets::set_enabled(true);
-        let scrubber = shai_llm::secrets::SecretScrubber::new();
-        assert!(
-            scrubber.is_enabled(),
-            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
-        );
-        // A plain base URL is not scrubbed, whole or in a command.
-        let text = format!("curl {plain}/api/tags");
-        assert_eq!(scrubber.scrub_text(&text), text);
-        // The password of one that carries it is, and the host stays.
-        let scrubbed = scrubber.scrub_text(&format!("use {with_password} now"));
-        assert!(!scrubbed.contains(&password), "{scrubbed}");
-        assert!(scrubbed.contains("models.example.test"), "{scrubbed}");
-    }
-
-    #[test]
-    fn a_named_agents_base_url_with_a_secret_beyond_its_password_is_hidden_whole() {
-        let _guard = ENV_TEST_LOCK.blocking_lock();
-        let token = format!("tok{}", "Fake9Token".repeat(2));
-        let segment = format!("Ab1{}", "xY7q".repeat(5));
-        let urls = [
-            // A query, on a name host and on an IPv6 one.
-            format!("https://models.example.test/v1?api_key={token}"),
-            format!("https://models.example.test/v1?token={token}&x=1"),
-            format!("http://[::1]:11434/v1?api_key={token}"),
-            // A fragment.
-            format!("https://models.example.test/v1#{token}"),
-            // A user name that is the token, with no password.
-            format!("https://{token}@models.example.test/v1"),
-            // A token in the path.
-            format!("https://models.example.test/{segment}/v1"),
-            // A password and a query: the query is a secret too.
-            format!("https://bot:pw{token}@models.example.test/v1?key={token}"),
-        ];
-        for url in &urls {
-            remember_agent_secrets(
-                "openai_compatible",
-                &[("OPENAI_COMPATIBLE_BASE_URL".to_string(), url.clone())],
-            );
-        }
-        shai_llm::secrets::set_enabled(true);
-        let scrubber = shai_llm::secrets::SecretScrubber::new();
-        assert!(
-            scrubber.is_enabled(),
-            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
-        );
-        for url in &urls {
-            let scrubbed = scrubber.scrub_text(&format!("use {url} now"));
-            assert!(!scrubbed.contains(&token), "{scrubbed}");
-            assert!(!scrubbed.contains(&segment), "{scrubbed}");
-            assert!(scrubbed.starts_with("use ") && scrubbed.ends_with(" now"));
-        }
-    }
-
-    #[test]
-    fn a_base_url_with_a_plain_path_stays_readable() {
-        let _guard = ENV_TEST_LOCK.blocking_lock();
-        let urls = [
-            "http://localhost:11434/v1",
-            "https://models.example.test:8080/openai/deployments/chat-model/v1",
-            "https://models.example.test/api/v1beta/openai-compatible-gateway",
-        ];
-        for url in urls {
-            remember_agent_secrets(
-                "ollama",
-                &[("OLLAMA_BASE_URL".to_string(), url.to_string())],
-            );
+            for url in urls {
+                remember_agent_secrets(provider, &[(base_name.to_string(), url.to_string())]);
+            }
         }
         shai_llm::secrets::set_enabled(true);
         let scrubber = shai_llm::secrets::SecretScrubber::new();
@@ -863,6 +822,77 @@ mod tests {
             let text = format!("curl {url}/chat");
             assert_eq!(scrubber.scrub_text(&text), text);
         }
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_password_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let password = format!("url{}", "Pass5word".repeat(2));
+        assert_hidden_whole(
+            &format!("http://bot:{password}@models.example.test:8080/v1"),
+            &[&password, "bot:"],
+        );
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_percent_encoded_password_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let password = format!("p@ss/{}", "Word7".repeat(3));
+        let encoded = password.replace('@', "%40").replace('/', "%2F");
+        let scrubbed = scrubbed_base_url(&format!("http://bot:{encoded}@models.example.test/v1"));
+        assert!(!scrubbed.contains(&encoded), "{scrubbed}");
+        assert!(!scrubbed.contains("example.test"), "{scrubbed}");
+        // The decoded password is known too, wherever it turns up.
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(!scrubber
+            .scrub_text(&format!("password is {password}"))
+            .contains(&password));
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_only_a_user_name_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Fake9Token".repeat(2));
+        assert_hidden_whole(
+            &format!("https://{token}@models.example.test/v1"),
+            &[&token],
+        );
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_query_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Fake9Token".repeat(2));
+        assert_hidden_whole(
+            &format!("https://models.example.test/v1?api_key={token}"),
+            &[&token],
+        );
+        assert_hidden_whole(
+            &format!("https://models.example.test/v1?x=1&token={token}"),
+            &[&token],
+        );
+        // On an IPv6 host.
+        assert_hidden_whole(&format!("http://[::1]:11434/v1?api_key={token}"), &[&token]);
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_fragment_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Fake9Token".repeat(2));
+        assert_hidden_whole(
+            &format!("https://models.example.test/v1#{token}"),
+            &[&token],
+        );
+    }
+
+    #[test]
+    fn a_named_agents_base_url_with_a_token_in_its_path_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let segment = format!("Ab1{}", "xY7q".repeat(5));
+        assert_hidden_whole(
+            &format!("https://models.example.test/{segment}/v1"),
+            &[&segment],
+        );
     }
 
     fn openai_primary(key: &str) -> ShaiConfig {
