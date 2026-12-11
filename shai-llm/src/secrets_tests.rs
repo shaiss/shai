@@ -1450,7 +1450,10 @@ fn a_private_key_marker_followed_by_a_word_is_left_alone() {
     let scrubber = scrubber_with(&[]);
     for text in [
         // A short word on the next line, then prose.
-        format!("{}\nThisIsNotAKey\nmore prose here", pem_begin("PRIVATE KEY")),
+        format!(
+            "{}\nThisIsNotAKey\nmore prose here",
+            pem_begin("PRIVATE KEY")
+        ),
         // A word on the marker's own line, then prose.
         format!(
             "The marker is {} below\nand the rest of the message",
@@ -1556,7 +1559,10 @@ fn a_value_is_a_secret_by_its_name_and_its_form() {
     assert!(!env_value_is_secret("AUTH", "production"));
     assert!(env_value_is_secret("AUTH", "Zx9fakeAuthValue1"));
     assert!(env_value_is_secret("SERVICE_TOKEN", "production"));
-    assert!(!env_value_is_secret("DATABASE_URL", "postgres://app:pw@db/main"));
+    assert!(!env_value_is_secret(
+        "DATABASE_URL",
+        "postgres://app:pw@db/main"
+    ));
     assert!(!env_value_is_secret("SERVICE_TOKEN", "short"));
 }
 
@@ -1572,7 +1578,10 @@ fn placeholders_from_another_scrubber_are_not_restored_even_with_the_same_name()
     assert!(given_second.contains("__SHAI_SECRET_1__"));
     let arguments = r#"{"command":"echo __SHAI_SECRET_1__"}"#.to_string();
     // The first one's set does not let the second put its value back.
-    assert_eq!(second.restore_arguments(&arguments, &given_first), arguments);
+    assert_eq!(
+        second.restore_arguments(&arguments, &given_first),
+        arguments
+    );
     let mut answer = response(assistant_call(&arguments));
     second.restore_response(&mut answer, &given_first);
     assert_eq!(arguments_of(&answer.choices[0].message), arguments);
@@ -1637,7 +1646,10 @@ fn malformed_arguments_are_still_scrubbed_as_text() {
     let arguments = format!(r#"{{"command":"echo {key}""#);
     let mut sent = request(vec![assistant_call(&arguments)]);
     scrubber.scrub_request(&mut sent);
-    assert_eq!(sent_arguments(&sent), r#"{"command":"echo __SHAI_SECRET_1__""#);
+    assert_eq!(
+        sent_arguments(&sent),
+        r#"{"command":"echo __SHAI_SECRET_1__""#
+    );
 }
 
 #[test]

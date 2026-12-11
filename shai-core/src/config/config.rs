@@ -1592,7 +1592,10 @@ mod tests {
                     && std::env::var_os(name).is_none(),
                 "{name} was exported"
             );
-            assert!(shai_llm::secrets::SecretScrubber::new().is_enabled(), "{name}");
+            assert!(
+                shai_llm::secrets::SecretScrubber::new().is_enabled(),
+                "{name}"
+            );
         }
         ShaiConfig::restore_applied_env(&snapshot);
         if let Some(value) = previous {

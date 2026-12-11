@@ -484,7 +484,9 @@ fn is_key_line(text: &str, start: usize, end: usize) -> bool {
         }
         None => {
             run.len() >= 8
-                || run.chars().any(|c| c.is_ascii_digit() || c == '+' || c == '/')
+                || run
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || c == '+' || c == '/')
                 || run.starts_with("MII")
                 || run.starts_with("b3Bl")
         }
@@ -774,7 +776,9 @@ impl Matcher {
                 let mut candidates = Vec::new();
                 for (needle, index) in &self.needles {
                     let mut from = 0;
-                    while let Some(found) = text.get(from..).and_then(|rest| rest.find(needle.as_str())) {
+                    while let Some(found) =
+                        text.get(from..).and_then(|rest| rest.find(needle.as_str()))
+                    {
                         let start = from + found;
                         let end = start + needle.len();
                         if self.accepts(text, start, end, *index) {
@@ -1031,8 +1035,7 @@ impl State {
                 // A secret found by its shape can hold a known one that was
                 // already replaced: it stands for the whole, with the real
                 // values in it, so that it is put back as it was.
-                let whole =
-                    self.unescaped(self.expanded_at(&text, secret.start(), secret.end()));
+                let whole = self.unescaped(self.expanded_at(&text, secret.start(), secret.end()));
                 let placeholder = self.placeholder(&whole, shape.name);
                 spans.push((secret.start(), secret.end(), placeholder.clone()));
                 out.push_str(&placeholder);

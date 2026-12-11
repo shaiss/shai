@@ -741,7 +741,10 @@ mod tests {
             return;
         }
         // A plain word under a name that only suggests a credential.
-        assert_eq!(scrubber.scrub_text("Deploy to production"), "Deploy to production");
+        assert_eq!(
+            scrubber.scrub_text("Deploy to production"),
+            "Deploy to production"
+        );
         // The password of a URL, whatever the variable's name.
         let scrubbed = scrubber.scrub_text(&format!("pw {password} db.example.test"));
         assert!(!scrubbed.contains(&password), "{scrubbed}");
