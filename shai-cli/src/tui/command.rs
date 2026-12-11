@@ -467,8 +467,9 @@ impl CommandRegistry {
                 // recreate the agent from it, built before the live agent is
                 // torn down, so a later change on disk cannot leave the
                 // session without one. A refused config keeps the live
-                // agent and puts the previous env back.
-                app.finish_auth(agent_name.as_deref(), &env_snapshot, hold)
+                // agent and puts the previous env back. Cancelling without
+                // saving changes nothing, whatever else is on disk.
+                app.finish_auth(agent_name.as_deref(), &env_snapshot, hold, auth.saved())
                     .await?;
             }
             "/agent" => {

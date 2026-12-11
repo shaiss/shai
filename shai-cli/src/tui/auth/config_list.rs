@@ -20,9 +20,17 @@ pub struct ModalConfig {
     config: ShaiConfig,
     selected_index: usize,
     error_message: Option<String>,
+    /// Whether this view wrote the config file (selecting a provider or
+    /// deleting one).
+    saved: bool,
 }
 
 impl ModalConfig {
+    /// Whether this view has written the config file.
+    pub fn saved(&self) -> bool {
+        self.saved
+    }
+
     pub fn new() -> Self {
         Self::from_load(None)
     }
@@ -36,6 +44,7 @@ impl ModalConfig {
             config,
             selected_index: 0,
             error_message,
+            saved: false,
         }
     }
 
@@ -345,6 +354,7 @@ impl ModalConfig {
                         return NavAction::None;
                     }
 
+                    self.saved = true;
                     self.config.set_env_vars();
                     NavAction::Done
                 }
@@ -368,9 +378,12 @@ impl ModalConfig {
                     }
 
                     // Save config after deletion
-                    if let Err(e) = self.config.save() {
-                        self.error_message =
-                            Some(format!("Error saving config after deletion: {}", e));
+                    match self.config.save() {
+                        Ok(()) => self.saved = true,
+                        Err(e) => {
+                            self.error_message =
+                                Some(format!("Error saving config after deletion: {}", e));
+                        }
                     }
                 }
                 NavAction::None

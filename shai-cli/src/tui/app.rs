@@ -536,7 +536,9 @@ impl App<'_> {
     }
 
     /// What `/auth` does once its view has closed: replace the agent from
-    /// the saved config, then stop holding events. When the agent was not
+    /// the saved config (only if the view saved one: leaving without saving
+    /// keeps the live agent and the snapshot, even if the file was edited
+    /// elsewhere), then stop holding events. When the agent was not
     /// replaced (the saved config was refused, or the replacement did not
     /// start), the process environment the live agent was using is put
     /// back, so a provider the auth view exported does not stay in place,
@@ -547,8 +549,9 @@ impl App<'_> {
         agent_name: Option<&str>,
         env_snapshot: &shai_core::config::config::AppliedEnvSnapshot,
         hold: Option<EventPump>,
+        saved: bool,
     ) -> io::Result<bool> {
-        let replaced = self.replace_agent_after_auth(agent_name).await;
+        let replaced = saved && self.replace_agent_after_auth(agent_name).await;
         let held = self.stop_holding_events(hold).await;
         if replaced {
             self.show_held_advisor_notices(&held);
@@ -2202,6 +2205,9 @@ pub(crate) mod tests {
 
         let _guard = CONFIG_HOME_LOCK.lock().await;
         let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        // The built-in OVH entry takes an inherited key, which would make it
+        // a keyed provider rather than anonymous.
+        let _ovh = EnvVarGuard::unset("OVH_API_KEY");
         let _applied = AppliedEnvGuard::capture();
         let (_server, mocks, _base_url) = no_http_mocks().await;
 
@@ -2453,7 +2459,7 @@ pub(crate) mod tests {
         assert_eq!(std::env::var(KEY).as_deref(), Ok("refused-value"));
 
         let replaced = app
-            .finish_auth(Some("keyed"), &env_snapshot, hold)
+            .finish_auth(Some("keyed"), &env_snapshot, hold, true)
             .await
             .expect("finishing /auth does not fail");
         let env_after = std::env::var(KEY).ok();
@@ -2692,8 +2698,97 @@ pub(crate) mod tests {
                 .all(|n| !n.contains("Provider configuration updated")),
             "no update is reported"
         );
+        // The success message goes to the status bar, not the notices.
+        assert_ne!(
+            app.status_bar.notification(),
+            Some("Provider configuration updated"),
+            "no update is reported on the status bar"
+        );
         let (_, model) = primary_provider(app.load_prepared(None).unwrap());
         assert_eq!(model, "gpt-4o", "the snapshot is kept");
+    }
+
+    #[tokio::test]
+    async fn auth_does_not_adopt_the_legacy_file_when_the_saved_file_is_gone() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+
+        let auth = openai_auth("prompt");
+        let home = auth_home(&auth);
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+        let mut app = app_with_snapshot(&cfg);
+        attach_live_agent(&mut app);
+
+        // The file /auth saved is gone, and a valid legacy file is there.
+        std::fs::remove_file(auth_path(home.path())).unwrap();
+        std::fs::write(
+            home.path().join("shai").join("auth.config"),
+            auth.replace("gpt-4o", "legacy-model"),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            app.session_options.refresh_startup_primary_from_disk(),
+            StartupRefresh::SavedFileMissing
+        ));
+        let replaced = app.replace_agent_after_auth(None).await;
+        assert!(!replaced, "the legacy file must not replace the agent");
+        assert_ne!(
+            app.status_bar.notification(),
+            Some("Provider configuration updated")
+        );
+        let (_, model) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(model, "gpt-4o", "the snapshot is kept");
+    }
+
+    #[tokio::test]
+    async fn cancelling_auth_does_not_adopt_an_external_edit() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _applied = AppliedEnvGuard::capture();
+        let (_server, mocks, _base_url) = no_http_mocks().await;
+
+        let auth = openai_auth("prompt");
+        let home = auth_home(&auth);
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+        let mut app = app_with_snapshot(&cfg);
+        attach_live_agent(&mut app);
+        let live = std::sync::Arc::clone(&app.agent.as_ref().unwrap().identity);
+
+        let env_snapshot = ShaiConfig::snapshot_applied_env();
+        let hold = app.start_holding_events().await;
+
+        // The file is edited elsewhere while the auth view is open, and the
+        // view closes without saving.
+        std::fs::write(
+            auth_path(home.path()),
+            openai_auth("deny").replace("gpt-4o", "gpt-4.1"),
+        )
+        .unwrap();
+        let replaced = app
+            .finish_auth(None, &env_snapshot, hold, false)
+            .await
+            .expect("finishing /auth does not fail");
+
+        assert!(!replaced, "cancelling must not replace the agent");
+        let kept = app.agent.as_ref().expect("the live agent is kept");
+        assert!(std::sync::Arc::ptr_eq(&kept.identity, &live));
+        assert_eq!(app.event_hold_depth, 0, "events are no longer held");
+        assert_ne!(
+            app.status_bar.notification(),
+            Some("Provider configuration updated")
+        );
+        assert!(app.session_notices.is_empty(), "{:?}", app.session_notices);
+        let (_, model) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(model, "gpt-4o", "the snapshot is kept");
+        terminate_live_agent(&mut app).await;
+        assert_no_http(mocks).await;
     }
 
     #[tokio::test]
