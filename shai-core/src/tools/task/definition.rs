@@ -236,7 +236,8 @@ fn split_frontmatter(content: &str) -> Result<(Vec<(String, Value)>, String), St
             let mut items = Vec::new();
             for l in nested {
                 let t = l.trim();
-                if t.is_empty() {
+                // An indented comment line between items is skipped.
+                if t.is_empty() || t.starts_with('#') {
                     continue;
                 }
                 let Some(item) = t
@@ -352,12 +353,17 @@ pub fn parse_definition(
                 tools = Some(items);
             }
             "model" => {
-                model = value
-                    .items()
-                    .into_iter()
-                    .map(|m| m.strip_prefix('@').unwrap_or(&m).to_string())
+                let raw = value.items();
+                model = raw
+                    .iter()
+                    .map(|m| m.strip_prefix('@').unwrap_or(m).to_string())
                     .filter(|m| !m.is_empty())
                     .collect();
+                // Values that are all unusable (`["@"]`) must not read as
+                // "no model pinned" and silently run on the parent's model.
+                if !raw.is_empty() && model.is_empty() {
+                    return Err("'model' has no usable value".to_string());
+                }
             }
             "thinking-level" | "thinking_level" | "reasoning" => {
                 thinking = ThinkingLevel::parse(&value.scalar(&key)?)?;
@@ -425,6 +431,43 @@ mod tests {
         assert_eq!(def.description, "Reviews a diff and reports.");
         assert_eq!(def.tools, Some(vec!["read".to_string(), "ls".to_string()]));
         assert_eq!(def.model, vec!["reviewer"]);
+    }
+
+    #[test]
+    fn indented_comments_in_block_lists_are_skipped() {
+        let def = parse(
+            "---\nname: rev\ndescription: d\ntools:\n  # read-only\n  - read\n  # and listing\n  - ls\n---\nBody\n",
+        )
+        .unwrap();
+        assert_eq!(def.tools, Some(vec!["read".to_string(), "ls".to_string()]));
+        // A comment at column 0 ends the list: not supported inside one.
+        assert!(parse(
+            "---\nname: rev\ndescription: d\ntools:\n  - read\n# c\n  - ls\n---\nBody\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_model_with_no_usable_value_is_an_error() {
+        for model in ["[\"@\"]", "\"@\"", "[\"@\", \"@\"]"] {
+            let err = parse(&format!(
+                "---\nname: a\ndescription: d\nmodel: {model}\n---\nBody"
+            ))
+            .expect_err(model);
+            assert!(
+                err.contains("'model' has no usable value"),
+                "{model}: {err}"
+            );
+        }
+        // No `model:` key, or one with no value at all, inherits.
+        assert!(parse("---\nname: a\ndescription: d\n---\nBody")
+            .unwrap()
+            .model
+            .is_empty());
+        assert!(parse("---\nname: a\ndescription: d\nmodel: []\n---\nBody")
+            .unwrap()
+            .model
+            .is_empty());
     }
 
     #[test]
