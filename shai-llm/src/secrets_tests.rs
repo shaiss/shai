@@ -2290,5 +2290,8 @@ fn a_placeholder_dropped_when_a_key_collides_with_a_literal_placeholder_is_not_g
     let body = body_of(&sent);
     let in_body = body.contains("__SHAI_SECRET_2__");
     let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_2__"}"#, &given);
-    assert!(in_body || !restored.contains(s2), "a placeholder that is not sent was put back: {restored}");
+    assert!(
+        in_body || !restored.contains(s2),
+        "a placeholder that is not sent was put back: {restored}"
+    );
 }
