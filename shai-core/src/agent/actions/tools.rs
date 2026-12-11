@@ -181,6 +181,10 @@ impl AgentCore {
                         None
                     };
 
+                    // Generation of the read cache this call started under.
+                    let read_generation = tool_cache
+                        .read_generation
+                        .load(std::sync::atomic::Ordering::SeqCst);
                     let cached_read = if let Some(ref _key) = read_cache_key {
                         let cache = tool_cache.read_cache.read().await;
                         cache
@@ -254,9 +258,17 @@ impl AgentCore {
                                     compaction_config,
                                 );
                                 let mut cache = tool_cache.read_cache.write().await;
-                                cache.push((key.clone(), compacted));
-                                if cache.len() > tool_cache.max_cached_reads {
-                                    cache.remove(0);
+                                // Not if the cache was invalidated while this
+                                // read ran: its contents may be stale.
+                                if tool_cache
+                                    .read_generation
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    == read_generation
+                                {
+                                    cache.push((key.clone(), compacted));
+                                    if cache.len() > tool_cache.max_cached_reads {
+                                        cache.remove(0);
+                                    }
                                 }
                             }
                         }

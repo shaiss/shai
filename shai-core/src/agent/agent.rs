@@ -75,6 +75,12 @@ pub struct ToolCache {
     pub command_cache: Arc<RwLock<Vec<(String, String)>>>,
     /// Cache of recently read files for duplicate detection
     pub read_cache: Arc<RwLock<Vec<(String, String)>>>,
+    /// Bumped (under the `read_cache` write lock) whenever the whole read
+    /// cache is invalidated, e.g. after a subagent ran. A `read` stores its
+    /// result only if the generation is still the one it started under, so
+    /// a read that overlapped the invalidation cannot put pre-edit contents
+    /// back.
+    pub read_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Maps tool_call_id → tool call metadata for smart compaction messages
     pub tool_call_metadata: Arc<RwLock<std::collections::HashMap<String, ToolCallInfo>>>,
     pub max_cached_commands: usize,
@@ -86,6 +92,7 @@ impl ToolCache {
         Self {
             command_cache: Arc::new(RwLock::new(Vec::new())),
             read_cache: Arc::new(RwLock::new(Vec::new())),
+            read_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             tool_call_metadata: Arc::new(RwLock::new(std::collections::HashMap::new())),
             max_cached_commands: compaction_config.max_cached_commands,
             max_cached_reads: compaction_config.max_cached_reads,
