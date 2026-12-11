@@ -884,3 +884,40 @@ async fn without_an_event_channel_notices_go_in_front_of_the_first_result() {
     );
     assert!(!second.contains("subagents:"), "{second}");
 }
+
+#[tokio::test]
+async fn the_prompt_lists_exactly_the_subagents_tools() {
+    let script = Script::new(vec![text("ok"), text("ok")]);
+    let parent = Parent::new(
+        &script,
+        vec![
+            def("scout", "tools: read, ls, bash\n", "Look."),
+            def("bare", "tools: []\n", "Think."),
+        ],
+        no_models(),
+        &["read", "ls", "write"],
+        ClaimManager::new(),
+    );
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "scout", "task": "look"}))
+            .await,
+    );
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "bare", "task": "think"}))
+            .await,
+    );
+    let served = script.served();
+    let prompt = system_prompt(&served[0]);
+    // `bash` is asked for but the parent lacks it; `write` is the parent's
+    // but not asked for. Neither is listed.
+    assert!(
+        prompt.contains("Your tools are exactly these, and no others: read, ls."),
+        "{prompt}"
+    );
+    assert!(prompt.contains("report \"I don't have tool X\""), "{prompt}");
+    let bare = system_prompt(&served[1]);
+    assert!(bare.contains("You have no tools at all."), "{bare}");
+    assert!(served[1].tools.is_empty());
+}

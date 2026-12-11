@@ -343,7 +343,15 @@ fn first_message(params: &TaskParams) -> String {
 
 /// System prompt template of a subagent: shai's usual prompt (environment,
 /// AGENTS.md, memory, skills), then the subagent's own persona.
-pub(crate) fn subagent_prompt_template(def: &SubagentDefinition) -> String {
+pub(crate) fn subagent_prompt_template(def: &SubagentDefinition, tools: &[String]) -> String {
+    let tools_line = if tools.is_empty() {
+        "You have no tools at all.".to_string()
+    } else {
+        format!(
+            "Your tools are exactly these, and no others: {}.",
+            tools.join(", ")
+        )
+    };
     format!(
         "{{{{CODER_BASE_PROMPT}}}}\n\n\
          # Subagent: {name}\n\n\
@@ -351,6 +359,8 @@ pub(crate) fn subagent_prompt_template(def: &SubagentDefinition) -> String {
          You do not see that agent's conversation: what you know about the task is in the first message. \
          Nobody can answer questions, so work on your own until the task is done or cannot be done. \
          Your last message is your report and the only thing the other agent receives: make it complete and self-contained.\n\n\
+         {tools_line} If the task needs a tool you do not have, do not look for a way around it: \
+         stop at once and report \"I don't have tool X\" for each missing tool, with what you could do without it.\n\n\
          {prompt}",
         name = def.name,
         prompt = def.prompt
@@ -444,11 +454,17 @@ async fn run_subagent(
 
     let todo_storage = Arc::new(TodoStorage::new());
     let toolset = subagent_tools(def, link, &todo_storage);
+    let tool_names: Vec<String> = toolset
+        .fresh
+        .iter()
+        .map(|t| t.name())
+        .chain(toolset.shared.iter().map(|t| t.name()))
+        .collect();
 
     let brain = CoderBrain::with_custom_prompt(
         chosen.llm.clone(),
         chosen.model.clone(),
-        subagent_prompt_template(def),
+        subagent_prompt_template(def, &tool_names),
         0.0,
     )
     .with_reasoning_effort(def.thinking.map(|t| t.reasoning_effort()));
