@@ -203,6 +203,15 @@ or set `SHAI_SECRET_SCRUB=0` (also `false`, `off`, `no`) in the environment, whi
 
 Limits: a secret the rules above do not know (a short value, one in a variable whose name does not look like a credential, one that is not in a well-known shape) is sent as it is. A reply that is streamed is passed on as it arrives, and placeholders in it are not put back. A secret that a tool call writes to disk in a changed form (encoded, split) is no longer recognised. A placeholder never reveals anything about the secret: it is a counter. A placeholder the model has seen in the request it answers is one it can put into a tool call, so content it reads, such as a tool result or a web page, can still steer it to use that placeholder; the model never gets to read the value itself. The setting that turns scrubbing off and the values remembered from the config are shared by the whole process, so in `shai serve` they apply to every session. Values remembered from the config are only ever added. The on/off setting is whatever the config applied last says: a session whose config has `"secrets": { "scrub": false }` turns scrubbing off for every session, until a config is applied again.
 
+## LLM HTTP client environment variables
+
+`ChatClient` (Mistral, OpenRouter, OrcaRouter, and other providers built on it) reads these process environment variables when constructing its HTTP client:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SHAI_LLM_CONNECT_TIMEOUT_SECS` | `10` | Maximum time to establish a TCP/TLS connection to the provider. Invalid or zero values fall back to the default. |
+| `SHAI_LLM_READ_TIMEOUT_SECS` | `300` | Idle timeout between successive reads on a connection (including time to first response byte). Each successful read resets the timer, so long SSE streams are not cut off merely for running many minutes. Invalid or zero values fall back to the default. |
+
 ## Management
 
 The auth configuration is managed via the `shai auth` interactive wizard:
