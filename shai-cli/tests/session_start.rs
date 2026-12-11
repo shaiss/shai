@@ -3,10 +3,9 @@
 
 //! What the `shai` binary does when a session option cannot be honoured.
 //!
-//! Every case here ends before a session starts, so no model is contacted.
-//! Cases with a config file must not download a starter over it. A first
-//! run with no config file must not write the built-in anonymous default.
-//! Should a case try to reach the network, it gets nowhere: the child
+//! Every case here ends before a session starts, so no model is contacted,
+//! and every case but the one that says so has a config file, so no starter
+//! config is downloaded. Should one of them try, it gets nowhere: the child
 //! is given a proxy that nothing listens on.
 
 use std::path::Path;
@@ -16,8 +15,8 @@ use std::time::{Duration, Instant};
 /// One provider that is never contacted.
 const PROVIDER: &str = r#""providers": [{"provider": "ollama", "env_vars": {"OLLAMA_BASE_URL": "http://127.0.0.1:9/v1"}, "model": "local-a", "tool_method": "FunctionCall"}], "selected_provider": 0"#;
 
-/// The file a starter config would be saved to if a pull succeeded.
-/// A failed pull writes nothing and never saves the built-in default.
+/// The file a starter config is saved to, whether it was downloaded or made
+/// up when the download failed.
 const STARTER_CONFIG_FILE: &str = "auth.config.json";
 
 /// The proxy every request of the child would go through: a port of this
@@ -116,10 +115,10 @@ fn config_with_advisor_role(tail: &str) -> String {
 }
 
 #[test]
-fn a_failed_starter_pull_does_not_write_the_built_in_default() {
+fn a_starter_config_lands_where_these_tests_look_for_one() {
     // The one case without a config file. What it is told to fetch a
-    // starter config from is not an address, so no request is made and
-    // nothing is written: a failed pull never saves the built-in default.
+    // starter config from is not an address, so no request is made and the
+    // built-in config is saved in its place.
     let dir = tempfile::TempDir::new().unwrap();
     let config_home = dir.path().join("config");
     let outcome = run(
@@ -133,8 +132,8 @@ fn a_failed_starter_pull_does_not_write_the_built_in_default() {
     );
     assert_eq!(outcome.status, 0, "{}", outcome.stderr);
     assert!(
-        !config_home.join("shai").join(STARTER_CONFIG_FILE).exists(),
-        "a failed starter pull must not write the built-in default"
+        config_home.join("shai").join(STARTER_CONFIG_FILE).exists(),
+        "the check made after every other case watches this file"
     );
 }
 
@@ -271,68 +270,268 @@ fn the_flag_is_refused_where_no_session_starts() {
     );
 }
 
-#[test]
-fn a_missing_config_file_stops_the_session_and_writes_nothing() {
+/// Run `shai` with optional `auth.config.json`, optional named agent JSON,
+/// and extra env vars, returning exit status, stdout, stderr, and whether
+/// `auth.config.json` exists afterward.
+fn shai_with_env(
+    auth_config: Option<&str>,
+    agent: Option<(&str, &str)>,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> (Outcome, bool) {
     let dir = tempfile::TempDir::new().unwrap();
     let config_home = dir.path().join("config");
-    std::fs::create_dir_all(&config_home).unwrap();
+    let shai_dir = config_home.join("shai");
+    std::fs::create_dir_all(&shai_dir).unwrap();
+    if let Some(cfg) = auth_config {
+        std::fs::write(shai_dir.join("auth.config.json"), cfg).unwrap();
+    }
+    if let Some((name, body)) = agent {
+        let agents_dir = shai_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let agent_path = agents_dir.join(format!("{name}.config.json"));
+        std::fs::write(&agent_path, body).unwrap();
+        assert!(
+            agent_path.is_file(),
+            "the fixture must use the loader's {name}.config.json path"
+        );
+    }
     let work = dir.path().join("work");
     std::fs::create_dir_all(&work).unwrap();
 
-    // Bare `shai` is the TUI path: stdin is not a terminal here, so it
-    // still reaches App::run. A timeout keeps a hung TUI from stalling
-    // the suite. This case must fail on a build that swallows the start
-    // error and exits 0.
-    for args in [&[][..], &["-p", "hello"][..], &["serve"][..]] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_shai"))
-            .args(args)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", dir.path().join("home"))
-            .env("XDG_CONFIG_HOME", &config_home)
-            .env("NO_COLOR", "1")
-            .env("HTTPS_PROXY", "http://127.0.0.1:9")
-            .env("HTTP_PROXY", "http://127.0.0.1:9")
-            .env("ALL_PROXY", "http://127.0.0.1:9")
-            .current_dir(&work)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the shai binary should start");
-
-        let started = Instant::now();
-        while child.try_wait().unwrap().is_none() {
-            if started.elapsed() > Duration::from_secs(60) {
-                let _ = child.kill();
-                panic!("shai {args:?} did not exit");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let output = child.wait_with_output().unwrap();
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(
-            output.status.code(),
-            Some(2),
-            "shai {args:?} must exit 2 without a config file, got {:?}\n{stderr}",
-            output.status.code()
-        );
-        assert!(
-            stderr.contains("no config file found") && stderr.contains("shai auth"),
-            "shai {args:?}: {stderr}"
-        );
-        assert!(
-            !stderr.to_lowercase().contains("ovh"),
-            "shai {args:?} must not mention the anonymous default: {stderr}"
-        );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shai"));
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path().join("home"))
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("NO_COLOR", "1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        .current_dir(&work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
 
-    let shai_dir = config_home.join("shai");
-    assert!(
-        !shai_dir.exists() || std::fs::read_dir(&shai_dir).unwrap().next().is_none(),
-        "a missing config must not be replaced by a starter file"
+    let mut child = cmd.spawn().expect("the shai binary should start");
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("shai {args:?} did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    let has_auth_file = shai_dir.join("auth.config.json").exists();
+    (
+        Outcome {
+            status: output.status.code().expect("an exit status"),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        },
+        has_auth_file,
+    )
+}
+
+#[test]
+fn anonymous_fallback_deny_stops_missing_config_and_headless_agent_without_provider() {
+    // 1) No config + SHAI_ANONYMOUS_FALLBACK=deny -> exit 2, log deny, no auth file written.
+    let (outcome, has_file) = shai_with_env(
+        None,
+        None,
+        &[
+            ("SHAI_ANONYMOUS_FALLBACK", "deny"),
+            ("SHAI_LOG_LEVEL", "info"),
+        ],
+        &["-p", "hello"],
     );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(!has_file, "deny must not write auth.config.json");
+    assert!(
+        outcome.stderr.contains("Anonymous fallback is disabled"),
+        "stderr={}",
+        outcome.stderr
+    );
+    assert!(
+        outcome.stdout.contains("anonymous fallback: deny"),
+        "stdout={}",
+        outcome.stdout
+    );
+
+    // 2) Tighten-only: config deny + env prompt -> still deny (exit 2).
+    let anon_deny_cfg = r#"{"providers":[{"provider":"ovhcloud","env_vars":{},"model":"qwen3-32b","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
+    let (outcome, _) = shai_with_env(
+        Some(anon_deny_cfg),
+        None,
+        &[
+            ("SHAI_ANONYMOUS_FALLBACK", "prompt"),
+            ("SHAI_LOG_LEVEL", "info"),
+        ],
+        &["-p", "hello"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(
+        outcome.stdout.contains("anonymous fallback: deny"),
+        "stdout={}",
+        outcome.stdout
+    );
+
+    // 3) Invalid setting fails closed (exit 2) even with a configured provider.
+    let (outcome, _) = shai_with_env(
+        Some(&config("")),
+        None,
+        &[("SHAI_ANONYMOUS_FALLBACK", "bogus")],
+        &["-p", "hello"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains(r#"expected "prompt" or "deny""#),
+        "stderr={}",
+        outcome.stderr
+    );
+
+    // 4) Issue #67: headless `--agent` omitting `llm_provider` with deny and no
+    // primary config must refuse with exit 2 (not exit 0 or 1).
+    let agent_no_provider = r#"{"name":"helper","description":"no provider"}"#;
+    let (outcome, has_file) = shai_with_env(
+        None,
+        Some(("helper", agent_no_provider)),
+        &[("SHAI_ANONYMOUS_FALLBACK", "deny")],
+        &["-p", "hello", "--agent", "helper"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(!has_file, "deny must not write auth.config.json");
+    assert!(
+        outcome.stderr.contains("Anonymous fallback is disabled"),
+        "stderr={}",
+        outcome.stderr
+    );
+
+    // 5) A named agent that declares keyless ovhcloud is not "configured":
+    // deny must still refuse, even though llm_provider is present.
+    let agent_anon_ovh = r#"{"name":"helper","description":"anon","llm_provider":{"provider":"ovhcloud","env_vars":{},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+    let (outcome, has_file) = shai_with_env(
+        None,
+        Some(("helper", agent_anon_ovh)),
+        &[("SHAI_ANONYMOUS_FALLBACK", "deny")],
+        &["-p", "hello", "--agent", "helper"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(!has_file, "deny must not write auth.config.json");
+    assert!(
+        outcome.stderr.contains("Anonymous fallback is disabled"),
+        "stderr={}",
+        outcome.stderr
+    );
+
+    // 6) Config-level anonymous_fallback: "deny" with a non-anonymous primary
+    // must still refuse a named agent that declares keyless ovhcloud (exit 2).
+    let openai_deny_cfg = r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
+    let (outcome, _) = shai_with_env(
+        Some(openai_deny_cfg),
+        Some(("helper", agent_anon_ovh)),
+        &[],
+        &["-p", "hello", "--agent", "helper"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("Anonymous fallback is disabled"),
+        "stderr={}",
+        outcome.stderr
+    );
+}
+
+#[test]
+fn a_broken_named_agent_file_is_reported_even_under_deny() {
+    let openai_deny_cfg = r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
+    let (outcome, _) = shai_with_env(
+        Some(openai_deny_cfg),
+        Some(("helper", "{ this is not json")),
+        &[],
+        &["-p", "hello", "--agent", "helper"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("could not be loaded")
+            && outcome.stderr.contains("helper.config.json"),
+        "stderr={}",
+        outcome.stderr
+    );
+    assert!(
+        !outcome.stderr.contains("No config found"),
+        "must not mask a broken agent file as a missing primary, stderr={}",
+        outcome.stderr
+    );
+}
+
+#[test]
+fn a_named_agent_file_with_a_malformed_provider_reports_its_load_error_under_deny() {
+    // No primary config and `deny`: an agent read as inheriting would be
+    // refused with "No config found". A malformed `llm_provider` is the
+    // agent file's own load error.
+    for (label, body) in [
+        (
+            "a number",
+            r#"{"name":"helper","description":"d","llm_provider":5}"#,
+        ),
+        (
+            "a provider without a model",
+            r#"{"name":"helper","description":"d","llm_provider":{"provider":"openai","env_vars":{},"tool_method":"FunctionCall"}}"#,
+        ),
+    ] {
+        let (outcome, _) = shai_with_env(
+            None,
+            Some(("helper", body)),
+            &[("SHAI_ANONYMOUS_FALLBACK", "deny")],
+            &["-p", "hello", "--agent", "helper"],
+        );
+        assert_eq!(outcome.status, 2, "{label}: stderr={}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains("could not be loaded")
+                && outcome.stderr.contains("helper.config.json"),
+            "{label}: stderr={}",
+            outcome.stderr
+        );
+        assert!(
+            !outcome.stderr.contains("No config found"),
+            "{label}: must report the agent file, stderr={}",
+            outcome.stderr
+        );
+    }
+}
+
+#[test]
+fn a_config_that_selects_no_provider_stops_the_session_with_status_2() {
+    // An empty providers list is a config file that is there but gives the
+    // session nothing to talk to. It is refused whatever `anonymous_fallback`
+    // says, and the file is left as written.
+    for config in [
+        r#"{"providers": [], "selected_provider": 0}"#,
+        r#"{"providers": [], "selected_provider": 0, "anonymous_fallback": "prompt"}"#,
+        r#"{"providers": [], "selected_provider": 0, "anonymous_fallback": "deny"}"#,
+    ] {
+        {
+            // `serve` is not covered: it starts and refuses each session.
+            let args = &["-p", "hello"][..];
+            let outcome = shai("auth.config.json", config, args);
+            assert_eq!(outcome.status, 2, "{args:?} {config}: {}", outcome.stderr);
+            assert!(
+                outcome.stderr.contains("no provider is selected"),
+                "{args:?} {config}: {}",
+                outcome.stderr
+            );
+            assert!(
+                !outcome.stdout.contains('\u{1b}'),
+                "no terminal escape may reach a pipe: {:?}",
+                outcome.stdout
+            );
+        }
+    }
 }
 
 #[test]

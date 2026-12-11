@@ -1,0 +1,159 @@
+# Tests install.sh on macOS arm64, separately from CI Build.
+#
+# Hosted macOS arm64 runners are often unavailable. When no runner picks the
+# job up, it is cancelled after about 15 minutes before any step runs, and
+# the whole run is marked failed. Keeping this test in CI Build made that
+# run's result depend on arm64 capacity, so it has its own workflow: it still
+# runs and reports its result, and CI Build no longer includes the leg.
+#
+# The install test needs the shai-macos-aarch64 binary that the CI Build
+# `build` job uploads as an artifact. Artifacts from another workflow run
+# cannot be relied on here, so this workflow builds that binary itself, with
+# the same steps and target as the CI Build `build` job. The install test
+# steps after that are the same as in CI Build.
+
+name: Install test (macOS arm64)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "37 6 * * 1"   # Mondays 06:37 UTC
+  push:
+    branches: [ main ]
+    paths:
+      - install.sh
+      - .github/workflows/install-test-macos-arm64.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Test install.sh on macos-aarch64
+    runs-on: macos-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      # rust-toolchain.toml pins the compiler, so the target std from the
+      # dtolnay step (installed for `stable`) is not on the active toolchain.
+      # Install the pinned toolchain and add the target to it.
+      - name: Add target to pinned toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-darwin
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-index-
+
+      - name: Cache target directory
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-aarch64-apple-darwin-target-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-aarch64-apple-darwin-target-
+
+      - name: Build binary
+        run: cargo build --release --target aarch64-apple-darwin
+
+      - name: Prepare binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/assets"
+          cp target/aarch64-apple-darwin/release/shai "$RUNNER_TEMP/assets/shai-macos-aarch64"
+          strip "$RUNNER_TEMP/assets/shai-macos-aarch64"
+
+      - name: Serve it as a release asset to install.sh
+        env:
+          PLATFORM: macos-aarch64
+        run: |
+          assets="$RUNNER_TEMP/assets"
+          cp "$assets/shai-$PLATFORM" "$assets/shai-unstable-$PLATFORM"
+          mkdir -p "$RUNNER_TEMP/stub"
+          cp .github/scripts/release-api-stub.sh "$RUNNER_TEMP/stub/curl"
+          chmod +x "$RUNNER_TEMP/stub/curl"
+          {
+            echo "STUB_PLATFORM=$PLATFORM"
+            echo "STUB_ASSET_DIR=$assets"
+            echo "STUB_REAL_CURL=$(command -v curl)"
+          } >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/stub" >> "$GITHUB_PATH"
+
+      - name: sh install.sh, then shai --version
+        env:
+          PLATFORM: macos-aarch64
+          SHAI_ANONYMOUS_FALLBACK: deny
+        run: |
+          set -o pipefail
+          expected="shai version $(grep -m1 '^version' shai-cli/Cargo.toml | cut -d'"' -f2)"
+          for release in latest unstable; do
+            echo "::group::SHAI_RELEASE=$release"
+            rm -f "$HOME/.local/bin/shai"
+            SHAI_RELEASE="$release" sh install.sh | tee install.log
+            grep -q "Detected platform: $PLATFORM" install.log
+            version="$("$HOME/.local/bin/shai" --version)"
+            echo "$version"
+            test "$version" = "$expected"
+            echo "::endgroup::"
+          done
+
+      - name: Preflight anonymous_fallback deny
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/home" "$tmp/cfg/shai"
+
+          # 1) No config + SHAI_ANONYMOUS_FALLBACK=deny must exit 2, resolve deny, and write no config.
+          set +e
+          out="$(
+            env -i PATH="$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/cfg" \
+              NO_COLOR=1 SHAI_LOG_LEVEL=info SHAI_ANONYMOUS_FALLBACK=deny \
+              "$HOME/.local/bin/shai" -p "preflight" </dev/null 2>&1
+          )"
+          rc=$?
+          set -e
+          test "$rc" -eq 2 || { echo "expected exit 2 on no-config deny, got $rc: $out" >&2; exit 1; }
+          printf '%s\n' "$out" | grep -q 'anonymous fallback: deny' || {
+            echo "resolved mode was not deny: $out" >&2
+            exit 1
+          }
+          test ! -e "$tmp/cfg/shai/auth.config.json" || {
+            echo "deny must not write auth.config.json" >&2
+            exit 1
+          }
+
+          # 2) Starter config (.shai.config) + SHAI_ANONYMOUS_FALLBACK=prompt must still resolve deny and exit 2.
+          cp .shai.config "$tmp/cfg/shai/auth.config.json"
+          set +e
+          out="$(
+            env -i PATH="$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/cfg" \
+              NO_COLOR=1 SHAI_LOG_LEVEL=info SHAI_ANONYMOUS_FALLBACK=prompt \
+              "$HOME/.local/bin/shai" -p "preflight" </dev/null 2>&1
+          )"
+          rc=$?
+          set -e
+          test "$rc" -eq 2 || { echo "expected exit 2 on starter-config deny, got $rc: $out" >&2; exit 1; }
+          printf '%s\n' "$out" | grep -q 'anonymous fallback: deny' || {
+            echo "starter-config resolved mode was not deny: $out" >&2
+            exit 1
+          }

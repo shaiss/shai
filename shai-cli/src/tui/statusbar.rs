@@ -140,6 +140,12 @@ impl StatusBar {
         self.info.tool_call_method = method.to_string();
     }
 
+    /// The notification last set, for tests.
+    #[cfg(test)]
+    pub(crate) fn notification(&self) -> Option<&str> {
+        self.notification.as_deref()
+    }
+
     pub fn set_notification(&mut self, msg: &str, duration: std::time::Duration) {
         self.notification = Some(msg.to_string());
         self.notification_until = Some(std::time::Instant::now() + duration);

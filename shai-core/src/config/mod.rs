@@ -1,5 +1,6 @@
 pub mod advisor;
 pub mod agent;
+pub mod anonymous_fallback;
 pub mod config;
 pub mod lenient;
 pub mod prewalk;
@@ -8,7 +9,7 @@ pub(crate) mod section;
 pub mod tui;
 mod user_env;
 
-/// Serializes unit tests that mutate process-wide `XDG_CONFIG_HOME`.
+/// Serializes unit tests that mutate process-wide `XDG_CONFIG_HOME` / `HOME`.
 /// Integration tests (`tests/*.rs`) are a separate process and do not share it.
 #[cfg(test)]
 pub(crate) mod test_env {
@@ -16,6 +17,10 @@ pub(crate) mod test_env {
     use std::sync::Mutex;
 
     pub static XDG_CONFIG_HOME_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Serializes tests that read or mutate process-wide `HOME` (prompt/skill
+    /// discovery under `~/.config/shai/...`).
+    pub static HOME_LOCK: Mutex<()> = Mutex::new(());
 
     /// Serializes tests that read or write `set_env_vars` / APPLIED_ENV_VARS.
     pub static ENV_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -40,6 +45,51 @@ pub(crate) mod test_env {
             match self.previous.take() {
                 Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
                 None => std::env::remove_var("XDG_CONFIG_HOME"),
+            }
+        }
+    }
+
+    /// Clears `SHAI_ANONYMOUS_FALLBACK` and restores the previous value when
+    /// dropped, including when a test panics. Hold it under `ENV_TEST_LOCK`.
+    pub struct AnonymousFallbackEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl AnonymousFallbackEnvGuard {
+        pub fn cleared() -> Self {
+            let previous = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+            std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+            Self { previous }
+        }
+    }
+
+    impl Drop for AnonymousFallbackEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", value),
+                None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+            }
+        }
+    }
+
+    /// Restores the previous `HOME` when dropped, including when a test panics.
+    pub struct HomeGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl HomeGuard {
+        pub fn set(home: impl AsRef<Path>) -> Self {
+            let previous = std::env::var_os("HOME");
+            std::env::set_var("HOME", home.as_ref());
+            Self { previous }
+        }
+    }
+
+    impl Drop for HomeGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
             }
         }
     }

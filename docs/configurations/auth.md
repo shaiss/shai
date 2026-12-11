@@ -18,40 +18,6 @@ $XDG_CONFIG_HOME/shai/auth.config.json
 
 Previous versions of Shai used `auth.config` (without `.json` extension). If `auth.config.json` does not exist, Shai will fall back to reading the legacy `auth.config` file automatically. No manual migration is needed.
 
-## First run
-
-Anonymous use is off by default, as a security posture. A first `shai`, `shai -p`, or `shai serve` with no config file exits with status 2 and asks you to run `shai auth`. Nothing is written automatically, and the built-in anonymous OVHcloud default is not used to start a session. Turning anonymous use back on is deliberate and easy.
-
-**The usual path is `shai auth`.** On a first run the wizard loads the built-in template in memory only, and lists it as `ovhcloud - Qwen3-32B (anonymous)`. Press Enter on that row to write it to `~/.config/shai/auth.config.json`. Esc exits without writing anything. You can also add an `ovhcloud` provider yourself and leave `OVH_API_KEY` blank: empty fields are not stored, and the primary model accepts a keyless OVHcloud entry. The wizard still asks you to pick a model after it can list them.
-
-**Or write a keyless `ovhcloud` entry** in `auth.config.json` yourself. This is the same entry the built-in template uses:
-
-```json
-{
-  "providers": [
-    {
-      "provider": "ovhcloud",
-      "env_vars": {
-        "OVH_BASE_URL": "https://qwen-3-32b.endpoints.kepler.ai.cloud.ovh.net/api/openai_compat/v1"
-      },
-      "model": "Qwen3-32B",
-      "tool_method": "FunctionCall"
-    }
-  ],
-  "selected_provider": 0
-}
-```
-
-A keyless `ovhcloud` entry is accepted for the primary model only. A role or other secondary model still needs its own `OVH_API_KEY`.
-
-**Or pull a starter config** with `--default-shai-config-url <url>` when no config file exists. The flag is opt-in and has no default URL. A failed pull writes nothing.
-
-```bash
-shai --default-shai-config-url https://example.com/auth.config.json
-```
-
-The starter is whatever that URL returns; it enables anonymous access only if it contains a keyless `ovhcloud` entry like the one above.
-
 ## Schema
 
 ```jsonc
@@ -74,6 +40,7 @@ The starter is whatever that URL returns; it enables anonymous access only if it
   "prewalk": {
     "into": "planner"
   },
+  "anonymous_fallback": "prompt",
   "advisor": {
     "enabled": false
   }
@@ -89,6 +56,7 @@ The starter is whatever that URL returns; it enables anonymous access only if it
 | `mcp_configs` | object&lt;string, object&gt; | MCP server configurations |
 | `roles` | object&lt;string, string&gt; | Optional. Named secondary models, see [Roles](#roles) |
 | `prewalk` | object | Optional. One-shot handoff to another model, see [Prewalk](#prewalk) |
+| `anonymous_fallback` | string | Optional. How to handle a missing config or an anonymous OVH provider. `"prompt"` (the default) asks for confirmation in the TUI, or prints a warning and continues in headless, serve, and other non-interactive runs, but only when no config file is present. A saved anonymous OVH configuration proceeds without that confirmation or warning. `"deny"` refuses to start when the config is missing or the selected provider is anonymous OVH, except that a named agent with its own API key in the agent file may start even when no primary auth file is present. It also refuses a named agent that has no API key of its own in the agent file, including a keyless local provider such as `ollama` that has a base URL but no API key. That own-key rule applies to named agents, at process startup and when switching agents after the TUI is already running; a keyless provider selected as the primary provider in this file, such as a local `ollama`, is not refused by it. In all of those refused cases a startup exits 2, with no anonymous session and no model request, and a refused switch keeps the live agent, makes no model request, and shows a clear refusal. In the TUI the policy is read once, when the session starts, and switches use that startup result. A change you make to `anonymous_fallback` in the file by hand while the TUI is open does not apply to `/agent` switches; restart the TUI after changing it. Saving through `/auth` reads the saved file again and applies it to later switches, but only when the replacement is accepted: if it is rejected or fails to start, the previous setting stays in place, and closing `/auth` without saving changes nothing. A session that started under `deny` stays under `deny` for later `/agent` switches, even if `/auth` saves a keyed configuration with `"prompt"`; relaxing `deny` requires restarting the TUI. A refusal decided before any config is set up downloads nothing. On a fresh profile under `"prompt"`, Shai may first download a starter config; if that starter selects anonymous OVH and sets `"deny"`, startup is then refused with no model request. `OLLAMA_API_KEY` stays optional for role bindings; to use a keyless local provider as a named agent, leave this setting at the default `"prompt"` and do not set `SHAI_ANONYMOUS_FALLBACK=deny`. An unrecognized value, including JSON `null`, is treated as `"deny"` and reported as an error without echoing the supplied value. The `SHAI_ANONYMOUS_FALLBACK` environment variable overrides this key, but only to tighten: it can change `"prompt"` to `"deny"`, not the other way around. |
 | `advisor` | object | Optional. Second model that reviews the agent's steps, see [Advisor](#advisor) |
 
 ### ProviderConfig
@@ -132,7 +100,7 @@ Each role is a `<provider>/<model>` string:
 The rules are strict on purpose, so that a mistake does not quietly send a conversation to a model you did not pick:
 
 - A role that is not listed is simply off.
-- Roles only come from your own config file. Shai does not download a starter config on first run unless you pass `--default-shai-config-url`; that flag has no default URL, and a failed pull writes nothing. A starter you opt into is not a source of roles unless you add them.
+- Roles only come from your own config file. The starter config Shai downloads on first run never carries any.
 - A role is a string. It cannot hold credentials of its own; an object is rejected.
 - A role that names a provider with no entry in `providers`, or whose reference is malformed, is an error when a feature tries to use it. Shai does not substitute the primary model, another provider, or the built-in default configuration.
 - A role reads the provider entry it names first. For `openai`, `anthropic`, `mistral` and `openrouter` — the providers with a fixed official endpoint — if that entry has no API key and does not set a base URL or endpoint override, the role may use that provider's own standard environment variable (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `MISTRAL_API_KEY`, or `OPENROUTER_API_KEY`). The value is taken from the environment as it was before Shai exported a provider's values, never from those exported values, and a value in the entry always wins. The environment is never used for a different provider's variable, for an entry that overrides the URL, or for `openai_compatible`, `ollama`, or `ovhcloud` (including a keyless OVHcloud entry, which cannot back a role). A configured OVHcloud entry with an API key can back a role, including one that sets `OVH_BASE_URL`; it just cannot take the key from the environment. An `ollama` entry must hold its `OLLAMA_BASE_URL`; its `OLLAMA_API_KEY` stays optional.
@@ -142,7 +110,7 @@ The rules are strict on purpose, so that a mistake does not quietly send a conve
 Two limits to keep in mind:
 
 - Resolving a role is offline. Shai does not ask the provider whether it serves the model, so a wrong model name shows up as that provider's error the first time the role is used. A role also inherits the entry's base URL: if that URL serves a single model, as OVHcloud's per-model endpoints do, name that model in the role.
-- A wrong value inside `roles`, or a `roles` section written twice, does not stop the rest of the file from loading. A JSON syntax error does, in `roles` like anywhere else in the file, and so does a `roles` section that is not valid UTF-8 text. When the file cannot be read, no command starts a session or a server on the built-in default: the TUI, headless mode, `shai serve` and the shell assistant all refuse, with the same error (see [Prewalk](#prewalk)). A named agent that has no provider of its own still needs a usable auth config and is refused without one (non-zero; see below). One that names its own provider can start without an auth file, and can also be loaded after a session is already running. A first run with no config file at all also refuses, with the same exit 2, and asks you to run `shai auth` (see [Prewalk](#prewalk)).
+- A wrong value inside `roles`, or a `roles` section written twice, does not stop the rest of the file from loading. A JSON syntax error does, in `roles` like anywhere else in the file, and so does a `roles` section that is not valid UTF-8 text. When the file cannot be read, no command starts a session or a server on the built-in default: the TUI, headless mode, `shai serve` and the shell assistant all refuse, with the same error (see [Prewalk](#prewalk)). A named agent that has no provider of its own is refused the same way; one that names its own provider can be loaded after a session is already running, but `shai agent` and `shai --agent` still refuse at startup. A first run with no config file at all still uses the built-in default.
 
 ## Prewalk
 
@@ -169,7 +137,7 @@ What to expect:
 - **Once.** After the switch the conversation stays on the target; nothing switches it back. In the TUI, an agent you start afterwards (another agent, a restored conversation, `/auth`) is a new agent on its own model, and prewalk does not move it: Shai says so with a `prewalk is over` line.
 - **A restored conversation starts the trigger over.** The todo list and the edits already in the saved trace, or in a conversation you just left with `/restore`, `/latest` or the session picker, do not count. The handoff waits for a new `todo_write` with items **and** a new successful `write` or `edit` in the restored session. The handoff itself is still one-shot: if it already happened in this process, it is not tried again.
 - **If the target cannot be resolved, the session does not start.** A role that is not configured, a provider with no entry, a `prewalk` section that is invalid or written twice: each is reported as an error and Shai exits with status 2 instead of running without the handoff. The error names a target taken from the config by its key (`prewalk.into`) and does not repeat its value, unless the value is the name of a role or provider that is configured. `--prewalk-into` on a command that starts no session (`shai serve`, `shai auth`, `shai --list-tools`, ...) is an error too. HTTP server mode does not use prewalk.
-- **A missing or unreadable config file is never replaced by the built-in default.** If `auth.config.json` (or the legacy `auth.config`) exists and does not load, Shai cannot tell what it asks for, so it exits with status 2 and says where the file is broken, without repeating what it holds. That is true of the TUI, headless mode, `shai serve`, the shell assistant, and an agent the TUI would start later in the session (agent picker, restored session, `/auth`): those later starts are refused and the live agent is kept. A named agent that names its own provider can still start with no auth file, and can be loaded once a session is running and when listing agents. A named agent that omits `llm_provider` still needs a usable auth config and exits with an error (non-zero) without one. No starter config is downloaded over an unreadable file. A first run with no config file at all also does not write or start on the built-in anonymous default: the session exits with status 2 and asks you to run `shai auth`. `shai serve` reads the auth config once at startup, so a later edit to the file needs a restart. `shai auth` and the other commands that start no session still work.
+- **A config file that cannot be read is never replaced by the built-in default.** If `auth.config.json` (or the legacy `auth.config`) exists and does not load, Shai cannot tell what it asks for, so it exits with status 2 and says where the file is broken, without repeating what it holds. That is true of the TUI, headless mode, `shai serve`, the shell assistant, and an agent the TUI would start later in the session (agent picker, restored session, `/auth`): those later starts are refused and the live agent is kept. A named agent that names its own provider can still be loaded once a session is running, and when listing agents; `shai agent reviewer` and `shai --agent reviewer` still exit 2 at startup, because session options are resolved before the agent file is read. No starter config is downloaded over such a file. `shai serve` reads the auth config once at startup, so a later edit to the file needs a restart. `shai auth` and the other commands that start no session still work, and so does a first run with no config file at all.
 - **An agent that could never trigger it is not armed.** The handoff needs the built-in `todo_write` tool and at least one of `write` and `edit`. If the agent's tools leave them out (`--tools`, `--remove`, a custom agent), or a headless run has no `--yes` (headless mode denies `write` and `edit` without it), Shai says `prewalk not armed` with the reason, in the same place as the armed notice, and the session runs on its own model. Tools of the same names served by an MCP server do not count.
 - **The configuration is followed.** Each time the TUI starts an agent (after `/auth`, when you pick another agent, when you restore a conversation), a handoff that is still to come is resolved again against the configuration as it is then. If it no longer resolves, the handoff is given up with a `prewalk disarmed` line; it is never sent to credentials or an endpoint you have just removed.
 - If the target's provider rejects the request after the switch (for example because the model name is wrong, or it does not accept the conversation another provider produced), that error is shown and the session stays on the target.
@@ -218,6 +186,15 @@ Two cases where a session runs without an advisor that was asked for, and says s
 
 Not covered: a step in which a tool call was denied, and the agent's final answer, are not reviewed. In headless mode with both `-p` and piped input, the advisor is shown both as the request. HTTP server mode does not use the advisor.
 
+## LLM HTTP client environment variables
+
+`ChatClient` (Mistral, OpenRouter, OrcaRouter, and other providers built on it) reads these process environment variables when constructing its HTTP client:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SHAI_LLM_CONNECT_TIMEOUT_SECS` | `10` | Maximum time to establish a TCP/TLS connection to the provider. Invalid or zero values fall back to the default. |
+| `SHAI_LLM_READ_TIMEOUT_SECS` | `300` | Idle timeout between successive reads on a connection (including time to first response byte). Each successful read resets the timer, so long SSE streams are not cut off merely for running many minutes. Invalid or zero values fall back to the default. |
+
 ## Management
 
 The auth configuration is managed via the `shai auth` interactive wizard:
@@ -227,5 +204,3 @@ shai auth
 ```
 
 You can also run auth from within the TUI using the `/auth` slash command — this will save your current conversation context and restart the agent with the new provider settings.
-
-How to opt back into anonymous OVHcloud, write a keyless provider entry, or pull a starter with `--default-shai-config-url` is in [First run](#first-run).

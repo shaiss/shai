@@ -33,13 +33,11 @@ The `shai` binary will be installed in `$HOME/.local/bin`
 
 ## Quick Start
 
-`shai` will not start on the built-in anonymous OVHcloud default. Anonymous use is off until you opt in. Sign in or select a provider first:
+By default `shai` uses OVHcloud as an anonymous user meaning you will be rate limited! On first run with no auth config, the interactive TUI asks you to confirm that fallback (`Enter` continues, `n` cancels). Headless and other non-interactive runs print a warning and continue. Set `anonymous_fallback` in `auth.config.json` or the `SHAI_ANONYMOUS_FALLBACK` environment variable to `deny` to refuse anonymous fallback instead. If you want to sign in with your account or select another provider, run:
 
 ```bash
 shai auth
 ```
-
-Without a config file, `shai`, `shai -p`, and `shai serve` exit with status 2 and ask you to run `shai auth`. On first run the wizard shows `ovhcloud - Qwen3-32B (anonymous)` in memory; press Enter on that row to save it, or add another provider. You can also write a keyless `ovhcloud` entry in `auth.config.json`, or pass `--default-shai-config-url <url>` to pull a starter (the flag is opt-in, has no default URL, and a failed pull writes nothing). See [Auth configuration](docs/configurations/auth.md#first-run).
 
 ![shai auth](./docs/assets/auth.gif)
 

@@ -463,34 +463,19 @@ impl CommandRegistry {
                 auth.run().await;
                 app.resume_event_reader();
 
-                // Recreate the agent from a snapshot taken after the auth
-                // TUI, built before the live agent is torn down, so a later
-                // change on disk cannot leave the session without one.
-                let replaced = match app.swap_agent(agent_name.as_deref()).await {
-                    Ok(true) => {
-                        app.notify("Provider configuration updated", Duration::from_secs(2));
-                        true
-                    }
-                    Ok(false) => false,
-                    // Say why there is no agent, instead of reporting an
-                    // update that started nothing.
-                    Err(error) => {
-                        app.session_notices
-                            .push(format!("no agent was started: {error}"));
-                        false
-                    }
-                };
-                let held = app.stop_holding_events(hold).await;
-                if replaced {
-                    app.show_held_advisor_notices(&held);
-                } else {
-                    shai_core::config::config::ShaiConfig::restore_applied_env(&env_snapshot);
-                    app.replay_held_events(held).await?;
-                }
+                // Refresh the startup snapshot from what /auth saved and
+                // recreate the agent from it, built before the live agent is
+                // torn down, so a later change on disk cannot leave the
+                // session without one. A refused config keeps the live
+                // agent and puts the previous env back. Cancelling without
+                // saving changes nothing, whatever else is on disk.
+                app.finish_auth(agent_name.as_deref(), &env_snapshot, hold, auth.saved())
+                    .await?;
             }
             "/agent" => {
-                app.ui_state.agent_picker = Some(super::agent_picker::AgentPicker::new(
+                app.ui_state.agent_picker = Some(super::agent_picker::AgentPicker::with_primary(
                     app.status_bar.palette(),
+                    app.session_options.startup_primary_ref(),
                 ));
             }
             _ => {

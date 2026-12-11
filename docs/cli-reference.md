@@ -21,14 +21,13 @@ These flags work with most commands.
 | `--remove <list>` | Remove specific tools (comma-separated, headless mode), also from the `--agent`'s tools. MCP tools are removed as `<server>:<tool>` |
 | `--yes` | Headless mode only: allow tools that write files, run bash or use the network. Without it, headless runs only read-only tools and denies the rest (see [Headless permissions](#headless-permissions)) |
 | `--list-tools` | List all available tools |
-| `--default-shai-config-url <url>` | Opt-in URL of a starter auth config to download when none exists. There is no default URL. A failed pull writes nothing; the built-in anonymous default is never written |
 | `-v`, `--version` | Show version information |
 
 ## Commands
 
 ### `shai`
 
-Start the interactive TUI. A refused start exits with status 2: no auth config file, an unreadable config, or a `--prewalk-into` target that cannot be resolved, including an unconfigured role. See [Prewalk](configurations/auth.md#prewalk). Other failures after a session has started exit with status 1.
+Start the interactive TUI.
 
 ```bash
 shai                        # Default TUI
