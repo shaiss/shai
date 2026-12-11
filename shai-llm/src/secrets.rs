@@ -1341,13 +1341,23 @@ impl State {
     /// that the arguments stay valid JSON. Malformed arguments get the first
     /// pass only.
     fn scrub_arguments(&mut self, arguments: &str) -> String {
-        // What was written down before these arguments, so that a
-        // placeholder they wrote that is not in the text that is sent can be
-        // taken back.
+        // How often each placeholder had been written down before these
+        // arguments, so that one that is not in the text that is sent can be
+        // put back to that: a later replacement can take a placeholder out
+        // of the text and still leave it written down, with a count of 0.
         let before = self.written.clone();
         let sent = self.scrub_arguments_text(arguments);
-        self.written.retain(|placeholder, _| {
-            before.contains_key(placeholder) || sent.contains(placeholder.as_str())
+        self.written.retain(|placeholder, count| {
+            if sent.contains(placeholder.as_str()) {
+                return true;
+            }
+            match before.get(placeholder) {
+                Some(earlier) => {
+                    *count = *earlier;
+                    true
+                }
+                None => false,
+            }
         });
         sent
     }
