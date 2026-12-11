@@ -668,14 +668,14 @@ fn resolved_credential<'a>(resolved: &'a HashMap<String, String>, key: &str) -> 
 /// provider's own API keys and MCP access tokens. A base URL is not a key:
 /// a plain `http://localhost:11434/v1` stays readable. One with any userinfo,
 /// a query, a fragment or a token-like path segment is remembered whole, and
-/// the password in it as well.
+/// the password in it as well. The address of a named agent's MCP server
+/// follows the same rule.
 fn remember_agent_secrets(provider: &str, settings: &[(String, String)]) {
     let credentials = provider_credential_names(provider);
     for (name, value) in settings {
         let named = credentials.contains(&name.as_str());
         let is_key = named && !name.ends_with("_BASE_URL");
-        let is_address = named
-            && name.ends_with("_BASE_URL")
+        let is_address = ((named && name.ends_with("_BASE_URL")) || name == "MCP_SERVER_URL")
             && shai_llm::secrets::address_is_hidden_whole(value);
         if shai_llm::secrets::env_value_is_secret(name, value)
             || name == "MCP_ACCESS_TOKEN"
@@ -893,6 +893,75 @@ mod tests {
             &format!("https://models.example.test/{segment}/v1"),
             &[&segment],
         );
+    }
+
+    /// Remember what a named agent with one MCP server at `url` carries, the
+    /// way the builder does, and scrub `text` with a scrubber of the process.
+    fn scrubbed_named_agent_mcp(url: &str, text: &str) -> String {
+        let mut config = named_openai(serde_json::json!({"OPENAI_API_KEY": "k"}));
+        config.tools.mcp.insert(
+            "remote".to_string(),
+            serde_json::from_value(serde_json::json!({
+                "config": {"type": "sse", "url": url}
+            }))
+            .expect("mcp config should deserialize"),
+        );
+        let settings = agent_redaction_secrets(&config, &HashMap::new());
+        assert!(settings
+            .iter()
+            .any(|(name, value)| name == "MCP_SERVER_URL" && value == url));
+        remember_agent_secrets("openai", &settings);
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        scrubber.scrub_text(text)
+    }
+
+    fn assert_named_agent_mcp_hidden_whole(url: &str, secret: &str) {
+        let scrubbed = scrubbed_named_agent_mcp(url, &format!("connect to {url} now"));
+        assert!(!scrubbed.contains(secret), "{scrubbed}");
+        assert!(!scrubbed.contains("mcp.example.test"), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_named_agents_mcp_address_with_a_query_token_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        assert_named_agent_mcp_hidden_whole(
+            &format!("https://mcp.example.test/sse?api_key={token}"),
+            &token,
+        );
+    }
+
+    #[test]
+    fn a_named_agents_mcp_address_with_a_fragment_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        assert_named_agent_mcp_hidden_whole(
+            &format!("https://mcp.example.test/sse#{token}"),
+            &token,
+        );
+    }
+
+    #[test]
+    fn a_named_agents_mcp_address_with_only_a_user_name_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        assert_named_agent_mcp_hidden_whole(
+            &format!("https://{token}@mcp.example.test/sse"),
+            &token,
+        );
+    }
+
+    #[test]
+    fn a_named_agents_plain_mcp_address_stays_readable() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let url = "https://mcp.example.test/sse";
+        let text = format!("connect to {url} now");
+        assert_eq!(scrubbed_named_agent_mcp(url, &text), text);
     }
 
     fn openai_primary(key: &str) -> ShaiConfig {
