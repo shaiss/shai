@@ -1,7 +1,7 @@
 use super::anonymous_fallback::FallbackSituation;
 use super::config::ShaiConfig;
 use crate::tools::mcp::McpConfig;
-use crate::tools::BashToolConfig;
+use crate::tools::{BashToolConfig, TOOL_NAMES};
 use json_comments::StripComments;
 use serde::{Deserialize, Serialize};
 use shai_llm::ToolCallMethod;
@@ -296,17 +296,47 @@ fn deserialize_agent_shape(
     value: &serde_json::Value,
     path: Option<&Path>,
 ) -> Result<AgentConfig, Box<dyn std::error::Error>> {
-    serde_path_to_error::deserialize::<_, AgentConfig>(value).map_err(|error| {
-        let reason = describe_shape_error(value, &error);
-        match path {
-            Some(path) => format!(
-                "the config file {} could not be loaded ({reason})",
-                path.display()
-            ),
-            None => format!("the agent config could not be loaded ({reason})"),
-        }
-        .into()
-    })
+    let agent = serde_path_to_error::deserialize::<_, AgentConfig>(value)
+        .map_err(|error| agent_config_load_error(path, describe_shape_error(value, &error)))?;
+    validate_builtin_tool_names(&agent.tools)
+        .map_err(|reason| agent_config_load_error(path, reason))?;
+    Ok(agent)
+}
+
+fn agent_config_load_error(path: Option<&Path>, reason: String) -> Box<dyn std::error::Error> {
+    match path {
+        Some(path) => format!(
+            "the config file {} could not be loaded ({reason})",
+            path.display()
+        ),
+        None => format!("the agent config could not be loaded ({reason})"),
+    }
+    .into()
+}
+
+/// Reject unknown names in `tools.builtin` before agent construction.
+fn validate_builtin_tool_names(tools: &AgentTools) -> Result<(), String> {
+    let unknown: Vec<&str> = tools
+        .builtin
+        .iter()
+        .filter(|name| name.as_str() != "*" && !TOOL_NAMES.contains(&name.as_str()))
+        .map(|name| name.as_str())
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let known = TOOL_NAMES.join(", ");
+    if unknown.len() == 1 {
+        Err(format!(
+            "unknown built-in tool '{}' in tools.builtin; known built-in tools are: {known}",
+            unknown[0]
+        ))
+    } else {
+        Err(format!(
+            "unknown built-in tools in tools.builtin: {}; known built-in tools are: {known}",
+            unknown.join(", ")
+        ))
+    }
 }
 
 /// Check that an agent file deserializes as an [`AgentConfig`], without
@@ -326,9 +356,9 @@ fn validate_agent_shape(value: &serde_json::Value) -> Result<(), String> {
             object.insert("llm_provider".to_string(), placeholder);
         }
     }
-    serde_path_to_error::deserialize::<_, AgentConfig>(&value)
-        .map(|_| ())
-        .map_err(|error| describe_shape_error(&value, &error))
+    let agent = serde_path_to_error::deserialize::<_, AgentConfig>(&value)
+        .map_err(|error| describe_shape_error(&value, &error))?;
+    validate_builtin_tool_names(&agent.tools)
 }
 
 /// Field names of [`AgentConfig`] and of the structs and enums nested in it.
@@ -1818,5 +1848,86 @@ mod broken_config_fallback_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod builtin_tool_name_validation_tests {
+    use super::agent_config_from_value;
+    use crate::config::config::ShaiConfig;
+    use crate::tools::TOOL_NAMES;
+
+    fn keyed_primary() -> ShaiConfig {
+        serde_json::from_str(
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap()
+    }
+
+    fn agent_with_builtin(tools_builtin: &str) -> serde_json::Value {
+        serde_json::from_str(&format!(
+            r#"{{
+                "name": "tools-test",
+                "description": "builtin validation",
+                "llm_provider": {{
+                    "provider": "openai",
+                    "env_vars": {{"OPENAI_API_KEY": "k"}},
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }},
+                "tools": {{ "builtin": {tools_builtin} }}
+            }}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn explicit_builtin_tool_names_load() {
+        let loaded = agent_config_from_value(
+            agent_with_builtin(r#"["read", "bash"]"#),
+            Ok(keyed_primary()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(loaded.tools.builtin, vec!["read", "bash"]);
+    }
+
+    #[test]
+    fn empty_builtin_list_loads() {
+        let loaded =
+            agent_config_from_value(agent_with_builtin("[]"), Ok(keyed_primary()), None).unwrap();
+        assert!(loaded.tools.builtin.is_empty());
+    }
+
+    #[test]
+    fn wildcard_builtin_skips_name_validation() {
+        let loaded =
+            agent_config_from_value(agent_with_builtin(r#"["*"]"#), Ok(keyed_primary()), None)
+                .unwrap();
+        assert_eq!(loaded.tools.builtin, vec!["*"]);
+    }
+
+    #[test]
+    fn unknown_builtin_tool_is_rejected_at_load_with_valid_names() {
+        let error = agent_config_from_value(
+            agent_with_builtin(r#"["not_a_real_tool"]"#),
+            Ok(keyed_primary()),
+            None,
+        )
+        .map(|_| ())
+        .expect_err("unknown builtin must fail at load");
+        let message = error.to_string();
+        assert!(
+            message.contains("not_a_real_tool"),
+            "names the bad entry: {message}"
+        );
+        assert!(
+            message.contains("known built-in tools are:"),
+            "lists valid names: {message}"
+        );
+        assert!(
+            message.contains(TOOL_NAMES[0]),
+            "includes at least one valid name: {message}"
+        );
     }
 }
