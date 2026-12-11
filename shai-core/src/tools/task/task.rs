@@ -264,6 +264,20 @@ impl Tool for TaskTool {
                 "the task tool is not attached to a running agent".to_string(),
             );
         };
+        // Every result of an attached call, errors included, can carry the
+        // catalog notices.
+        let result = self.execute_attached(params, cancel_token, &link).await;
+        self.with_notices(result, &link)
+    }
+}
+
+impl TaskTool {
+    async fn execute_attached(
+        &self,
+        params: TaskParams,
+        cancel_token: Option<CancellationToken>,
+        link: &ParentLink,
+    ) -> ToolResult {
         let name = params
             .agent
             .as_deref()
@@ -290,20 +304,17 @@ impl Tool for TaskTool {
             Err(error) => return ToolResult::error(error),
         };
 
-        let result = run_subagent(
+        run_subagent(
             self,
             def,
             chosen,
-            &link,
+            link,
             first_message(&params),
             cancel_token.unwrap_or_default(),
         )
-        .await;
-        self.with_notices(result, &link)
+        .await
     }
-}
 
-impl TaskTool {
     /// Put the catalog notices in front of the first result, when there is
     /// no event channel to show them on (the agent is driven without one).
     fn with_notices(&self, result: ToolResult, link: &ParentLink) -> ToolResult {

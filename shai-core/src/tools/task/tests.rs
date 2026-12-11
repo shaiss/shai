@@ -1158,3 +1158,62 @@ fn only_a_final_reply_is_a_report() {
         None
     );
 }
+
+/// A parent with no event channel over a catalog discovered from a project
+/// folder holding `helper.md` (so there are notices) and a user folder
+/// holding `pinned.md`, whose model cannot be resolved.
+fn parent_with_project_notices(script: &Script, tmp: &tempfile::TempDir) -> Parent {
+    let project = tmp.path().join("p");
+    let user = tmp.path().join("u");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        project.join("helper.md"),
+        "---\nname: helper\ndescription: h\n---\nBody\n",
+    )
+    .unwrap();
+    std::fs::write(
+        user.join("pinned.md"),
+        "---\nname: pinned\ndescription: p\nmodel: fast\n---\nBody\n",
+    )
+    .unwrap();
+    let catalog = SubagentCatalog::discover_in(Some(&project), Some(&user), &subagent_tool_names());
+    let mut parent = Parent::new(script, vec![], no_models(), &["read"], ClaimManager::new());
+    let tools = &mut parent.agent.tool_ctx.available_tools;
+    let position = tools
+        .iter()
+        .position(|t| t.as_any().downcast_ref::<TaskTool>().is_some())
+        .unwrap();
+    tools[position] = Arc::new(TaskTool::with_catalog(catalog, Arc::new(no_models())));
+    parent
+}
+
+#[tokio::test]
+async fn early_errors_carry_the_notices_on_the_first_call_only() {
+    let notice = "subagents: project agent 'helper' loaded";
+    let calls = [
+        serde_json::json!({"agent": "nope", "task": "t"}),
+        serde_json::json!({"agent": "helper", "task": "  "}),
+        serde_json::json!({"agent": "pinned", "task": "t"}),
+    ];
+    for first in 0..calls.len() {
+        let script = Script::new(vec![]);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let parent = parent_with_project_notices(&script, &tmp);
+        for (i, params) in calls
+            .iter()
+            .cycle()
+            .skip(first)
+            .take(calls.len())
+            .enumerate()
+        {
+            let err = error(&parent.spawn(params.clone()).await);
+            if i == 0 {
+                assert!(err.starts_with(notice), "{params}: {err}");
+            } else {
+                assert!(!err.contains("subagents:"), "{params}: {err}");
+            }
+        }
+        assert!(script.served().is_empty());
+    }
+}
