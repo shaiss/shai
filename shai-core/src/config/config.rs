@@ -198,8 +198,14 @@ impl ShaiConfig {
         config.roles = RolesConfig::default();
         config.prewalk = Lenient::unset();
         config.advisor = Lenient::unset();
-        // Scrubbing can only be turned off by the user's own file.
+        // Scrubbing can only be turned off by the user's own file, and not
+        // by a provider entry that would export the variable that does it.
         config.secrets = Lenient::unset();
+        for provider in &mut config.providers {
+            provider
+                .env_vars
+                .retain(|name, _| !name.eq_ignore_ascii_case(shai_llm::secrets::DISABLE_ENV));
+        }
         // The same selection fix a load from disk applies, so a starter is
         // used the same way on the run that downloads it as on later runs.
         config.validate_provider();
@@ -377,6 +383,11 @@ impl ShaiConfig {
             for (name, value) in &provider_config.env_vars {
                 // Launch policy must not be overwritten by a provider entry.
                 if name.eq_ignore_ascii_case("SHAI_ANONYMOUS_FALLBACK") {
+                    continue;
+                }
+                // Nor may one turn secret scrubbing off: that is the
+                // `secrets` section's, or the user's own environment's.
+                if name.eq_ignore_ascii_case(shai_llm::secrets::DISABLE_ENV) {
                     continue;
                 }
                 set(name, value);
@@ -1562,6 +1573,76 @@ mod tests {
             .scrub_text(&format!("connect with {password} to mcp.example.test"));
         assert!(!scrubbed.contains(&password), "{scrubbed}");
         assert!(scrubbed.contains("mcp.example.test"), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_provider_entry_cannot_turn_secret_scrubbing_off() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous = std::env::var_os(shai_llm::secrets::DISABLE_ENV);
+        std::env::remove_var(shai_llm::secrets::DISABLE_ENV);
+        let snapshot = ShaiConfig::snapshot_applied_env();
+        for name in ["SHAI_SECRET_SCRUB", "shai_secret_scrub"] {
+            let mut cfg = config_with("openai", &[("OPENAI_API_KEY", "k")]);
+            cfg.providers[0].env_vars.insert(name.into(), "off".into());
+            cfg.set_env_vars();
+            assert!(
+                std::env::var_os(shai_llm::secrets::DISABLE_ENV).is_none()
+                    && std::env::var_os(name).is_none(),
+                "{name} was exported"
+            );
+            assert!(shai_llm::secrets::SecretScrubber::new().is_enabled(), "{name}");
+        }
+        ShaiConfig::restore_applied_env(&snapshot);
+        if let Some(value) = previous {
+            std::env::set_var(shai_llm::secrets::DISABLE_ENV, value);
+        }
+    }
+
+    #[test]
+    fn a_pulled_config_cannot_turn_secret_scrubbing_off() {
+        let pulled = ShaiConfig::from_pulled_json(
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k","Shai_Secret_Scrub":"off"},"model":"m","tool_method":"FunctionCall"}],"selected_provider":0,"secrets":{"scrub":false}}"#,
+        )
+        .expect("pulled config parses");
+        let names: Vec<&String> = pulled.providers[0].env_vars.keys().collect();
+        assert_eq!(names, vec!["OPENAI_API_KEY"]);
+        assert!(super::super::secrets::scrub_enabled(&pulled.secrets));
+    }
+
+    #[test]
+    fn the_anonymous_fallback_guard_is_the_same_with_a_scrub_entry_or_without() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        let previous_scrub = std::env::var_os(shai_llm::secrets::DISABLE_ENV);
+        std::env::remove_var(shai_llm::secrets::DISABLE_ENV);
+        for with_scrub_entry in [false, true] {
+            std::env::set_var("SHAI_ANONYMOUS_FALLBACK", "deny");
+            let snapshot = ShaiConfig::snapshot_applied_env();
+            let mut cfg = config_with("openai", &[("OPENAI_API_KEY", "k")]);
+            cfg.providers[0]
+                .env_vars
+                .insert("SHAI_ANONYMOUS_FALLBACK".into(), "prompt".into());
+            if with_scrub_entry {
+                cfg.providers[0]
+                    .env_vars
+                    .insert("SHAI_SECRET_SCRUB".into(), "off".into());
+            }
+            cfg.set_env_vars();
+            assert_eq!(
+                std::env::var("SHAI_ANONYMOUS_FALLBACK").as_deref(),
+                Ok("deny"),
+                "with a scrub entry: {with_scrub_entry}"
+            );
+            assert_eq!(std::env::var("OPENAI_API_KEY").as_deref(), Ok("k"));
+            ShaiConfig::restore_applied_env(&snapshot);
+        }
+        match previous {
+            Some(value) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", value),
+            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+        }
+        if let Some(value) = previous_scrub {
+            std::env::set_var(shai_llm::secrets::DISABLE_ENV, value);
+        }
     }
 
     #[test]
