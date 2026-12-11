@@ -1561,3 +1561,12 @@ fn a_private_key_found_by_its_shape_in_arguments_is_restored_as_it_was() {
         assert_eq!(arguments_of(&answer.choices[0].message), arguments);
     }
 }
+
+#[test]
+fn a_value_is_a_secret_by_its_name_and_its_form() {
+    assert!(!env_value_is_secret("AUTH", "production"));
+    assert!(env_value_is_secret("AUTH", "Zx9fakeAuthValue1"));
+    assert!(env_value_is_secret("SERVICE_TOKEN", "production"));
+    assert!(!env_value_is_secret("DATABASE_URL", "postgres://app:pw@db/main"));
+    assert!(!env_value_is_secret("SERVICE_TOKEN", "short"));
+}

@@ -391,11 +391,7 @@ impl AgentBuilder {
         builder.redaction_secrets = agent_redaction_secrets(&config, &resolved_env);
         // Values from the agent file need not be in the environment: keep
         // them out of provider requests as well.
-        for (name, value) in &builder.redaction_secrets {
-            if shai_llm::secrets::is_secret_env_name(name) || name == "MCP_ACCESS_TOKEN" {
-                shai_llm::secrets::remember(value);
-            }
-        }
+        remember_agent_secrets(&config.llm_provider.provider, &builder.redaction_secrets);
         Ok(builder
             .tools(tools)
             .set_todo_storage(todo_storage)
@@ -665,6 +661,26 @@ fn resolved_credential<'a>(resolved: &'a HashMap<String, String>, key: &str) -> 
         .filter(|value| !value.is_empty())
 }
 
+/// Have every scrubber of the process know the secrets among an agent's
+/// settings, by the rules used for the environment: a value whose name says
+/// it is a credential (a plain word under a name that only suggests one is
+/// not), the password of any URL value, and, whatever their form, the
+/// provider's own credentials and MCP access tokens.
+fn remember_agent_secrets(provider: &str, settings: &[(String, String)]) {
+    let credentials = provider_credential_names(provider);
+    for (name, value) in settings {
+        if shai_llm::secrets::env_value_is_secret(name, value)
+            || name == "MCP_ACCESS_TOKEN"
+            || credentials.contains(&name.as_str())
+        {
+            shai_llm::secrets::remember(value);
+        }
+        for password in shai_llm::secrets::url_password_forms(value) {
+            shai_llm::secrets::remember(&password);
+        }
+    }
+}
+
 /// Provider and MCP values an advisor should keep out of what it is sent.
 ///
 /// Includes values omitted from the agent file but resolved from the original
@@ -701,6 +717,36 @@ mod tests {
     use super::*;
     use crate::config::config::ShaiConfig;
     use crate::config::test_env::ENV_TEST_LOCK;
+
+    #[test]
+    fn an_agent_setting_is_remembered_by_the_rules_of_the_environment() {
+        // The process-wide scrub setting is changed by tests that hold it.
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let password = format!("db{}", "Pass7word".repeat(2));
+        let plain_key = format!("plain{}", "ProviderKey".repeat(2));
+        let settings = vec![
+            ("AUTH".to_string(), "production".to_string()),
+            (
+                "DATABASE_URL".to_string(),
+                format!("postgres://app:{password}@db.example.test/main"),
+            ),
+            ("OPENAI_API_KEY".to_string(), plain_key.clone()),
+        ];
+        remember_agent_secrets("openai", &settings);
+        let scrubber = shai_llm::secrets::SecretScrubber::with_environment(vec![]);
+        scrubber.set_enabled(true);
+        if !scrubber.is_enabled() {
+            return;
+        }
+        // A plain word under a name that only suggests a credential.
+        assert_eq!(scrubber.scrub_text("Deploy to production"), "Deploy to production");
+        // The password of a URL, whatever the variable's name.
+        let scrubbed = scrubber.scrub_text(&format!("pw {password} db.example.test"));
+        assert!(!scrubbed.contains(&password), "{scrubbed}");
+        assert!(scrubbed.contains("db.example.test"), "{scrubbed}");
+        // The provider's key.
+        assert!(!scrubber.scrub_text(&plain_key).contains(&plain_key));
+    }
 
     fn openai_primary(key: &str) -> ShaiConfig {
         serde_json::from_str(&format!(

@@ -203,6 +203,19 @@ pub fn is_secret_env_name(name: &str) -> bool {
     secret_name_kind(name).is_some()
 }
 
+/// True if `value`, held by the variable `name`, is a secret by the rule
+/// used for the environment: the name says it holds a credential and the
+/// value can stand as one, unless the name only suggests it and the value
+/// is a plain word. The password of a URL value is not covered here: see
+/// [`url_password_forms`].
+pub fn env_value_is_secret(name: &str, value: &str) -> bool {
+    let value = value.trim();
+    match secret_name_kind(name) {
+        Some(kind) => can_be_known(value) && !(kind == NameKind::Weak && is_plain_value(value)),
+        None => false,
+    }
+}
+
 /// The password of a `scheme://user:password@host` value, if it has one.
 fn url_password(value: &str) -> Option<&str> {
     static URL: LazyLock<Regex> = LazyLock::new(|| {
@@ -1220,13 +1233,10 @@ impl SecretScrubber {
         };
         for (name, value) in &environment {
             let trimmed = value.trim();
-            if let Some(kind) = secret_name_kind(name) {
-                // A name that is only suggestive of a credential does not
-                // make a plain word one.
-                let plain = kind == NameKind::Weak && is_plain_value(trimmed);
-                if can_be_known(trimmed) && !plain {
-                    add(trimmed, name);
-                }
+            // A name that is only suggestive of a credential does not make a
+            // plain word one.
+            if env_value_is_secret(name, trimmed) {
+                add(trimmed, name);
             }
             for form in url_password_forms(trimmed) {
                 add(&form, &format!("{name} (password of a URL)"));
