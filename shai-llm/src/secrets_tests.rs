@@ -2240,3 +2240,35 @@ fn an_api_key_given_to_one_client_is_hidden_by_every_other_client() {
         assert!(!fresh.scrub_text(&text).contains(key.as_str()));
     }
 }
+
+#[test]
+fn a_placeholder_of_an_entry_dropped_by_colliding_keys_is_not_given_back() {
+    // Two keys that scrub to the same text: the decoded pass keeps only the
+    // later entry, so the placeholder of the other value is not sent.
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember("DemoValue42");
+    scrubber.remember("FirstValue42");
+    scrubber.remember("SecondValue42");
+    let arguments = r#"{"DemoValue42":"FirstValue42","\u0044emoValue42":"SecondValue42"}"#;
+    let mut sent = request(vec![assistant_call(arguments)]);
+    let given = scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    let in_body: HashSet<String> = PLACEHOLDER
+        .find_iter(&body)
+        .map(|found| found.as_str().to_string())
+        .collect();
+    assert_eq!(given.0, in_body, "given {given:?}, sent {body}");
+    // The value whose entry was dropped is the one of the placeholder that is
+    // not sent. A model that writes that placeholder gets it back as written.
+    for n in 1..=6 {
+        let placeholder = format!("__SHAI_SECRET_{n}__");
+        if in_body.contains(&placeholder) {
+            continue;
+        }
+        let written = format!(r#"{{"command":"echo {placeholder}"}}"#);
+        let restored = scrubber.restore_arguments(&written, &given);
+        assert_eq!(restored, written, "{placeholder} was put back");
+        assert!(!restored.contains("Value42"), "{restored}");
+    }
+    assert!(!given.contains("__SHAI_SECRET_3__"), "given {given:?}");
+}

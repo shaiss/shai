@@ -1341,6 +1341,18 @@ impl State {
     /// that the arguments stay valid JSON. Malformed arguments get the first
     /// pass only.
     fn scrub_arguments(&mut self, arguments: &str) -> String {
+        // What was written down before these arguments, so that a
+        // placeholder they wrote that is not in the text that is sent can be
+        // taken back.
+        let before = self.written.clone();
+        let sent = self.scrub_arguments_text(arguments);
+        self.written.retain(|placeholder, _| {
+            before.contains_key(placeholder) || sent.contains(placeholder.as_str())
+        });
+        sent
+    }
+
+    fn scrub_arguments_text(&mut self, arguments: &str) -> String {
         // What the first pass wrote down about its placeholders, so that it
         // can be taken back if the text it made is not the one that is sent.
         let before = (self.written.clone(), self.emitted.clone());
