@@ -506,6 +506,35 @@ fn a_named_agent_file_with_a_malformed_provider_reports_its_load_error_under_den
 }
 
 #[test]
+fn a_config_that_selects_no_provider_stops_the_session_with_status_2() {
+    // An empty providers list is a config file that is there but gives the
+    // session nothing to talk to. It is refused whatever `anonymous_fallback`
+    // says, and the file is left as written.
+    for config in [
+        r#"{"providers": [], "selected_provider": 0}"#,
+        r#"{"providers": [], "selected_provider": 0, "anonymous_fallback": "prompt"}"#,
+        r#"{"providers": [], "selected_provider": 0, "anonymous_fallback": "deny"}"#,
+    ] {
+        {
+            // `serve` is not covered: it starts and refuses each session.
+            let args = &["-p", "hello"][..];
+            let outcome = shai("auth.config.json", config, args);
+            assert_eq!(outcome.status, 2, "{args:?} {config}: {}", outcome.stderr);
+            assert!(
+                outcome.stderr.contains("no provider is selected"),
+                "{args:?} {config}: {}",
+                outcome.stderr
+            );
+            assert!(
+                !outcome.stdout.contains('\u{1b}'),
+                "no terminal escape may reach a pipe: {:?}",
+                outcome.stdout
+            );
+        }
+    }
+}
+
+#[test]
 fn an_advisor_that_cannot_be_set_up_stops_the_session_with_status_2() {
     for (config, args, expected) in [
         // Asked for, and there is no role for it to run on.

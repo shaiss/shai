@@ -821,8 +821,14 @@ impl ShaiConfig {
     /// `prompt` uses the built-in default, while `deny` (or an invalid setting)
     /// refuses to start. A file that is there and cannot be read is always an
     /// error, never a silent fallback to that default.
+    ///
+    /// A config that is there but selects no provider (an empty `providers`
+    /// list) is refused too, whatever `anonymous_fallback` says: there is no
+    /// model to start a session with.
     pub fn primary() -> Result<ShaiConfig, PrimaryConfigError> {
-        Self::primary_from(Self::load_for_roles())
+        Self::require_selected_provider(Self::primary_from(Self::load_for_roles()), || {
+            Self::auth_config_path_for_error()
+        })
     }
 
     /// The caller's already-loaded config, or a fresh [`ShaiConfig::primary`]
@@ -832,7 +838,11 @@ impl ShaiConfig {
         primary: Option<&ShaiConfig>,
     ) -> Result<ShaiConfig, PrimaryConfigError> {
         match primary {
-            Some(config) => Self::primary_from(Ok(config.clone())),
+            Some(config) => {
+                Self::require_selected_provider(Self::primary_from(Ok(config.clone())), || {
+                    Self::auth_config_path_for_error()
+                })
+            }
             None => Self::primary(),
         }
     }
@@ -960,7 +970,43 @@ impl ShaiConfig {
         config_path: &std::path::Path,
         legacy_path: &std::path::Path,
     ) -> Result<ShaiConfig, PrimaryConfigError> {
-        Self::primary_from(Self::load_for_roles_from(config_path, legacy_path))
+        Self::require_selected_provider(
+            Self::primary_from(Self::load_for_roles_from(config_path, legacy_path)),
+            || {
+                if config_path.exists() {
+                    config_path.display().to_string()
+                } else {
+                    legacy_path.display().to_string()
+                }
+            },
+        )
+    }
+
+    /// Refuse a config that selects no provider. The `anonymous_fallback`
+    /// policy has already been applied to `result`, so this adds nothing to
+    /// what a missing or anonymous config does under `prompt` or `deny`.
+    fn require_selected_provider(
+        result: Result<ShaiConfig, PrimaryConfigError>,
+        path: impl FnOnce() -> String,
+    ) -> Result<ShaiConfig, PrimaryConfigError> {
+        match result {
+            Ok(config) if config.get_selected_provider().is_none() => {
+                Err(PrimaryConfigError::Invalid {
+                    path: path(),
+                    reason: "no provider is selected".to_string(),
+                })
+            }
+            other => other,
+        }
+    }
+
+    fn auth_config_path_for_error() -> String {
+        [Self::config_path().ok(), Self::legacy_config_path().ok()]
+            .into_iter()
+            .flatten()
+            .find(|path| path.exists())
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "auth.config.json".to_string())
     }
 
     /// Load the user's config for resolving secondary models.
@@ -1523,6 +1569,27 @@ mod tests {
         .unwrap();
         let loaded = ShaiConfig::from_snapshot_or_primary(Some(&snapshot)).unwrap();
         assert_eq!(loaded.providers[0].model, "snapshot-model");
+    }
+
+    #[test]
+    fn the_primary_config_refuses_an_empty_provider_list() {
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        // An inherited or concurrent override would turn the expected error
+        // into InvalidPolicy.
+        let _policy = crate::config::test_env::AnonymousFallbackEnvGuard::cleared();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("auth.config.json");
+        let legacy = dir.path().join("auth.config");
+        std::fs::write(&path, r#"{"providers": [], "selected_provider": 0}"#).unwrap();
+        let error = ShaiConfig::primary_from_paths(&path, &legacy).unwrap_err();
+        assert!(
+            matches!(error, PrimaryConfigError::Invalid { .. }),
+            "{error:?}"
+        );
+        assert!(error.is_refused_start());
+        let message = error.to_string();
+        assert!(message.contains("auth.config.json"), "{message}");
+        assert!(message.contains("no provider is selected"), "{message}");
     }
 
     #[test]

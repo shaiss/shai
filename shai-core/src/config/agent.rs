@@ -46,7 +46,6 @@ pub struct AgentTools {
 pub struct AgentConfig {
     pub name: String,
     pub description: String,
-    #[serde(default = "default_llm_provider")]
     pub llm_provider: AgentProviderConfig,
     #[serde(default)]
     pub tools: AgentTools,
@@ -222,29 +221,6 @@ fn llm_provider_from_config(shai_config: &ShaiConfig) -> Option<AgentProviderCon
         model: provider_config.model.clone(),
         tool_method: provider_config.tool_method,
     })
-}
-
-fn default_llm_provider() -> AgentProviderConfig {
-    // Used when an agent file omits `llm_provider` and is deserialized
-    // without going through [`AgentConfig::load`]. `load` refuses a broken
-    // auth config before this is called.
-    let builtin = || {
-        llm_provider_from_config(&ShaiConfig::default())
-            .expect("the built-in default config selects a provider")
-    };
-    match ShaiConfig::primary() {
-        Ok(config) => llm_provider_from_config(&config).unwrap_or_else(|| {
-            tracing::error!("auth config selects no provider while defaulting an agent's provider");
-            builtin()
-        }),
-        Err(error) => {
-            tracing::error!(
-                "broken auth config while defaulting an agent's provider: {}",
-                error
-            );
-            builtin()
-        }
-    }
 }
 
 /// Fill in `llm_provider` from the auth config when the agent file omits it,
@@ -1853,6 +1829,18 @@ mod broken_config_fallback_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn deserializing_an_agent_config_without_llm_provider_is_an_error() {
+        // A bare deserialize (not through `agent_config_from_value`) must not
+        // read the auth config or fill in a provider on its own: the broken,
+        // missing and `deny` cases are decided where the policy is applied.
+        let json = r#"{"name":"reviewer","description":"a named agent"}"#;
+        let error = serde_json::from_str::<AgentConfig>(json)
+            .expect_err("omitting llm_provider must not deserialize");
+        let message = error.to_string();
+        assert!(message.contains("llm_provider"), "{message}");
     }
 }
 
