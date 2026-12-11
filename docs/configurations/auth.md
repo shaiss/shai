@@ -184,6 +184,15 @@ Two cases where a session runs without an advisor that was asked for, and says s
 
 Not covered: a step in which a tool call was denied, and the agent's final answer, are not reviewed. In headless mode with both `-p` and piped input, the advisor is shown both as the request. HTTP server mode does not use the advisor.
 
+## LLM HTTP client environment variables
+
+`ChatClient` (Mistral, OpenRouter, OrcaRouter, and other providers built on it) reads these process environment variables when constructing its HTTP client:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SHAI_LLM_CONNECT_TIMEOUT_SECS` | `10` | Maximum time to establish a TCP/TLS connection to the provider. Invalid or zero values fall back to the default. |
+| `SHAI_LLM_READ_TIMEOUT_SECS` | `300` | Idle timeout between successive reads on a connection (including time to first response byte). Each successful read resets the timer, so long SSE streams are not cut off merely for running many minutes. Invalid or zero values fall back to the default. |
+
 ## Management
 
 The auth configuration is managed via the `shai auth` interactive wizard:
