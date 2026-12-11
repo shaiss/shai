@@ -38,6 +38,9 @@ fn scrubber_knowing(keys: &[&str], addresses: &[&str]) -> std::sync::Arc<SecretS
     let scrubber = SecretScrubber::new();
     for key in keys {
         scrubber.remember(key);
+        // The other clients of the process send through scrubbers of their own:
+        // the key is known to all of them, as the address is.
+        super::secrets::remember(key);
     }
     for address in addresses {
         for password in super::secrets::url_password_forms(address) {

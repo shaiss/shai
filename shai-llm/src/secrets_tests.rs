@@ -2211,3 +2211,32 @@ fn a_backslash_and_an_n_in_a_secret_stay_two_characters_inside_a_key_block() {
     assert_ne!(text, arguments);
     assert_eq!(scrubber.restore_arguments(&text, &given), arguments);
 }
+
+#[test]
+fn an_api_key_given_to_one_client_is_hidden_by_every_other_client() {
+    // Keys with no recognisable shape, unique per test, since what a client
+    // is given is known to the whole process.
+    let keys = [
+        format!("vxa{}", "Qw7Er3Ty".repeat(2)),
+        format!("vxb{}", "Zx8Cv4Bn".repeat(2)),
+        format!("vxc{}", "Pl6Mk2Jq".repeat(2)),
+    ];
+    let _owners = [
+        LlmClient::compatible(keys[0].clone(), "http://127.0.0.1:9".to_string()),
+        LlmClient::openai(keys[1].clone()),
+        LlmClient::ollama_with_key("http://127.0.0.1:9".to_string(), Some(keys[2].clone())),
+    ];
+    // Another client, which was given none of them.
+    let other = LlmClient::compatible("other-key".to_string(), "http://127.0.0.1:9".to_string());
+    let scrubber = other.secret_scrubber();
+    scrubber.set_enabled(true);
+    assert!(scrubber.is_enabled(), "scrubbing is off");
+    let fresh = SecretScrubber::new();
+    fresh.set_enabled(true);
+    for key in &keys {
+        let text = format!("the key is {key} here");
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(!scrubbed.contains(key.as_str()), "{scrubbed}");
+        assert!(!fresh.scrub_text(&text).contains(key.as_str()));
+    }
+}
