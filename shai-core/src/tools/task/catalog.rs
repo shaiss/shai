@@ -325,6 +325,18 @@ mod tests {
             Some(&["read".to_string(), "find".to_string(), "ls".to_string()][..])
         );
         assert_eq!(catalog.get(DEFAULT_AGENT).unwrap().tools, None);
+        // The license header sits inside the frontmatter as YAML comments,
+        // so the file still starts with `---` and the parser skips it.
+        for (file, content) in BUNDLED {
+            let mut lines = content.lines();
+            assert_eq!(lines.next(), Some("---"), "{file}");
+            assert_eq!(
+                lines.next(),
+                Some("# SPDX-License-Identifier: Apache-2.0"),
+                "{file}"
+            );
+            assert_eq!(lines.next(), Some("# SPDX-FileCopyrightText: OVH SAS"), "{file}");
+        }
     }
 
     #[test]

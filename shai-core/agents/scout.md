@@ -1,4 +1,6 @@
 ---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: OVH SAS
 name: scout
 description: Read-only research. Finds where things are and how they work, and reports with file paths and line numbers. Never changes files.
 tools: read, find, ls

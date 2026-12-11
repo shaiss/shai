@@ -1,4 +1,6 @@
 ---
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: OVH SAS
 name: task
 description: General-purpose worker for a self-contained task (investigate, edit, run commands). The default agent.
 ---
