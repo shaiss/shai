@@ -597,7 +597,7 @@ async fn default_config(default_config_url: Option<String>) {
     let _ = fetch_and_save_default_config(default_config_url).await;
 }
 
-async fn fetch_and_save_default_config(default_config_url: Option<String>) -> ShaiConfig {
+async fn fetch_and_save_default_config(default_config_url: Option<String>) -> (ShaiConfig, bool) {
     let default_url = match default_config_url {
         Some(url) => url,
         None => {
@@ -613,28 +613,35 @@ async fn fetch_and_save_default_config(default_config_url: Option<String>) -> Sh
         ShaiConfig::default()
     };
 
-    report_starter_save(config.save(), &mut io::stderr());
-    config
+    let saved = report_starter_save(config.save(), &mut io::stderr());
+    (config, saved)
 }
 
 /// Write the warning for a starter that could not be saved, if it was not.
-fn report_starter_save(saved: Result<(), Box<dyn std::error::Error>>, out: &mut dyn Write) {
+/// Returns whether the starter was saved.
+fn report_starter_save(saved: Result<(), Box<dyn std::error::Error>>, out: &mut dyn Write) -> bool {
+    let ok = saved.is_ok();
     if let Some(warning) = starter_save_warning(saved) {
         let _ = writeln!(out, "{warning}");
     }
+    ok
 }
 
-/// What to tell the user when the downloaded starter could not be written:
-/// it is still used for this run. A failed save can leave a partly written or
-/// unreadable file behind, so this does not say what the next run will do.
+/// What to tell the user when the downloaded starter could not be written.
+/// It does not say the starter is in use: the policy check that follows can
+/// still refuse it. A failed save can leave a partly written or unreadable
+/// file behind, so this does not say what the next run will do.
 fn starter_save_warning(saved: Result<(), Box<dyn std::error::Error>>) -> Option<String> {
     saved.err().map(|error| {
         format!(
-            "Warning: the starter config could not be saved ({error}). It is used for this run \
-             only. Check the config file before the next run; run `shai auth` if it needs to be set up again."
+            "Warning: the starter config could not be saved ({error}). Check the config file \
+             before the next run; run `shai auth` if it needs to be set up again."
         )
     })
 }
+
+/// Said once the startup path has accepted a starter that was not saved.
+const UNSAVED_STARTER_NOTICE: &str = "Using the starter config for this run only.";
 
 async fn provision_default_config(
     default_config_url: Option<String>,
@@ -648,8 +655,12 @@ async fn provision_default_config(
     if !allow_fallback_provision {
         return Err(PrimaryConfigError::Missing);
     }
-    let config = fetch_and_save_default_config(default_config_url).await;
-    apply_provisioned_snapshot_policy(config, agent_name)
+    let (config, saved) = fetch_and_save_default_config(default_config_url).await;
+    let accepted = apply_provisioned_snapshot_policy(config, agent_name)?;
+    if !saved {
+        eprintln!("{UNSAVED_STARTER_NOTICE}");
+    }
+    Ok(accepted)
 }
 
 /// Re-evaluate a just-provisioned starter config. The pre-download gate has
@@ -664,8 +675,17 @@ fn apply_provisioned_snapshot_policy(
     let env_setting = env_anonymous_fallback();
     let resolution =
         resolve_anonymous_fallback(config.anonymous_fallback.as_deref(), env_setting.as_deref());
-    let situation =
-        deny_situation_for_agent(Some(&config), agent_name).map_err(PrimaryConfigError::Other)?;
+    // The strict classifier turns an unreadable named-agent file into a
+    // refusal, and only a valid deny policy needs that. An invalid policy is
+    // refused by the gate whatever the situation is, and under prompt a
+    // malformed agent file is left to the normal loader, as on later runs.
+    let situation = if resolution.mode == AnonymousFallbackMode::Deny
+        && resolution.invalid.is_none()
+    {
+        deny_situation_for_agent(Some(&config), agent_name).map_err(PrimaryConfigError::Other)?
+    } else {
+        fallback_situation(Some(&config), agent_name)
+    };
     match evaluate_anonymous_fallback_gate(
         resolution,
         situation,
@@ -1331,7 +1351,7 @@ mod cli_tests {
     #[test]
     fn a_starter_that_could_not_be_saved_is_reported() {
         let mut out = Vec::new();
-        report_starter_save(Ok(()), &mut out);
+        assert!(report_starter_save(Ok(()), &mut out));
         assert!(out.is_empty(), "a saved starter prints nothing");
 
         let failed: Result<(), Box<dyn std::error::Error>> = Err(Box::new(io::Error::new(
@@ -1339,11 +1359,15 @@ mod cli_tests {
             "permission denied",
         )));
         let mut out = Vec::new();
-        report_starter_save(failed, &mut out);
+        assert!(!report_starter_save(failed, &mut out));
         let warning = String::from_utf8(out).unwrap();
         assert!(warning.contains("could not be saved"), "{warning}");
         assert!(warning.contains("permission denied"), "{warning}");
-        assert!(warning.contains("this run only"), "{warning}");
+        // The policy check that follows can still refuse the starter, so the
+        // save warning must not say it is in use.
+        assert!(!warning.contains("used for this run"), "{warning}");
+        assert!(!warning.contains("this run only"), "{warning}");
+        assert!(UNSAVED_STARTER_NOTICE.contains("this run only"));
         assert!(
             !warning.contains("next run will"),
             "a failed save must not promise what the next run does: {warning}"
@@ -1516,6 +1540,37 @@ mod cli_tests {
         .unwrap();
         apply_provisioned_snapshot_policy(prompt_anon, None)
             .expect("prompt mode starts must stay allowed");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_named_agent_is_refused_only_under_a_deny_starter() {
+        let _guard = tui::app::tests::CONFIG_HOME_LOCK.lock().await;
+        let _fb = tui::app::tests::EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+        let _ovh = tui::app::tests::EnvVarGuard::unset("OVH_API_KEY");
+        let dir = tempfile::TempDir::new().unwrap();
+        write_agent(dir.path(), "broken", "{ this is not json");
+        let _home = tui::app::tests::ConfigHomeGuard::set(dir.path());
+
+        let starter = |policy: &str| -> ShaiConfig {
+            serde_json::from_str(&format!(
+                r#"{{"providers":[{{"provider":"ovhcloud","env_vars":{{"OVH_BASE_URL":"https://example.invalid/v1"}},"model":"Qwen3-32B","tool_method":"FunctionCall"}}],"selected_provider":0,"anonymous_fallback":"{policy}"}}"#
+            ))
+            .unwrap()
+        };
+
+        // Prompt: the first run leaves the malformed file to the normal
+        // loader, as every later run does.
+        apply_provisioned_snapshot_policy(starter("prompt"), Some("broken"))
+            .expect("prompt must not refuse on a malformed named agent");
+
+        // Deny keeps the strict classification.
+        let err = apply_provisioned_snapshot_policy(starter("deny"), Some("broken")).unwrap_err();
+        assert!(err.is_refused_start(), "{err}");
+
+        // An invalid policy is refused whatever the agent file holds.
+        let err = apply_provisioned_snapshot_policy(starter("bogus"), Some("broken")).unwrap_err();
+        assert!(err.is_refused_start(), "{err}");
+        assert!(err.to_string().contains("anonymous_fallback"), "{err}");
     }
 
     /// A provisioned starter that itself denies anonymous OVH must come back
