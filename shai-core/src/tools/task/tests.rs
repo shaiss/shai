@@ -2651,3 +2651,49 @@ async fn a_claim_lost_to_another_call_formats_the_result_again_without_notices()
     assert!(calls[0] > 0 && calls[1] == 0);
     assert_eq!(output(&result), "again");
 }
+
+#[test]
+fn an_error_that_fits_is_kept_whole_over_the_skip_note() {
+    // 128-byte limit, a 40-byte note and a 100-byte error: the error fits
+    // on its own, so the note gives way and the error is not cut.
+    let note = "n".repeat(40);
+    let error_text = "e".repeat(100);
+    let (result, _) = task::finish(task::Outcome::Error(error_text.clone()), &note, &[], 128);
+    assert_eq!(error(&result), error_text);
+    // With room for both, the note stays in front.
+    let (result, _) = task::finish(task::Outcome::Error(error_text.clone()), &note, &[], 400);
+    assert_eq!(error(&result), format!("{note}\n\n{error_text}"));
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_cache_reset_is_a_cancel() {
+    let script = Script::new(vec![text("done")]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let _events = parent.agent.watch();
+    parent.agent.attach_task_tools();
+    let cache = parent.agent.tool_ctx.tool_cache.clone();
+    let token = CancellationToken::new();
+    let params: TaskParams = serde_json::from_value(serde_json::json!({"task": "t"})).unwrap();
+    let tool = parent.task_tool();
+    // A reader holds the cache, so the reset after the subagent has to wait.
+    let held = cache.read_cache.clone().read_owned().await;
+    let call = tool.execute(params, Some(token.clone()));
+    tokio::pin!(call);
+    tokio::select! {
+        _ = &mut call => panic!("returned while the reset was blocked"),
+        // The reset has begun once the generation moved a second time.
+        _ = wait_for(|| cache.read_started() >= 2) => {}
+    }
+    token.cancel();
+    drop(held);
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut call)
+        .await
+        .expect("the call did not return");
+    assert_eq!(error(&result), "subagent 'task' was cancelled");
+}

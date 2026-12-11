@@ -403,9 +403,9 @@ pub(crate) fn finish(
     };
     match outcome {
         Outcome::Error(error) => {
-            // The error is what the caller needs: what goes in front of it
-            // gives way first, as it does for a report.
-            let want = MIN_REPORT_ROOM.min(error.len());
+            // The error is what the caller needs, whole if it fits at all:
+            // what goes in front of it gives way first.
+            let want = error.len();
             let over = |p: &str, n: &str| limit != usize::MAX && p.len() + n.len() + want > limit;
             if over(&prefix, &note) {
                 prefix.clear();
@@ -494,18 +494,27 @@ impl TaskTool {
         // Invalidated however the call ends: before it returns, or when it
         // is dropped (cancelled).
         let reset = ReadCacheReset::new(link);
+        let cancel = cancel_token.unwrap_or_default();
         let outcome = run_subagent(
             self,
             def,
             chosen,
             link,
             first_message(&params),
-            cancel_token.unwrap_or_default(),
+            cancel.clone(),
         )
         .await;
         // Done before the result reaches the parent, so its next `read`
         // cannot be served from before the subagent's edits.
         reset.reset().await;
+        // The reset can wait; a cancel that came in meanwhile still
+        // counts, since the caller has stopped waiting for a report.
+        let outcome = match outcome {
+            Outcome::Report { .. } if cancel.is_cancelled() => {
+                Outcome::Error(format!("subagent '{}' was cancelled", def.name))
+            }
+            other => other,
+        };
         (note, outcome)
     }
 
@@ -831,7 +840,10 @@ async fn run_subagent(
             },
             _ = cancel.cancelled(), if !cancelled => {
                 cancelled = true;
-                let _ = controller.terminate().await;
+                // Close the prompt gate first: a prompt the subagent had
+                // already queued is denied, not shown to the parent's user
+                // while the subagent winds down.
+                stop_after_lag(&mut gate, &child_internal, &controller, &mut abort_at).await;
             },
             event = events.recv(), if events_open => match event {
                 Ok(event) => handle_event(
@@ -1017,6 +1029,9 @@ fn truncation_note(kept: usize, total: usize) -> String {
 /// How long a subagent gets to stop after a lag before its task is aborted.
 const LAG_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Close the prompt gate and stop the subagent: used when events were
+/// dropped and when the parent cancels.
+///
 /// Events were dropped, possibly a permission prompt. The subagent would
 /// then wait for an answer nobody was shown: stop it now instead. Prompts
 /// already shown are denied, so a later approval cannot run a tool after
