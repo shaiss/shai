@@ -474,6 +474,22 @@ mod cancel_kills_group {
         }
     }
 
+    async fn read_pids_named(dir: &Path, files: &[&str]) -> Vec<i32> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pids: Vec<i32> = files
+                .iter()
+                .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if pids.len() == files.len() {
+                return pids;
+            }
+            assert!(Instant::now() < deadline, "children never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     async fn assert_all_dead(pids: &[i32]) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
@@ -570,6 +586,41 @@ mod cancel_kills_group {
         assert!(is_alive(pids[3]), "sleep did not ignore SIGTERM");
         drop(fut);
         assert_all_dead(&pids).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_the_future_lets_bash_run_its_term_trap() {
+        // bash must get the SIGTERM grace period, not an immediate SIGKILL,
+        // so its TERM trap runs and writes the marker.
+        // The trap waits 50 ms before writing, which fits inside the 100 ms
+        // grace but not an immediate SIGKILL, so the result does not depend
+        // on scheduling.
+        let dir = tempfile::TempDir::new().unwrap();
+        let tool = BashTool::new();
+        let p = BashToolParams {
+            command: "trap 'sleep 0.05; echo done > term.marker' TERM; echo $$ > leader.pid;                       sleep 60 & echo $! > sibling.pid; wait"
+                .to_string(),
+            timeout: Some(90),
+            working_dir: Some(dir.path().to_string_lossy().into_owned()),
+            env: HashMap::new(),
+        };
+        let mut fut = Box::pin(Tool::execute(&tool, p, None));
+        let pids = tokio::select! {
+            _ = &mut fut => panic!("command should still be running"),
+            pids = read_pids_named(dir.path(), &["leader.pid", "sibling.pid"]) => pids,
+        };
+        let _cleanup = KillRecorded(pids.clone());
+        drop(fut);
+        assert_all_dead(&pids).await;
+        let marker = dir.path().join("term.marker");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "bash did not run its TERM trap before exiting"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]

@@ -31,8 +31,13 @@ const DROP_KILL_GRACE: Duration = Duration::from_millis(100);
 /// `execute_command` can be abandoned at any `.await` (the caller's `select!`
 /// on a cancel token, an aborted task, a dropped session). Without a guard the
 /// future is dropped before `kill_process_group` runs, and because the command
-/// runs in its own group, `kill_on_drop` alone would only reach bash itself,
-/// not its children. Drop is synchronous, so SIGTERM is sent immediately and
+/// runs in its own group, killing bash alone would not reach its children.
+/// The guard therefore signals the whole group, bash included, so bash gets
+/// the same grace period as its descendants and can run its TERM and EXIT
+/// traps. `kill_on_drop` is deliberately not set on unix: it would SIGKILL
+/// bash as soon as `child` drops, right after this guard fires, and skip that
+/// grace period. It is only set on non-unix targets, which have no guard.
+/// Drop is synchronous, so SIGTERM is sent immediately and
 /// the SIGKILL follows from a short-lived thread, which works even if the
 /// runtime is already shutting down.
 ///
@@ -282,8 +287,12 @@ impl BashTool {
 
         cmd.stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(Stdio::null())
-            .kill_on_drop(true);
+            .stdin(Stdio::null());
+
+        // Unix relies on `ProcessGroupGuard` (see its docs); elsewhere this is
+        // the only cleanup when the future is dropped.
+        #[cfg(not(unix))]
+        cmd.kill_on_drop(true);
 
         #[cfg(unix)]
         cmd.process_group(0);
