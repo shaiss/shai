@@ -1802,3 +1802,20 @@ fn a_plain_address_given_to_a_client_constructor_stays_readable() {
     let text = format!("use {url} now");
     assert_eq!(scrubber.scrub_text(&text), text);
 }
+
+#[test]
+fn a_query_token_of_a_client_constructors_address_is_scrubbed_where_it_is_written_apart() {
+    let token = format!("ctok{}", "Fake5Token".repeat(2));
+    let client = LlmClient::compatible(
+        format!("plain{}", "Key7Value".repeat(2)),
+        format!("http://127.0.0.1:9/v1?api_key={token}"),
+    );
+    let scrubber = client.secret_scrubber();
+    scrubber.set_enabled(true);
+    assert!(scrubber.is_enabled(), "scrubbing is off");
+    let scrubbed = scrubber.scrub_text(&format!(
+        "POST http://127.0.0.1:9/v1/chat/completions?api_key={token}&stream=true"
+    ));
+    assert!(!scrubbed.contains(&token), "{scrubbed}");
+    assert!(scrubbed.ends_with("&stream=true"), "{scrubbed}");
+}

@@ -418,9 +418,9 @@ impl ShaiConfig {
                 for password in shai_llm::secrets::url_password_forms(&value) {
                     shai_llm::secrets::remember(&password);
                 }
-                if shai_llm::secrets::address_is_hidden_whole(&value) {
-                    shai_llm::secrets::remember(&value);
-                }
+                // The address whole when it has to be, and the user name
+                // and secret query values in it.
+                shai_llm::secrets::remember_address(&value);
             }
         }
     }
@@ -1615,6 +1615,20 @@ mod tests {
         let scrubbed = scrubbed_with_mcp_address(&url, &format!("connect to {url} now"));
         assert!(!scrubbed.contains(&token), "{scrubbed}");
         assert!(!scrubbed.contains("mcp.example.test"), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_query_token_of_a_configured_mcp_address_is_scrubbed_where_it_is_written_apart() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        let url = format!("https://mcp.example.test/sse?api_key={token}");
+        let scrubbed = scrubbed_with_mcp_address(
+            &url,
+            &format!("GET https://mcp.example.test/messages?api_key={token}&v=1"),
+        );
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(scrubbed.ends_with("&v=1"), "{scrubbed}");
     }
 
     #[test]

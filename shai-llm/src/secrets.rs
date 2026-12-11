@@ -259,6 +259,94 @@ pub fn address_is_hidden_whole(value: &str) -> bool {
     authority.contains('@') || path.split('/').any(is_token_like_segment)
 }
 
+/// Have every scrubber of the process know `address`: the address whole
+/// when it has to be hidden whole, and, in that case, the parts of it that
+/// are secrets on their own as well, so that they are found where they are
+/// written apart from the address. The password of its userinfo is not
+/// covered here: see [`url_password_forms`].
+pub fn remember_address(address: &str) {
+    for part in address_secret_forms(address) {
+        remember(&part);
+    }
+}
+
+/// The same, for one scrubber.
+pub fn remember_address_in(scrubber: &SecretScrubber, address: &str) {
+    for part in address_secret_forms(address) {
+        scrubber.remember(&part);
+    }
+}
+
+/// The address whole, when it has to be hidden whole, and then the user
+/// name of its userinfo and each value of its query that looks like a
+/// secret, each as written and, when that differs, percent-decoded. Empty
+/// when the address need not be hidden whole. A form shorter than
+/// [`MIN_SECRET_LEN`] is left out, so that a short query value such as
+/// `v=1` or a short user name is not replaced wherever it appears.
+pub fn address_secret_forms(address: &str) -> Vec<String> {
+    let address = address.trim();
+    if !address_is_hidden_whole(address) {
+        return Vec::new();
+    }
+    let mut forms = vec![address.to_string()];
+    let before_fragment = address.split('#').next().unwrap_or(address);
+    let (before_query, query) = before_fragment
+        .split_once('?')
+        .map_or((before_fragment, None), |(a, q)| (a, Some(q)));
+    let rest = before_query
+        .split_once("://")
+        .map_or(before_query, |(_, rest)| rest);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
+        forms.push(user.to_string());
+        forms.push(percent_decoded(user));
+    }
+    for pair in query.into_iter().flat_map(|query| query.split('&')) {
+        let (name, written) = pair.split_once('=').unwrap_or(("", pair));
+        let decoded = percent_decoded(&written.replace('+', " "));
+        if query_name_is_secret(name) || !is_plain_query_value(&decoded) {
+            forms.push(written.to_string());
+            forms.push(decoded);
+        }
+    }
+    forms.retain(|form| can_be_known(form));
+    forms.dedup();
+    forms
+}
+
+/// True if the name of a query parameter says its value is a credential.
+fn query_name_is_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase().replace('-', "_");
+    [
+        "key",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pass",
+        "auth",
+        "sig",
+        "signature",
+        "credential",
+    ]
+    .iter()
+    .any(|word| name.split('_').any(|part| part == *word) || name.ends_with(word))
+}
+
+/// True if a query value is an option of the endpoint and not a credential:
+/// a lower-case word, a number, a date or a version, or a boolean.
+fn is_plain_query_value(value: &str) -> bool {
+    let word = value.len() <= 24
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c == '-' || c == '_');
+    let number = value
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | ':' | '_'));
+    word || number || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("false")
+}
+
 /// True if a path segment looks like a token and not a word: at least
 /// [`TOKEN_SEGMENT_LEN`] characters, all of a kind a token is written with,
 /// that mix at least two of lower case, upper case and digits.

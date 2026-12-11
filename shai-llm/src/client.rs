@@ -43,9 +43,9 @@ fn scrubber_knowing(keys: &[&str], addresses: &[&str]) -> std::sync::Arc<SecretS
         for password in super::secrets::url_password_forms(address) {
             scrubber.remember(&password);
         }
-        if super::secrets::address_is_hidden_whole(address) {
-            scrubber.remember(address);
-        }
+        // The address whole when it has to be, and the user name and
+        // secret query values in it.
+        super::secrets::remember_address_in(&scrubber, address);
     }
     std::sync::Arc::new(scrubber)
 }
