@@ -496,20 +496,19 @@ fn every_client_has_its_own_scrubber() {
         second.secret_scrubber()
     ));
 
+    // What one scrubber knows is its own. Scrubbers with a fixed
+    // environment, so that what the process holds plays no part.
+    let first = scrubber_with(&[]);
+    let second = scrubber_with(&[]);
     let value = format!("client-only-{}", "Value0".repeat(3));
-    first.secret_scrubber().remember(&value);
-    let placeholder = first.secret_scrubber().scrub_text(&value);
+    first.remember(&value);
+    let placeholder = first.scrub_text(&value);
     assert!(placeholder.starts_with("__SHAI_SECRET_"), "{placeholder}");
-    // The other client neither scrubs the value nor expands the placeholder.
-    assert_eq!(second.secret_scrubber().scrub_text(&value), value);
+    // The other one neither scrubs the value nor expands the placeholder.
+    assert_eq!(second.scrub_text(&value), value);
     let arguments = format!(r#"{{"command":"echo {placeholder}"}}"#);
-    let given = given_for(first.secret_scrubber(), &value);
-    assert_eq!(
-        second
-            .secret_scrubber()
-            .restore_arguments(&arguments, &given),
-        arguments
-    );
+    let given = given_for(&first, &value);
+    assert_eq!(second.restore_arguments(&arguments, &given), arguments);
 }
 
 #[test]
@@ -1531,14 +1530,6 @@ fn a_shorter_value_where_a_longer_one_is_turned_down_is_still_replaced() {
             assert_eq!(scrubber.scrub_text(text), expected, "{text} {one_by_one}");
         }
     }
-}
-
-/// The arguments of the first tool call of `message`.
-fn arguments_of(message: &ChatMessage) -> String {
-    let ChatMessage::Assistant { tool_calls, .. } = message else {
-        unreachable!()
-    };
-    tool_calls.as_ref().unwrap()[0].function.arguments.clone()
 }
 
 #[test]
