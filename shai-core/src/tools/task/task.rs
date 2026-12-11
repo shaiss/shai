@@ -605,17 +605,17 @@ async fn run_subagent(
             def.name
         ));
     }
+    // A denied tool call ends the subagent's turn, as it does the
+    // parent's, and there is nobody to tell it what to do instead. Text it
+    // wrote next to the denied call is narration, not a report.
+    if denied {
+        return ToolResult::error(format!(
+            "subagent '{}' stopped: a tool call it needed was denied",
+            def.name
+        ));
+    }
     let Some(report) = last_report(&result.trace) else {
-        // A denied tool call ends the subagent's turn, as it does the
-        // parent's, and there is nobody to tell it what to do instead.
-        return ToolResult::error(if denied {
-            format!(
-                "subagent '{}' stopped: a tool call it needed was denied",
-                def.name
-            )
-        } else {
-            format!("subagent '{}' finished without a report", def.name)
-        });
+        return ToolResult::error(format!("subagent '{}' finished without a report", def.name));
     };
 
     let mut metadata = HashMap::new();
@@ -686,15 +686,29 @@ async fn handle_event(
     }
 }
 
-/// Text of the last assistant message that has some.
-fn last_report(trace: &[ChatMessage]) -> Option<String> {
-    trace.iter().rev().find_map(|message| match message {
-        ChatMessage::Assistant {
-            content: Some(ChatMessageContent::Text(text)),
+/// The subagent's final reply: the text of the last assistant message with
+/// some, unless an assistant message after it (or the message itself) still
+/// asks for tool calls, which makes its text narration, not a report.
+pub(crate) fn last_report(trace: &[ChatMessage]) -> Option<String> {
+    for message in trace.iter().rev() {
+        let ChatMessage::Assistant {
+            content,
+            tool_calls,
             ..
-        } if !text.trim().is_empty() => Some(text.trim().to_string()),
-        _ => None,
-    })
+        } = message
+        else {
+            continue;
+        };
+        if tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()) {
+            return None;
+        }
+        if let Some(ChatMessageContent::Text(text)) = content {
+            if !text.trim().is_empty() {
+                return Some(text.trim().to_string());
+            }
+        }
+    }
+    None
 }
 
 /// At most `max` characters of `report`, with a note when cut.

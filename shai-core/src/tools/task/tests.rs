@@ -1094,3 +1094,67 @@ fn a_shared_task_tool_is_refused() {
         .iter()
         .any(|t| t.as_any().downcast_ref::<TaskTool>().is_some()));
 }
+
+#[tokio::test]
+async fn narration_next_to_a_denied_call_is_not_a_report() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let mut narrated = write_call(&target);
+    if let ChatMessage::Assistant { content, .. } = &mut narrated {
+        *content = Some(ChatMessageContent::Text(
+            "I will write the file now.".to_string(),
+        ));
+    }
+    let script = Script::new(vec![narrated, text("should not run")]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("writer", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::new(),
+    );
+    let mut events = parent.agent.watch();
+    let internal = parent.agent.tool_ctx.internal_tx.clone();
+    let answerer = tokio::spawn(async move {
+        loop {
+            if let Ok(AgentEvent::PermissionRequired { request_id, .. }) = events.recv().await {
+                internal
+                    .send(InternalAgentEvent::PermissionResponseReceived {
+                        request_id,
+                        response: PermissionResponse::Deny,
+                    })
+                    .unwrap();
+                return;
+            }
+        }
+    });
+    let result = parent
+        .spawn(serde_json::json!({"agent": "writer", "task": "write"}))
+        .await;
+    answerer.await.unwrap();
+    assert!(!target.exists());
+    assert_eq!(
+        error(&result),
+        "subagent 'writer' stopped: a tool call it needed was denied"
+    );
+}
+
+#[test]
+fn only_a_final_reply_is_a_report() {
+    let narrated = {
+        let mut m = call("read", serde_json::json!({"files": []}));
+        if let ChatMessage::Assistant { content, .. } = &mut m {
+            *content = Some(ChatMessageContent::Text("looking".to_string()));
+        }
+        m
+    };
+    assert_eq!(task::last_report(&[narrated.clone()]), None);
+    assert_eq!(
+        task::last_report(&[narrated, text("the answer")]),
+        Some("the answer".to_string())
+    );
+    assert_eq!(
+        task::last_report(&[text("earlier"), call("read", serde_json::json!({}))]),
+        None
+    );
+}
