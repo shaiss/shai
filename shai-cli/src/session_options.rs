@@ -153,8 +153,12 @@ pub enum StartupRefresh {
     /// so a replacement that is not installed can put it back with
     /// [`SessionOptions::restore_startup_primary`].
     Adopted(Result<ShaiConfig, PrimaryConfigError>),
-    /// The snapshot is kept: there is none recorded, or the file is missing.
+    /// The snapshot is kept: there is none recorded.
     Unchanged,
+    /// The saved config file is not there, so there is nothing saved to
+    /// apply. The snapshot is kept, and the caller keeps the live agent and
+    /// says the settings were not applied instead of rebuilding it.
+    SavedFileMissing,
     /// The saved config was refused, or the file is there and could not be
     /// read, so the snapshot is kept. The caller keeps the live agent and
     /// shows the reason.
@@ -286,8 +290,9 @@ impl SessionOptions {
     /// [`SessionOptions::refresh_startup_primary_from_disk`] with the load
     /// result and the `anonymous_fallback` environment value passed in.
     ///
-    /// A missing file keeps the current snapshot
-    /// ([`StartupRefresh::Unchanged`]). A file that is there and cannot be
+    /// A missing file keeps the current snapshot and is reported as
+    /// [`StartupRefresh::SavedFileMissing`], so the caller does not rebuild
+    /// the live agent and report an update that did not happen. A file that is there and cannot be
     /// read is [`StartupRefresh::Rejected`], so the caller keeps the live
     /// agent instead of rebuilding it and reporting an update. A snapshot
     /// that was `deny` stays `deny`: if the new file does not say `deny`
@@ -299,12 +304,15 @@ impl SessionOptions {
         fresh: Result<ShaiConfig, RoleError>,
         env_setting: Option<&str>,
     ) -> StartupRefresh {
+        if matches!(fresh, Err(RoleError::ConfigMissing)) {
+            return StartupRefresh::SavedFileMissing;
+        }
         let Some(current) = self.startup_primary.as_ref() else {
             return StartupRefresh::Unchanged;
         };
         let mut candidate = match fresh {
             Ok(candidate) => candidate,
-            Err(RoleError::ConfigMissing) => return StartupRefresh::Unchanged,
+            Err(RoleError::ConfigMissing) => return StartupRefresh::SavedFileMissing,
             Err(error) => {
                 return StartupRefresh::Rejected(PrimaryConfigError::from_role_error(error))
             }
@@ -1775,9 +1783,16 @@ mod tests {
         let mut options = snapshot_options(Ok(openai_config(Some("deny"), "old")));
         assert!(matches!(
             options.refresh_startup_primary_from(Err(RoleError::ConfigMissing), None),
-            StartupRefresh::Unchanged
+            StartupRefresh::SavedFileMissing
         ));
         assert_eq!(snapshot_model(&options), "old");
+
+        // With no snapshot recorded, a missing file is still a missing file.
+        let mut none = SessionOptions::default();
+        assert!(matches!(
+            none.refresh_startup_primary_from(Err(RoleError::ConfigMissing), None),
+            StartupRefresh::SavedFileMissing
+        ));
     }
 
     #[test]

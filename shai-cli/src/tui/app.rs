@@ -495,6 +495,14 @@ impl App<'_> {
         let previous_snapshot = match self.session_options.refresh_startup_primary_from_disk() {
             StartupRefresh::Adopted(previous) => Some(previous),
             StartupRefresh::Unchanged => None,
+            StartupRefresh::SavedFileMissing => {
+                self.session_notices.push(
+                    "the saved provider configuration was not applied: the config file \
+                     could not be found, so the current agent was kept"
+                        .to_string(),
+                );
+                return false;
+            }
             StartupRefresh::Rejected(error) => {
                 self.session_notices.push(format!(
                     "the saved provider configuration was not applied: {error}"
@@ -2609,7 +2617,7 @@ pub(crate) mod tests {
         std::fs::remove_file(auth_path(home.path())).unwrap();
         assert!(matches!(
             app.session_options.refresh_startup_primary_from_disk(),
-            StartupRefresh::Unchanged
+            StartupRefresh::SavedFileMissing
         ));
         let (_, model) = primary_provider(app.load_prepared(None).unwrap());
         assert_eq!(model, "gpt-4o", "a missing file keeps the snapshot");
@@ -2651,6 +2659,38 @@ pub(crate) mod tests {
         assert!(
             !notice.contains("this is not json"),
             "the notice does not quote the file: {notice}"
+        );
+        let (_, model) = primary_provider(app.load_prepared(None).unwrap());
+        assert_eq!(model, "gpt-4o", "the snapshot is kept");
+    }
+
+    #[tokio::test]
+    async fn auth_with_a_missing_saved_file_keeps_the_live_agent_and_reports_why() {
+        use shai_core::config::config::ShaiConfig;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let _fb = EnvVarGuard::unset("SHAI_ANONYMOUS_FALLBACK");
+
+        let auth = openai_auth("deny");
+        let home = auth_home(&auth);
+        let _home = ConfigHomeGuard::set(home.path());
+        let cfg: ShaiConfig = serde_json::from_str(&auth).unwrap();
+        let mut app = app_with_snapshot(&cfg);
+        attach_live_agent(&mut app);
+
+        std::fs::remove_file(auth_path(home.path())).unwrap();
+        let replaced = app.replace_agent_after_auth(None).await;
+        assert!(!replaced, "a missing saved file must not replace the agent");
+        let notice = app.session_notices.last().cloned().unwrap_or_default();
+        assert!(
+            notice.contains("was not applied") && notice.contains("could not be found"),
+            "the user is told why, got {notice:?}"
+        );
+        assert!(
+            app.session_notices
+                .iter()
+                .all(|n| !n.contains("Provider configuration updated")),
+            "no update is reported"
         );
         let (_, model) = primary_provider(app.load_prepared(None).unwrap());
         assert_eq!(model, "gpt-4o", "the snapshot is kept");

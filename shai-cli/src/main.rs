@@ -625,12 +625,13 @@ fn report_starter_save(saved: Result<(), Box<dyn std::error::Error>>, out: &mut 
 }
 
 /// What to tell the user when the downloaded starter could not be written:
-/// it is still used for this run, but is not there for the next one.
+/// it is still used for this run. A failed save can leave a partly written or
+/// unreadable file behind, so this does not say what the next run will do.
 fn starter_save_warning(saved: Result<(), Box<dyn std::error::Error>>) -> Option<String> {
     saved.err().map(|error| {
         format!(
             "Warning: the starter config could not be saved ({error}). It is used for this run \
-             only, and the next run will set it up again."
+             only. Check the config file before the next run; run `shai auth` if it needs to be set up again."
         )
     })
 }
@@ -1192,9 +1193,20 @@ async fn handle_serve(
         None => Err(&missing),
     };
     if let Some(ref agent_name) = agent {
-        if let Err(error) = AgentConfig::load_with_primary_result(agent_name, Some(startup)) {
-            eprintln!("error: {}", error);
-            std::process::exit(2);
+        match AgentConfig::load_with_primary_result(agent_name, Some(startup)) {
+            Ok(agent_config) => {
+                // The builder runs the same check when a session starts; do it
+                // here too so a conflicting provider entry is reported before
+                // the port is bound.
+                if let Err(error) = agent_config.check_provider_env() {
+                    eprintln!("error: {}", error);
+                    std::process::exit(2);
+                }
+            }
+            Err(error) => {
+                eprintln!("error: {}", error);
+                std::process::exit(2);
+            }
         }
     }
 
@@ -1332,6 +1344,11 @@ mod cli_tests {
         assert!(warning.contains("could not be saved"), "{warning}");
         assert!(warning.contains("permission denied"), "{warning}");
         assert!(warning.contains("this run only"), "{warning}");
+        assert!(
+            !warning.contains("next run will"),
+            "a failed save must not promise what the next run does: {warning}"
+        );
+        assert!(warning.contains("shai auth"), "{warning}");
         assert!(warning.ends_with('\n'), "{warning:?}");
     }
 

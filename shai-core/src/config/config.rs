@@ -673,8 +673,13 @@ impl ShaiConfig {
     pub async fn get_llm_from_config(
         &self,
     ) -> Result<(LlmClient, String), Box<dyn std::error::Error>> {
+        // Build the client first: a rejected entry must leave the process
+        // environment as it was. `llm_from_config` resolves against the user
+        // environment with the live exports undone, so the order does not
+        // change what the client sees.
+        let built = self.llm_from_config().await?;
         self.set_env_vars();
-        self.llm_from_config().await
+        Ok(built)
     }
 
     /// Build the LLM client and configured model without writing provider
@@ -978,6 +983,46 @@ mod tests {
             std::env::var_os(KEY).is_none(),
             "llm_from_config must not write provider variables"
         );
+    }
+
+    #[tokio::test]
+    async fn get_llm_from_config_leaves_env_alone_when_the_client_is_rejected() {
+        let _guard = ENV_TEST_LOCK.lock().await;
+        const KEY: &str = "SHAI_TEST_REJECTED_ENTRY_ENV";
+        std::env::remove_var(KEY);
+        let before_model = std::env::var_os("SHAI_MODEL");
+        let before_provider = std::env::var_os("SHAI_PROVIDER");
+        let config = config_with_model(
+            "not-a-real-provider",
+            &[(KEY, "must-not-be-exported")],
+            "rejected-model",
+        );
+        config
+            .get_llm_from_config()
+            .await
+            .expect_err("an unknown provider must fail to build");
+        assert!(std::env::var_os(KEY).is_none(), "entry variable exported");
+        assert_eq!(std::env::var_os("SHAI_MODEL"), before_model);
+        assert_eq!(std::env::var_os("SHAI_PROVIDER"), before_provider);
+    }
+
+    #[tokio::test]
+    async fn get_llm_from_config_exports_the_entry_once_the_client_is_built() {
+        let _guard = ENV_TEST_LOCK.lock().await;
+        const KEY: &str = "SHAI_TEST_ACCEPTED_ENTRY_ENV";
+        std::env::remove_var(KEY);
+        let config =
+            config_with_model("ollama", &[(KEY, "exported-after-build")], "accepted-model");
+        let (_llm, model) = config
+            .get_llm_from_config()
+            .await
+            .expect("an ollama entry builds");
+        assert_eq!(model, "accepted-model");
+        assert_eq!(std::env::var(KEY).as_deref(), Ok("exported-after-build"));
+        assert_eq!(std::env::var("SHAI_MODEL").as_deref(), Ok("accepted-model"));
+        assert_eq!(std::env::var("SHAI_PROVIDER").as_deref(), Ok("ollama"));
+        undo_set_env_vars();
+        assert!(std::env::var_os(KEY).is_none());
     }
 
     #[test]

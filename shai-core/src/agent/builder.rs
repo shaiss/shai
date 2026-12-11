@@ -336,12 +336,7 @@ impl AgentBuilder {
         // Same resolution as a primary replacement: original user env, then
         // this agent's env_vars, and the model from the agent file. Do not
         // use create_provider, which would inherit a live primary's export.
-        crate::config::config::check_env_spellings(&config.llm_provider.env_vars).map_err(|e| {
-            AgentError::LlmError(format!(
-                "Failed to create {} client: {e}",
-                config.llm_provider.provider
-            ))
-        })?;
+        config.check_provider_env().map_err(AgentError::LlmError)?;
         let resolved_env = ShaiConfig::env_vars_for_llm(&config.llm_provider.env_vars);
         let llm_client =
             LlmClient::create_provider_from_map(&config.llm_provider.provider, &resolved_env)
@@ -721,14 +716,24 @@ mod tests {
         .expect("named openai agent should deserialize")
     }
 
+    /// Build with an explicit `prompt` policy snapshot, so a credential test
+    /// does not depend on the developer's `SHAI_ANONYMOUS_FALLBACK` or the
+    /// policy in their auth file. Hold `ENV_TEST_LOCK` and an
+    /// `AnonymousFallbackEnvGuard` for the call.
+    async fn from_config_under_prompt(config: AgentConfig) -> Result<AgentBuilder, AgentError> {
+        let prompt = ShaiConfig::default();
+        AgentBuilder::from_config_with_primary_result(config, Some(Ok(&prompt))).await
+    }
+
     #[tokio::test]
     async fn a_named_agent_uses_the_user_environment_on_first_start() {
         let _guard = ENV_TEST_LOCK.lock().await;
+        let _policy = crate::config::test_env::AnonymousFallbackEnvGuard::cleared();
         const KEY: &str = "OPENAI_API_KEY";
         let previous = std::env::var(KEY).ok();
         std::env::set_var(KEY, "user-key");
 
-        let result = AgentBuilder::from_config(named_openai(serde_json::json!({}))).await;
+        let result = from_config_under_prompt(named_openai(serde_json::json!({}))).await;
 
         match previous {
             Some(value) => std::env::set_var(KEY, value),
@@ -741,6 +746,7 @@ mod tests {
     #[tokio::test]
     async fn a_named_replacement_does_not_inherit_a_live_provider_key() {
         let _guard = ENV_TEST_LOCK.lock().await;
+        let _policy = crate::config::test_env::AnonymousFallbackEnvGuard::cleared();
         const KEY: &str = "OPENAI_API_KEY";
         let previous = std::env::var(KEY).ok();
         std::env::remove_var(KEY);
@@ -748,7 +754,7 @@ mod tests {
 
         let live = openai_primary("live-key");
         live.set_env_vars();
-        let inherited = AgentBuilder::from_config(named_openai(serde_json::json!({}))).await;
+        let inherited = from_config_under_prompt(named_openai(serde_json::json!({}))).await;
         ShaiConfig::restore_applied_env(&snapshot);
 
         assert!(
@@ -758,7 +764,7 @@ mod tests {
 
         std::env::set_var(KEY, "user-key");
         live.set_env_vars();
-        let kept = AgentBuilder::from_config(named_openai(serde_json::json!({}))).await;
+        let kept = from_config_under_prompt(named_openai(serde_json::json!({}))).await;
         ShaiConfig::restore_applied_env(&snapshot);
 
         match previous {
@@ -982,12 +988,13 @@ mod tests {
     #[tokio::test]
     async fn a_named_agents_environment_key_is_collected_for_redaction() {
         let _guard = ENV_TEST_LOCK.lock().await;
+        let _policy = crate::config::test_env::AnonymousFallbackEnvGuard::cleared();
         const KEY: &str = "OPENAI_API_KEY";
         const VALUE: &str = "user-env-key-for-advisor-redaction";
         let previous = std::env::var(KEY).ok();
         std::env::set_var(KEY, VALUE);
 
-        let result = AgentBuilder::from_config(named_openai(serde_json::json!({}))).await;
+        let result = from_config_under_prompt(named_openai(serde_json::json!({}))).await;
 
         match previous {
             Some(value) => std::env::set_var(KEY, value),

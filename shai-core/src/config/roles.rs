@@ -750,9 +750,14 @@ pub enum PrimaryConfigError {
     #[error("the config file {path} could not be loaded ({reason})")]
     Invalid { path: String, reason: String },
 
+    /// The `anonymous_fallback` setting (file or environment) is not a value
+    /// that is recognised. It refuses every provider, keyed or not, wherever
+    /// the recorded result is passed on.
+    #[error("{0}")]
+    InvalidPolicy(String),
+
     /// The file or setting refused startup (for example `anonymous_fallback: deny`
-    /// with anonymous OVH, an invalid `anonymous_fallback` value, or a broken
-    /// `roles` section).
+    /// with anonymous OVH or a broken `roles` section).
     #[error("{0}")]
     Other(String),
 }
@@ -844,7 +849,12 @@ impl ShaiConfig {
             .and_then(|config| config.anonymous_fallback.as_deref());
         let mut resolution = resolve_anonymous_fallback(config_setting, env_setting.as_deref());
         if let Some(message) = resolution.invalid {
-            return Err(PrimaryConfigError::Other(message));
+            return Err(PrimaryConfigError::InvalidPolicy(message));
+        }
+        // A recorded invalid setting stays a refusal whichever provider the
+        // agent uses, even when nothing in the environment is invalid now.
+        if let Err(err @ PrimaryConfigError::InvalidPolicy(_)) = primary {
+            return Err(err.clone());
         }
         // `Missing` is only ever produced by a `deny` decision (see
         // `primary_from_with_env`). Keep that decision even if the
@@ -907,7 +917,7 @@ impl ShaiConfig {
                 let resolution =
                     resolve_anonymous_fallback(config.anonymous_fallback.as_deref(), env_setting);
                 if let Some(message) = resolution.invalid {
-                    return Err(PrimaryConfigError::Other(message));
+                    return Err(PrimaryConfigError::InvalidPolicy(message));
                 }
                 if resolution.mode == AnonymousFallbackMode::Deny
                     && config.selected_is_anonymous_ovh()
@@ -921,7 +931,7 @@ impl ShaiConfig {
             Err(RoleError::ConfigMissing) => {
                 let resolution = resolve_anonymous_fallback(None, env_setting);
                 if let Some(message) = resolution.invalid {
-                    return Err(PrimaryConfigError::Other(message));
+                    return Err(PrimaryConfigError::InvalidPolicy(message));
                 }
                 match resolution.mode {
                     AnonymousFallbackMode::Deny => Err(PrimaryConfigError::Missing),
@@ -1451,7 +1461,10 @@ mod tests {
             Some("allow"),
         )
         .unwrap_err();
-        assert!(matches!(err, PrimaryConfigError::Other(_)), "{err:?}");
+        assert!(
+            matches!(err, PrimaryConfigError::InvalidPolicy(_)),
+            "{err:?}"
+        );
         assert!(err.to_string().contains(r#"expected "prompt" or "deny""#));
 
         std::fs::write(
@@ -2790,5 +2803,45 @@ mod tests {
             keyed_result.is_ok(),
             "an agent with its own key still loads: {keyed_result:?}"
         );
+    }
+
+    #[test]
+    fn a_recorded_invalid_policy_refuses_every_provider_with_the_env_unset() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let previous = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+
+        let config = ShaiConfig {
+            anonymous_fallback: Some("bogus".to_string()),
+            ..ShaiConfig::default()
+        };
+        let recorded = ShaiConfig::primary_from_with_env(Ok(config), None).unwrap_err();
+        assert!(
+            matches!(recorded, PrimaryConfigError::InvalidPolicy(_)),
+            "{recorded:?}"
+        );
+
+        let keyed = std::collections::HashMap::from([(
+            "OPENAI_API_KEY".to_string(),
+            "sk-test-FAKE-0000".to_string(),
+        )]);
+        let keyless = std::collections::HashMap::from([(
+            "OLLAMA_BASE_URL".to_string(),
+            "http://127.0.0.1:9/v1".to_string(),
+        )]);
+        let keyed_result =
+            ShaiConfig::enforce_provider_anonymous_fallback("openai", &keyed, Err(&recorded));
+        let keyless_result =
+            ShaiConfig::enforce_provider_anonymous_fallback("ollama", &keyless, Err(&recorded));
+        let inherits =
+            ShaiConfig::enforce_fallback_situation(FallbackSituation::Configured, Err(&recorded));
+
+        match previous {
+            Some(value) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", value),
+            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+        }
+        assert_eq!(keyed_result.as_ref(), Err(&recorded), "keyed agent");
+        assert_eq!(keyless_result.as_ref(), Err(&recorded), "keyless agent");
+        assert_eq!(inherits.as_ref(), Err(&recorded), "configured situation");
     }
 }

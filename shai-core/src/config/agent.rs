@@ -898,22 +898,30 @@ impl AgentConfig {
                 .unwrap_or(false)
     }
 
-    /// Delete an agent config
+    /// Delete an agent config: the same file that loading selects, so an
+    /// entry that cannot be read (a link to nothing, say) is the one removed
+    /// and a valid legacy file beside it is left alone.
     pub fn delete(agent_name: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let config_path = Self::agent_config_path(agent_name)?;
-        let legacy_path = Self::legacy_agent_config_path(agent_name)?;
-
-        if config_path.exists() {
-            std::fs::remove_file(config_path)?;
-            return Ok(());
+        match Self::agent_file_path(agent_name)? {
+            Some(path) => {
+                std::fs::remove_file(path)?;
+                Ok(())
+            }
+            None => Err(format!("Agent config '{}' does not exist", agent_name).into()),
         }
+    }
 
-        if legacy_path.exists() {
-            std::fs::remove_file(legacy_path)?;
-            return Ok(());
-        }
-
-        Err(format!("Agent config '{}' does not exist", agent_name).into())
+    /// Whether this agent's own `llm_provider.env_vars` can build a client:
+    /// the same spelling check [`crate::agent::builder::AgentBuilder`] runs
+    /// when it starts the agent, so a front end can report the problem
+    /// before it opens a port.
+    pub fn check_provider_env(&self) -> Result<(), String> {
+        crate::config::config::check_env_spellings(&self.llm_provider.env_vars).map_err(|e| {
+            format!(
+                "Failed to create {} client: {e}",
+                self.llm_provider.provider
+            )
+        })
     }
 
     /// Check if a builtin tool is enabled
@@ -1200,6 +1208,72 @@ mod broken_config_fallback_tests {
         // With no modern entry at all, the legacy file is used.
         std::fs::remove_file(agents.join("reviewer.config.json")).unwrap();
         assert!(AgentConfig::load_with_primary("reviewer", Some(&ShaiConfig::default())).is_ok());
+    }
+
+    #[test]
+    fn check_provider_env_accepts_distinct_names_and_reports_the_provider() {
+        let config: AgentConfig = serde_json::from_value(serde_json::json!({
+            "name": "reviewer",
+            "description": "x",
+            "llm_provider": {
+                "provider": "openai",
+                "env_vars": {"OPENAI_API_KEY": "sk-test-FAKE-0000", "OTHER_NAME": "a"},
+                "model": "gpt-4o",
+                "tool_method": "FunctionCall"
+            }
+        }))
+        .unwrap();
+        assert_eq!(config.check_provider_env(), Ok(()));
+
+        // Names that differ only by case are one variable on Windows.
+        #[cfg(windows)]
+        {
+            let mut conflicting = config.clone();
+            conflicting
+                .llm_provider
+                .env_vars
+                .insert("other_name".to_string(), "b".to_string());
+            let message = conflicting.check_provider_env().unwrap_err();
+            assert!(
+                message.starts_with("Failed to create openai client"),
+                "{message}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_removes_the_file_that_loading_selects() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (dir, agents) = agents_home();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let legacy = agents.join("reviewer.config");
+        let modern = agents.join("reviewer.config.json");
+        std::fs::write(&legacy, "{}").unwrap();
+
+        // A dangling modern entry is the one loading selects, so it is the
+        // one deleted; the legacy file stays.
+        std::os::unix::fs::symlink(agents.join("nowhere.json"), &modern).unwrap();
+        AgentConfig::delete("reviewer").unwrap();
+        assert!(std::fs::symlink_metadata(&modern).is_err());
+        assert!(legacy.exists());
+
+        // With no modern entry, the legacy file is deleted.
+        AgentConfig::delete("reviewer").unwrap();
+        assert!(!legacy.exists());
+
+        // A readable modern file wins over a legacy one.
+        std::fs::write(&legacy, "{}").unwrap();
+        std::fs::write(&modern, "{}").unwrap();
+        AgentConfig::delete("reviewer").unwrap();
+        assert!(!modern.exists());
+        assert!(legacy.exists());
+
+        AgentConfig::delete("reviewer").unwrap();
+        let error = AgentConfig::delete("reviewer").expect_err("nothing left to delete");
+        assert!(error.to_string().contains("does not exist"), "{error}");
     }
 
     #[test]

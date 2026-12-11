@@ -49,6 +49,29 @@ pub(crate) mod test_env {
         }
     }
 
+    /// Clears `SHAI_ANONYMOUS_FALLBACK` and restores the previous value when
+    /// dropped, including when a test panics. Hold it under `ENV_TEST_LOCK`.
+    pub struct AnonymousFallbackEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl AnonymousFallbackEnvGuard {
+        pub fn cleared() -> Self {
+            let previous = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+            std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+            Self { previous }
+        }
+    }
+
+    impl Drop for AnonymousFallbackEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", value),
+                None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
+            }
+        }
+    }
+
     /// Restores the previous `HOME` when dropped, including when a test panics.
     pub struct HomeGuard {
         previous: Option<std::ffi::OsString>,
