@@ -1639,3 +1639,38 @@ fn malformed_arguments_are_still_scrubbed_as_text() {
     scrubber.scrub_request(&mut sent);
     assert_eq!(sent_arguments(&sent), r#"{"command":"echo __SHAI_SECRET_1__""#);
 }
+
+#[test]
+fn a_placeholder_written_only_in_reasoning_or_a_refusal_is_not_restored() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    // An earlier assistant turn whose reasoning and refusal hold the key:
+    // some providers do not send those fields back.
+    let history = answer_with(None, Some(format!("thinking about {key}")), None)
+        .choices
+        .remove(0)
+        .message;
+    let mut history = history;
+    if let ChatMessage::Assistant { refusal, .. } = &mut history {
+        *refusal = Some(format!("will not print {key}"));
+    }
+    let mut sent = request(vec![history]);
+    let given = scrubber.scrub_request(&mut sent);
+    // The text is scrubbed all the same.
+    assert!(!body_of(&sent).contains(&key), "{}", body_of(&sent));
+    assert!(given.is_empty(), "{given:?}");
+    let arguments = r#"{"command":"echo __SHAI_SECRET_1__"}"#;
+    assert_eq!(scrubber.restore_arguments(arguments, &given), arguments);
+
+    // The same key in a message that is sent back keeps it eligible.
+    let mut sent = request(vec![
+        answer_with(None, Some(format!("thinking about {key}")), None)
+            .choices
+            .remove(0)
+            .message,
+        tool_result(&format!("key {key}")),
+    ]);
+    let given = scrubber.scrub_request(&mut sent);
+    assert!(given.contains("__SHAI_SECRET_1__"));
+    assert!(scrubber.restore_arguments(arguments, &given).contains(&key));
+}

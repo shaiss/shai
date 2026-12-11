@@ -1555,12 +1555,17 @@ fn scrub_message(state: &mut State, message: &mut ChatMessage) {
             if let Some(content) = content {
                 map_content(content, &mut scrub);
             }
+            // The reasoning and the refusal are scrubbed, but a placeholder
+            // written only there is not one a tool call of the answer may
+            // have put back: they are not sent back as arguments.
+            let written = state.written.clone();
             for text in [reasoning, reasoning_content, refusal]
                 .into_iter()
                 .flatten()
             {
-                *text = scrub(text);
+                *text = state.scrub(text);
             }
+            state.written = written;
             for call in tool_calls.iter_mut().flatten() {
                 call.function.arguments = state.scrub_arguments(&call.function.arguments);
             }
