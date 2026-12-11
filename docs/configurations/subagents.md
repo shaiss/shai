@@ -92,7 +92,7 @@ A subagent never has more permissions than the agent that started it:
 - It starts with a copy of the main agent's permission state at the time of the call: auto-approve (sudo) mode, plan mode, and whether anyone can answer prompts.
 - When the main agent is interactive, a subagent tool call that needs approval is shown as a normal permission prompt, labelled `subagent '<name>'`, and the answer goes back to the subagent.
 - In headless mode or over HTTP, a subagent is non-interactive too: tools that need approval are refused unless `--yes` was given.
-- Its tools are the ones its file asks for that the main agent also has, using the same tool instances (and so the same limits, such as the bash timeouts). MCP tools are not given to subagents.
+- Its tools are the ones its file asks for that the main agent also has, using the same tool instances (and so the same limits, such as the bash timeouts), except `read`, `edit` and `write`, which are its own (see below). MCP tools are not given to subagents.
 - It cannot change its own permissions.
 
 Changes to the main agent's permissions after a subagent started (for example "allow always", which turns auto-approve on) apply to later subagents, not to one that is already running.
@@ -101,7 +101,7 @@ Changes to the main agent's permissions after a subagent started (for example "a
 
 Subagents run in the same process and the same directory as the main agent. Several subagents running at once can read the same files safely, but **must not edit the same files**: nothing isolates their changes from each other. The `task` tool description tells the model this, but keep it in mind when you ask for parallel work.
 
-Each subagent has its own conversation, todo list, tool-call budget (`compaction.max_tool_calls_per_turn` of the main agent) and tool result cache.
+Each subagent has its own conversation, todo list, tool-call budget (`compaction.max_tool_calls_per_turn` of the main agent) and tool result cache. It also has its own `read`, `edit` and `write` tools and file operation log: it must read a file itself before it can edit it (a file the main agent read does not count), and its edits are verified in its own loop, never mixed with the main agent's or another subagent's. The other tools are the main agent's own instances, with the same limits.
 
 ## Cancelling
 

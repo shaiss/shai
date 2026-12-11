@@ -11,9 +11,11 @@
 //! Security invariants:
 //! * permissions are a snapshot of the parent's [`ClaimManager`] taken at
 //!   spawn time; the subagent holds no controller and cannot change them;
-//! * the subagent's tools are a subset of the parent's built-in tools (the
-//!   same instances, so the same limits), never `task` itself and never MCP
-//!   tools;
+//! * the subagent's tools are a subset of the parent's built-in tools,
+//!   never `task` itself and never MCP tools; `read`, `edit` and `write`
+//!   are its own instances over its own operation log, so it must read a
+//!   file itself before editing it and never drains the parent's pending
+//!   edits; the other tools are the parent's instances, with the same limits;
 //! * a prompt for a tool that needs approval goes to whoever answers the
 //!   parent's prompts, under the same request id, and nowhere else; when the
 //!   parent has no one to ask, the subagent is non-interactive too.
@@ -46,8 +48,9 @@ pub const TASK_TOOL_NAME: &str = "task";
 pub const MAX_REPORT_CHARS: usize = 12_000;
 
 /// Tools that hold per-agent state and are created fresh for a subagent
-/// rather than shared with the parent.
-const PER_AGENT_TOOLS: &[&str] = &["todo_read", "todo_write"];
+/// rather than shared with the parent. The file tools hold the operation
+/// log (files read, edits waiting for verification).
+const PER_AGENT_TOOLS: &[&str] = &["todo_read", "todo_write", "read", "edit", "write"];
 
 /// Built-in tools a subagent may be given: every built-in except `task`.
 pub fn subagent_tool_names() -> Vec<&'static str> {
@@ -81,7 +84,6 @@ pub(crate) struct ParentLink {
     working_dir: Option<String>,
     compaction_config: CompactionConfig,
     verification_config: VerificationConfig,
-    fs_operation_log: Arc<FsOperationLog>,
     brain: Arc<RwLock<Box<dyn Brain>>>,
     /// The parent's built-in tools, minus every `task` tool.
     pub(crate) builtin_tools: Vec<Arc<dyn AnyTool>>,
@@ -176,7 +178,6 @@ impl AgentCore {
             working_dir: self.tool_ctx.working_dir.clone(),
             compaction_config: self.tool_ctx.compaction_config.clone(),
             verification_config: self.tool_ctx.verification_config.clone(),
-            fs_operation_log: self.tool_ctx.fs_operation_log.clone(),
             brain: self.brain.clone(),
             builtin_tools,
             method: self.method,
@@ -357,8 +358,9 @@ pub(crate) fn subagent_prompt_template(def: &SubagentDefinition) -> String {
     )
 }
 
-/// A subagent's tools: new instances of the per-agent ones, and the
-/// parent's own instances of the others.
+/// A subagent's tools: new instances of the per-agent ones (over the
+/// subagent's own operation log), and the parent's own instances of the
+/// others.
 pub(crate) struct SubagentToolset {
     pub(crate) fresh: Vec<Box<dyn AnyTool>>,
     pub(crate) shared: Vec<Arc<dyn AnyTool>>,
@@ -370,6 +372,7 @@ pub(crate) fn subagent_tools(
     def: &SubagentDefinition,
     link: &ParentLink,
     todo_storage: &Arc<TodoStorage>,
+    fs_log: &Arc<FsOperationLog>,
 ) -> SubagentToolset {
     let wanted: Vec<&str> = match &def.tools {
         Some(tools) => tools.iter().map(String::as_str).collect(),
@@ -394,7 +397,7 @@ pub(crate) fn subagent_tools(
         if PER_AGENT_TOOLS.contains(&name) {
             if let Some(tool) = create_tool(
                 name,
-                link.fs_operation_log.clone(),
+                fs_log.clone(),
                 todo_storage.clone(),
                 &link.compaction_config.find_exclude_patterns,
                 &Default::default(),
@@ -459,7 +462,10 @@ async fn run_subagent(
     let forward_prompts = !claims.is_non_interactive() && !claims.is_sudo();
 
     let todo_storage = Arc::new(TodoStorage::new());
-    let toolset = subagent_tools(def, link, &todo_storage);
+    // The subagent's own log: its edits are verified in its own loop, and
+    // it cannot drain the parent's pending edits or use the parent's reads.
+    let child_log = Arc::new(FsOperationLog::new());
+    let toolset = subagent_tools(def, link, &todo_storage, &child_log);
 
     let brain = CoderBrain::with_custom_prompt(
         chosen.llm.clone(),
@@ -482,7 +488,7 @@ async fn run_subagent(
         .set_todo_storage(todo_storage);
     builder.compaction_config = link.compaction_config.clone();
     builder.verification_config = link.verification_config.clone();
-    builder.fs_operation_log = link.fs_operation_log.clone();
+    builder.fs_operation_log = child_log;
     if let Some(dir) = &link.working_dir {
         builder = builder.working_dir(dir.clone());
     }

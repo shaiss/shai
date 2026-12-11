@@ -212,27 +212,81 @@ async fn tools_are_the_agents_list_within_the_parents_tools() {
 }
 
 #[tokio::test]
-async fn shares_the_parents_tool_instances() {
+async fn shares_the_parents_tool_instances_except_the_file_tools() {
     let script = Script::new(vec![]);
-    let parent = Parent::new(
-        &script,
-        vec![],
-        no_models(),
-        &["read", "bash"],
-        ClaimManager::new(),
-    );
+    let all = ["read", "bash", "edit", "write", "find", "ls", "fetch"];
+    let parent = Parent::new(&script, vec![], no_models(), &all, ClaimManager::new());
     parent.agent.attach_task_tools();
     let link = parent.task_tool().link().unwrap();
     let names: Vec<String> = link.builtin_tools.iter().map(|t| t.name()).collect();
-    assert_eq!(names, vec!["read", "bash"]);
-    let parent_bash = parent
-        .agent
-        .tool_ctx
-        .available_tools
-        .iter()
-        .find(|t| t.name() == "bash")
-        .unwrap();
-    assert!(Arc::ptr_eq(parent_bash, &link.builtin_tools[1]));
+    assert_eq!(names, all);
+    let toolset = task::subagent_tools(
+        &def("d", "", "x"),
+        &link,
+        &Arc::new(TodoStorage::new()),
+        &Arc::new(FsOperationLog::new()),
+    );
+    let mut fresh: Vec<String> = toolset.fresh.iter().map(|t| t.name()).collect();
+    fresh.sort();
+    assert_eq!(fresh, vec!["edit", "read", "write"]);
+    for tool in &toolset.shared {
+        let parents = parent
+            .agent
+            .tool_ctx
+            .available_tools
+            .iter()
+            .find(|t| t.name() == tool.name())
+            .unwrap();
+        assert!(Arc::ptr_eq(parents, tool), "{} is not shared", tool.name());
+    }
+    let mut shared: Vec<String> = toolset.shared.iter().map(|t| t.name()).collect();
+    shared.sort();
+    assert_eq!(shared, vec!["bash", "fetch", "find", "ls"]);
+}
+
+#[tokio::test]
+async fn the_subagent_has_its_own_operation_log() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "alpha\n").unwrap();
+    let path = file.to_str().unwrap().to_string();
+    let script = Script::new(vec![
+        call(
+            "edit",
+            serde_json::json!({"files": [{"path": path, "edits": [{"old_string": "alpha", "new_string": "beta"}]}]}),
+        ),
+        text("done"),
+    ]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read", "edit"],
+        ClaimManager::with_sudo(),
+    );
+    // The parent read the file and has an edit waiting for verification.
+    let parent_log = parent.agent.tool_ctx.fs_operation_log.clone();
+    parent_log
+        .log_operation(crate::tools::FsOperationType::Read, path.clone())
+        .await;
+    parent_log
+        .log_operation(crate::tools::FsOperationType::Edit, path.clone())
+        .await;
+    let before = parent_log.get_all_operations().await.len();
+
+    let out = output(
+        &parent
+            .spawn(serde_json::json!({"task": "edit a.txt"}))
+            .await,
+    );
+    assert!(out.ends_with("done"), "{out}");
+    // The parent's read does not count for the subagent.
+    let results = tool_messages(&script.served()[1]);
+    assert!(results[0].contains("must be read first"), "{results:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha\n");
+    // The subagent neither logged into nor drained the parent's log.
+    assert_eq!(parent_log.get_all_operations().await.len(), before);
+    assert_eq!(parent_log.drain_edited_files().await, vec![path]);
 }
 
 #[tokio::test]
@@ -889,7 +943,12 @@ async fn without_an_event_channel_notices_go_in_front_of_the_first_result() {
 
 /// Tool names a subagent gets from `subagent_tools`, in order.
 fn toolset_names(def: &SubagentDefinition, link: &task::ParentLink) -> Vec<String> {
-    let toolset = task::subagent_tools(def, link, &Arc::new(TodoStorage::new()));
+    let toolset = task::subagent_tools(
+        def,
+        link,
+        &Arc::new(TodoStorage::new()),
+        &Arc::new(FsOperationLog::new()),
+    );
     toolset
         .fresh
         .iter()
@@ -944,6 +1003,7 @@ async fn a_repeated_tool_is_given_once() {
         &def("dup", "tools: [read, read]\n", "x"),
         &link,
         &Arc::new(TodoStorage::new()),
+        &Arc::new(FsOperationLog::new()),
     );
     let tools: crate::tools::types::AnyToolBox = toolset
         .fresh
