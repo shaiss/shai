@@ -400,6 +400,11 @@ impl ShaiConfig {
                 if name == "MCP_ACCESS_TOKEN" {
                     shai_llm::secrets::remember(&value);
                 }
+                // The password of a server address is a secret; the rest of
+                // the address is not.
+                for password in shai_llm::secrets::url_password_forms(&value) {
+                    shai_llm::secrets::remember(&password);
+                }
             }
         }
     }
@@ -1538,6 +1543,25 @@ mod tests {
             shai_llm::secrets::enabled(),
             "a rolled-back config must not leave scrubbing off"
         );
+    }
+
+    #[test]
+    fn the_password_of_a_configured_mcp_address_is_kept_out_of_requests() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let password = format!("mcp{}", "Pass4word".repeat(2));
+        let mut config = config_with("openai", &[("OPENAI_API_KEY", "k")]);
+        config.mcp_configs.insert(
+            "remote".to_string(),
+            crate::tools::mcp::McpConfig::Sse {
+                url: format!("https://bot:{password}@mcp.example.test/sse"),
+            },
+        );
+        config.apply_secret_scrubbing();
+        let scrubbed = shai_llm::secrets::SecretScrubber::with_environment(vec![])
+            .scrub_text(&format!("connect with {password} to mcp.example.test"));
+        assert!(!scrubbed.contains(&password), "{scrubbed}");
+        assert!(scrubbed.contains("mcp.example.test"), "{scrubbed}");
     }
 
     #[test]
