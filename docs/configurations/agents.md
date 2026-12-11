@@ -30,7 +30,7 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
       "OVH_API_KEY": "your-api-key"
     },
     "model": "qwen3-32b-instruct",
-    "tool_method": "function_call"
+    "tool_method": "FunctionCall"
   },
   "tools": {
     "builtin": ["read", "write", "bash"],
@@ -78,7 +78,9 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
 | `provider` | string | Provider identifier |
 | `env_vars` | object&lt;string, string&gt; | Environment variables for the provider |
 | `model` | string | Model identifier |
-| `tool_method` | string | Tool call method |
+| `tool_method` | string | Tool call method (`"Auto"`, `"FunctionCall"`, `"FunctionCallRequired"`, `"StructuredOutput"`, `"Parsing"` — accepted by the parser but not implemented yet; tool calls fail) |
+
+**Note:** The configured `tool_method` is currently ignored when an agent starts; the runtime defaults to `"FunctionCall"`. You can switch the active method in the TUI with `/tc auto`, `/tc fc`, `/tc fc2`, or `/tc so`.
 
 ### AgentTools
 
