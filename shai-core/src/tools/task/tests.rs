@@ -1148,7 +1148,7 @@ fn only_a_final_reply_is_a_report() {
         }
         m
     };
-    assert_eq!(task::last_report(&[narrated.clone()]), None);
+    assert_eq!(task::last_report(std::slice::from_ref(&narrated)), None);
     assert_eq!(
         task::last_report(&[narrated, text("the answer")]),
         Some("the answer".to_string())
