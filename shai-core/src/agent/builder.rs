@@ -352,20 +352,34 @@ impl AgentBuilder {
         let todo_storage = Arc::new(TodoStorage::new());
 
         // Add builtin tools based on config
-        let builtin_tools_to_add = if config.tools.builtin.contains(&"*".to_string()) {
-            TOOL_NAMES.to_vec()
-        } else {
-            // Add only specified tools
-            config.tools.builtin.iter().map(|s| s.as_str()).collect()
-        };
+        let mut builtin_tools_to_add: Vec<&str> =
+            if config.tools.builtin.contains(&"*".to_string()) {
+                TOOL_NAMES.to_vec()
+            } else {
+                // Add only specified tools
+                config.tools.builtin.iter().map(|s| s.as_str()).collect()
+            };
+        let mut excluded: Vec<&str> = config
+            .tools
+            .builtin_excluded
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        // `task` brings `task_wait` and `task_cancel` along, in the list and
+        // in the exclusions: background subagents need them.
+        for list in [&mut builtin_tools_to_add, &mut excluded] {
+            if list.contains(&crate::tools::task::TASK_TOOL_NAME) {
+                for companion in &crate::tools::task::TASK_TOOL_FAMILY[1..] {
+                    if !list.contains(companion) {
+                        list.push(companion);
+                    }
+                }
+            }
+        }
 
         for tool_name in builtin_tools_to_add {
             // Skip if tool is in builtin excluded list
-            if config
-                .tools
-                .builtin_excluded
-                .contains(&tool_name.to_string())
-            {
+            if excluded.contains(&tool_name) {
                 continue;
             }
 
@@ -376,7 +390,12 @@ impl AgentBuilder {
                 &config.compaction.find_exclude_patterns.clone(),
                 &config.tools.bash,
             ) {
-                Some(tool) => tools.push(tool),
+                Some(tool) => {
+                    if let Some(task) = tool.as_any().downcast_ref::<crate::tools::TaskTool>() {
+                        task.set_max_running(config.tools.task.max_running);
+                    }
+                    tools.push(tool)
+                }
                 None => {
                     return Err(AgentError::ConfigurationError(format!(
                         "Unknown builtin tool: {}",
@@ -652,6 +671,53 @@ mod tests {
             }
         }))
         .expect("named openai agent should deserialize")
+    }
+
+    fn tool_names_for(tools: serde_json::Value) -> (Vec<String>, Vec<Box<dyn AnyTool>>) {
+        let mut config = named_openai(serde_json::json!({"OPENAI_API_KEY": "k"}));
+        config.tools = serde_json::from_value(tools).unwrap();
+        let rt = tokio::runtime::Handle::current();
+        let (tools, _, _) = tokio::task::block_in_place(|| {
+            rt.block_on(AgentBuilder::create_tools_from_config(
+                &mut config,
+                Arc::new(FsOperationLog::new()),
+            ))
+        })
+        .unwrap();
+        (tools.iter().map(|t| t.name()).collect(), tools)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_brings_its_companions_and_the_running_limit_from_the_config() {
+        let (names, tools) = tool_names_for(serde_json::json!({
+            "builtin": ["read", "task"],
+            "task": {"max_running": 2}
+        }));
+        assert_eq!(names, vec!["read", "task", "task_wait", "task_cancel"]);
+        let task = tools
+            .iter()
+            .find_map(|t| t.as_any().downcast_ref::<crate::tools::TaskTool>())
+            .unwrap();
+        assert_eq!(task.subagents().max_running(), 2);
+
+        let (names, _) = tool_names_for(serde_json::json!({
+            "builtin": ["*"],
+            "builtin_excluded": ["task"]
+        }));
+        for gone in crate::tools::task::TASK_TOOL_FAMILY {
+            assert!(!names.contains(&gone.to_string()), "{gone} in {names:?}");
+        }
+
+        let (names, tools) = tool_names_for(serde_json::json!({"builtin": ["*"]}));
+        assert!(names.contains(&"task_wait".to_string()));
+        let task = tools
+            .iter()
+            .find_map(|t| t.as_any().downcast_ref::<crate::tools::TaskTool>())
+            .unwrap();
+        assert_eq!(
+            task.subagents().max_running(),
+            crate::tools::task::DEFAULT_MAX_RUNNING
+        );
     }
 
     #[tokio::test]

@@ -39,6 +39,31 @@ pub struct AgentTools {
     /// Limits for the built-in bash tool (default / max timeout).
     #[serde(default)]
     pub bash: BashToolConfig,
+    /// Limits for subagents started with the `task` tool.
+    #[serde(default)]
+    pub task: TaskToolConfig,
+}
+
+/// Subagent limits. Nested under `AgentConfig.tools.task`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskToolConfig {
+    /// Subagents (blocking and background) that may run at the same time
+    /// in one session. Over this, a `task` call is refused. 1 to 16;
+    /// default 4.
+    #[serde(default = "default_max_running_subagents")]
+    pub max_running: usize,
+}
+
+impl Default for TaskToolConfig {
+    fn default() -> Self {
+        Self {
+            max_running: default_max_running_subagents(),
+        }
+    }
+}
+
+fn default_max_running_subagents() -> usize {
+    crate::tools::task::DEFAULT_MAX_RUNNING
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,7 +329,23 @@ impl Default for AgentTools {
             builtin_excluded: Vec::new(),
             mcp: HashMap::new(),
             bash: BashToolConfig::default(),
+            task: TaskToolConfig::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod task_tool_config_tests {
+    use super::*;
+
+    #[test]
+    fn max_running_defaults_to_four_and_reads_from_the_config() {
+        let tools: AgentTools = serde_json::from_str(r#"{"builtin": ["*"]}"#).unwrap();
+        assert_eq!(tools.task.max_running, 4);
+        let tools: AgentTools =
+            serde_json::from_str(r#"{"builtin": ["*"], "task": {"max_running": 2}}"#).unwrap();
+        assert_eq!(tools.task.max_running, 2);
+        assert_eq!(AgentTools::default().task, TaskToolConfig::default());
     }
 }
 
