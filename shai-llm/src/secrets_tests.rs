@@ -1720,3 +1720,52 @@ fn a_placeholder_written_only_in_reasoning_or_a_refusal_is_not_restored() {
     assert!(given.contains("__SHAI_SECRET_1__"));
     assert!(scrubber.restore_arguments(arguments, &given).contains(&key));
 }
+
+#[test]
+fn an_address_is_hidden_whole_only_when_it_carries_more_than_a_password() {
+    let token = format!("tok{}", "Fake9Token".repeat(2));
+    let segment = format!("Ab1{}", "xY7q".repeat(5));
+    // Nothing to hide beyond a password, if there is one.
+    for plain in [
+        "http://localhost:11434".to_string(),
+        "http://localhost:11434/".to_string(),
+        "http://[::1]:11434/v1".to_string(),
+        "https://models.example.test/openai/deployments/chat-model/v1".to_string(),
+        "https://models.example.test/api/v1beta/openai-compatible-gateway".to_string(),
+        format!("https://bot:{token}@models.example.test:8080/v1"),
+        "localhost:11434".to_string(),
+        String::new(),
+    ] {
+        assert!(!address_has_secret_beyond_password(&plain), "{plain}");
+    }
+    // A secret that is not the password.
+    for secret in [
+        format!("https://models.example.test/v1?api_key={token}"),
+        format!("http://[::1]:11434/v1?token={token}"),
+        "https://models.example.test/v1?".to_string(),
+        format!("https://models.example.test/v1#{token}"),
+        format!("https://{token}@models.example.test/v1"),
+        format!("https://{token}:@models.example.test/v1"),
+        format!("{token}@models.example.test"),
+        format!("https://models.example.test/{segment}/v1"),
+        format!("https://models.example.test/v1/{segment}"),
+        format!("https://bot:{token}@models.example.test/v1?key=1"),
+        format!("  https://{token}@models.example.test/v1  "),
+    ] {
+        assert!(address_has_secret_beyond_password(&secret), "{secret}");
+    }
+}
+
+#[test]
+fn a_path_segment_is_a_token_by_length_and_mixed_characters() {
+    // Long enough and mixed.
+    assert!(is_token_like_segment("Ab1xY7qxY7qxY7qxY7q"));
+    assert!(is_token_like_segment("abcdef0123456789"));
+    assert!(is_token_like_segment("ABCDEFabcdefghij"));
+    // Too short, one kind of character, or not written like a token.
+    assert!(!is_token_like_segment("Ab1xY7qxY7qxY7q"));
+    assert!(!is_token_like_segment("openai-compatible-gateway"));
+    assert!(!is_token_like_segment("0123456789012345"));
+    assert!(!is_token_like_segment("Ab1xY7qxY7q xY7qxY7q"));
+    assert!(!is_token_like_segment(""));
+}

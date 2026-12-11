@@ -244,6 +244,58 @@ pub fn url_password_forms(value: &str) -> Vec<String> {
     forms
 }
 
+/// True if an address carries a secret beyond the password of its userinfo,
+/// so that the whole address has to be hidden and not only that password:
+/// a query (`?api_key=…`) or a fragment, a user name without a password
+/// (`https://TOKEN@host`), or a path segment that looks like a token
+/// (`/v1/Zk3…/chat`). A plain `http://localhost:11434/v1` carries none, and
+/// neither does an address whose only secret is its password.
+pub fn address_has_secret_beyond_password(value: &str) -> bool {
+    let value = value.trim();
+    if value.contains('?') || value.contains('#') {
+        return true;
+    }
+    let (has_scheme, rest) = match value.split_once("://") {
+        Some((_, rest)) => (true, rest),
+        None => (false, value),
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, path),
+        None => (rest, ""),
+    };
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        // Only a `scheme://user:password@host` address has a password that
+        // `url_password_forms` finds, so only there may the rest stay.
+        match userinfo.split_once(':') {
+            Some((_, password)) if has_scheme && !password.is_empty() => {}
+            _ => return true,
+        }
+    }
+    path.split('/').any(is_token_like_segment)
+}
+
+/// True if a path segment looks like a token and not a word: at least
+/// [`TOKEN_SEGMENT_LEN`] characters, all of a kind a token is written with,
+/// that mix at least two of lower case, upper case and digits.
+fn is_token_like_segment(segment: &str) -> bool {
+    segment.len() >= TOKEN_SEGMENT_LEN
+        && segment.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '%' | '+' | '=')
+        })
+        && [
+            segment.chars().any(|c| c.is_ascii_lowercase()),
+            segment.chars().any(|c| c.is_ascii_uppercase()),
+            segment.chars().any(|c| c.is_ascii_digit()),
+        ]
+        .iter()
+        .filter(|kind| **kind)
+        .count()
+            >= 2
+}
+
+/// Shortest path segment taken for a token.
+const TOKEN_SEGMENT_LEN: usize = 16;
+
 /// `%XX` sequences decoded; the text as it is when that does not make UTF-8.
 fn percent_decoded(text: &str) -> String {
     fn hex(byte: u8) -> Option<u8> {
