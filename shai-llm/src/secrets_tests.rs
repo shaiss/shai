@@ -1559,3 +1559,28 @@ fn a_value_is_a_secret_by_its_name_and_its_form() {
     assert!(!env_value_is_secret("DATABASE_URL", "postgres://app:pw@db/main"));
     assert!(!env_value_is_secret("SERVICE_TOKEN", "short"));
 }
+
+#[test]
+fn placeholders_from_another_scrubber_are_not_restored_even_with_the_same_name() {
+    let (key_a, key_b) = (fake_env_key(), format!("other-{}", "Key1".repeat(6)));
+    let first = scrubber_with(&[("SERVICE_API_KEY", &key_a)]);
+    let second = scrubber_with(&[("SERVICE_API_KEY", &key_b)]);
+    let given_first = given_for(&first, &key_a);
+    // Both have handed out `__SHAI_SECRET_1__`, for different secrets.
+    let given_second = given_for(&second, &key_b);
+    assert!(given_first.contains("__SHAI_SECRET_1__"));
+    assert!(given_second.contains("__SHAI_SECRET_1__"));
+    let arguments = r#"{"command":"echo __SHAI_SECRET_1__"}"#.to_string();
+    // The first one's set does not let the second put its value back.
+    assert_eq!(second.restore_arguments(&arguments, &given_first), arguments);
+    let mut answer = response(assistant_call(&arguments));
+    second.restore_response(&mut answer, &given_first);
+    assert_eq!(arguments_of(&answer.choices[0].message), arguments);
+    // Each one restores its own.
+    assert!(first
+        .restore_arguments(&arguments, &given_first)
+        .contains(&key_a));
+    assert!(second
+        .restore_arguments(&arguments, &given_second)
+        .contains(&key_b));
+}

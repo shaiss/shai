@@ -63,7 +63,7 @@ use openai_dive::v1::resources::chat::{
 };
 use regex::{Regex, RegexBuilder};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 /// What the scrubbers of a process have in common: values the configuration
@@ -816,9 +816,10 @@ fn json_escaped(text: &str) -> String {
 }
 
 /// The placeholders that were put into one request, and so the only ones
-/// that may be put back into the answer to it.
+/// that may be put back into the answer to it, by the scrubber that handed
+/// them out (whose number the second field is; 0 for none).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Placeholders(HashSet<String>);
+pub struct Placeholders(HashSet<String>, u64);
 
 impl Placeholders {
     pub fn is_empty(&self) -> bool {
@@ -901,7 +902,7 @@ impl State {
 
     /// End a request: the placeholders that went out with it. The log gets
     /// how many, and which variables or kinds of value they stand for.
-    fn finish_request(&mut self) -> Placeholders {
+    fn finish_request(&mut self, owner: u64) -> Placeholders {
         let written = std::mem::take(&mut self.written);
         let visible: HashSet<String> = written
             .into_iter()
@@ -923,7 +924,7 @@ impl State {
                 "secrets replaced by placeholders in a request"
             );
         }
-        Placeholders(visible)
+        Placeholders(visible, owner)
     }
 
     fn scrub(&mut self, text: &str) -> String {
@@ -1116,6 +1117,9 @@ impl State {
 ///
 /// The placeholders it hands out are its own: see the module documentation.
 pub struct SecretScrubber {
+    /// Its own number, which the placeholders it hands out carry: another
+    /// scrubber's are never put back, even where the names are the same.
+    id: u64,
     enabled: AtomicBool,
     /// Turned off by [`DISABLE_ENV`], whatever [`Self::set_enabled`] says.
     disabled_by_env: bool,
@@ -1150,10 +1154,18 @@ fn disabled_by(value: Option<String>) -> bool {
     })
 }
 
+/// The number of the next scrubber made. 0 is not one.
+static NEXT_SCRUBBER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_scrubber_id() -> u64 {
+    NEXT_SCRUBBER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl SecretScrubber {
     /// A scrubber that knows the secrets of the process environment.
     pub fn new() -> Self {
         Self {
+            id: next_scrubber_id(),
             enabled: AtomicBool::new(true),
             disabled_by_env: disabled_by(std::env::var(DISABLE_ENV).ok()),
             environment: None,
@@ -1165,6 +1177,7 @@ impl SecretScrubber {
     /// process environment, and ignores [`DISABLE_ENV`].
     pub fn with_environment(environment: Vec<(String, String)>) -> Self {
         Self {
+            id: next_scrubber_id(),
             enabled: AtomicBool::new(true),
             disabled_by_env: false,
             environment: Some(environment),
@@ -1283,7 +1296,7 @@ impl SecretScrubber {
         let mut state = self.prepared();
         state.begin_request();
         let scrubbed = state.scrub(text);
-        state.finish_request();
+        state.finish_request(self.id);
         scrubbed
     }
 
@@ -1293,7 +1306,16 @@ impl SecretScrubber {
     /// the text of an answer is never expanded, and neither is one that this
     /// scrubber handed out for another request.
     pub fn restore_arguments(&self, arguments: &str, allowed: &Placeholders) -> String {
+        if !self.handed_out(allowed) {
+            return arguments.to_string();
+        }
         self.lock().restore_arguments(arguments, allowed)
+    }
+
+    /// True if `given` came from this scrubber: placeholders handed out by
+    /// another one name other secrets, or none.
+    fn handed_out(&self, given: &Placeholders) -> bool {
+        given.1 == self.id
     }
 
     /// Scrub every message of `request` before it is sent. The placeholders
@@ -1308,7 +1330,7 @@ impl SecretScrubber {
         for message in &mut request.messages {
             scrub_message(&mut state, message);
         }
-        state.finish_request()
+        state.finish_request(self.id)
     }
 
     /// Put the secrets back into the arguments of the tool calls the model
@@ -1316,7 +1338,7 @@ impl SecretScrubber {
     /// answers. Nothing else is touched: a placeholder in the text, the
     /// reasoning or the refusal stays a placeholder.
     pub fn restore_response(&self, response: &mut ChatCompletionResponse, given: &Placeholders) {
-        if given.is_empty() {
+        if given.is_empty() || !self.handed_out(given) {
             return;
         }
         let state = self.lock();
