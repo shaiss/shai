@@ -222,6 +222,8 @@ impl AgentCore {
     }
 }
 
+// Written by hand, not with #[tool]: the description and the `agent` enum
+// come from the discovered catalog, which the macro cannot express.
 impl ToolDescription for TaskTool {
     fn name(&self) -> String {
         TASK_TOOL_NAME.to_string()
