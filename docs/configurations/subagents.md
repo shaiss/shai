@@ -41,7 +41,7 @@ The subagent's system prompt is shai's usual prompt (environment, git status, th
 
 The first definition of a name wins: project, then user, then bundled. A project file can replace a bundled agent. A file that cannot be parsed is skipped with a warning, and asking for its name returns the reason.
 
-Limits: a file larger than 64 KiB is not read. A symbolic link is read only if its target is inside the same agents folder; a link that points outside is skipped.
+Limits: a file larger than 64 KiB is not read. A symbolic link is read only if its target is inside the same agents folder; a link that points outside is skipped. If the project's `.shai/agents` folder is itself a symbolic link, no project agents are loaded from it, and a notice says so.
 
 ### Project agents
 

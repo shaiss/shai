@@ -842,3 +842,45 @@ async fn project_agent_model_is_ignored_and_parent_model_is_used() {
     );
     assert!(!notices.iter().any(|n| n.contains("'mine'")), "{notices:?}");
 }
+
+#[tokio::test]
+async fn without_an_event_channel_notices_go_in_front_of_the_first_result() {
+    let script = Script::new(vec![text("one"), text("two")]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("helper.md"),
+        "---\nname: helper\ndescription: h\nmodel: other/x\n---\nBody\n",
+    )
+    .unwrap();
+    let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, &subagent_tool_names());
+    let mut parent = Parent::new(&script, vec![], no_models(), &["read"], ClaimManager::new());
+    let tools = &mut parent.agent.tool_ctx.available_tools;
+    let position = tools
+        .iter()
+        .position(|t| t.as_any().downcast_ref::<TaskTool>().is_some())
+        .unwrap();
+    tools[position] = Arc::new(TaskTool::with_catalog(catalog, Arc::new(no_models())));
+    assert!(parent.agent.tool_ctx.public_event_tx.is_none());
+
+    let first = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "helper", "task": "t"}))
+            .await,
+    );
+    assert!(
+        first.starts_with("subagents: project agent 'helper' loaded"),
+        "{first}"
+    );
+    assert!(
+        first.contains("asked for model other/x; ignored"),
+        "{first}"
+    );
+    assert!(first.ends_with("one"), "{first}");
+
+    let second = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "helper", "task": "t"}))
+            .await,
+    );
+    assert!(!second.contains("subagents:"), "{second}");
+}

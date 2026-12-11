@@ -381,7 +381,7 @@ fn subagent_tools(
     let mut shared: Vec<Arc<dyn AnyTool>> = Vec::new();
     for name in wanted {
         if name == TASK_TOOL_NAME || !parent_has.contains(name) {
-            tracing::debug!(target: "agent::subagent", agent = %def.name, tool = %name, "tool not given: the parent agent does not have it");
+            tracing::debug!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), tool = %name, "tool not given: the parent agent does not have it");
             continue;
         }
         if PER_AGENT_TOOLS.contains(&name) {
@@ -488,7 +488,7 @@ async fn run_subagent(
         controller: Some(controller.clone()),
     };
 
-    tracing::info!(target: "agent::subagent", agent = %def.name, model = %label, "subagent started");
+    tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), model = %label, "subagent started");
     let run = tokio::spawn(async move { child.run().await });
     tokio::pin!(run);
 
@@ -519,7 +519,7 @@ async fn run_subagent(
                     // Events were dropped, possibly a permission prompt. The
                     // subagent would then wait for an answer nobody was
                     // shown: stop it now instead.
-                    tracing::warn!(target: "agent::subagent", agent = %def.name, missed, "subagent events missed; stopping it");
+                    tracing::warn!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), missed, "subagent events missed; stopping it");
                     lagged = true;
                     let _ = controller.terminate().await;
                 }
@@ -557,7 +557,7 @@ async fn run_subagent(
         }
     }
 
-    tracing::info!(target: "agent::subagent", agent = %def.name, cancelled, failed = model_error.is_some(), "subagent finished");
+    tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), cancelled, failed = model_error.is_some(), "subagent finished");
 
     if cancelled {
         return ToolResult::error(format!("subagent '{}' was cancelled", def.name));

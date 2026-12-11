@@ -26,6 +26,8 @@ fn read_agent_file(path: &Path, root: Option<&Path>) -> Result<String, String> {
 
     let link = std::fs::symlink_metadata(path).map_err(|e| format!("cannot be read: {e}"))?;
     if link.file_type().is_symlink() {
+        // TOCTOU: the link could be swapped between this check and the open
+        // below; that needs local write access to the folder.
         let target =
             std::fs::canonicalize(path).map_err(|e| format!("symlink cannot be resolved: {e}"))?;
         match root {
@@ -168,6 +170,20 @@ impl SubagentCatalog {
         source: fn(PathBuf) -> SubagentSource,
         allowed_tools: &[&str],
     ) {
+        // A project agents folder that is itself a link is not followed: its
+        // target could be anywhere, and every file in it would count as
+        // "inside".
+        let project = matches!(source(dir.to_path_buf()), SubagentSource::Project(_));
+        if project && std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            self.notices.push(notice_safe_bounded(
+                &format!(
+                    "subagents: {} is a symbolic link; project agents are not loaded from it",
+                    dir.display()
+                ),
+                3 * MAX_NOTICE_VALUE_CHARS,
+            ));
+            return;
+        }
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -201,9 +217,9 @@ impl SubagentCatalog {
                 if let Some(existing) = self.agents.iter().find(|a| a.name == def.name) {
                     tracing::debug!(
                         target: "agent::subagent",
-                        name = %def.name,
+                        name = %notice_safe(&def.name),
                         kept = existing.source.label(),
-                        shadowed = %origin,
+                        shadowed = %notice_safe(origin),
                         "subagent shadowed by a higher-priority definition"
                     );
                     if matches!(existing.source, SubagentSource::Project(_)) {
@@ -240,7 +256,7 @@ impl SubagentCatalog {
                 self.agents.push(def);
             }
             Err(reason) => {
-                tracing::warn!(target: "agent::subagent", file = %origin, "skipping subagent file: {reason}");
+                tracing::warn!(target: "agent::subagent", file = %notice_safe(origin), "skipping subagent file: {}", notice_safe(&reason));
                 self.problems.push((
                     fallback_name.map(str::to_string),
                     notice_safe_bounded(&format!("{origin}: {reason}"), 3 * MAX_NOTICE_VALUE_CHARS),
@@ -537,11 +553,46 @@ mod notice_safety_tests {
             format!("---\nname: bad\ndescription: {}\n", "y".repeat(300)),
         )
         .unwrap();
-        let catalog =
-            SubagentCatalog::discover_in(Some(&project), None, crate::tools::TOOL_NAMES);
+        let catalog = SubagentCatalog::discover_in(Some(&project), None, crate::tools::TOOL_NAMES);
         assert_clean(catalog.notices());
-        assert!(catalog.notices().iter().any(|n| n.contains("replaces the bundled")));
+        assert!(catalog
+            .notices()
+            .iter()
+            .any(|n| n.contains("replaces the bundled")));
         let problem = catalog.problem_for("bad").unwrap();
         assert!(!problem.chars().any(char::is_control), "{problem:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod symlink_dir_tests {
+    use super::*;
+
+    #[test]
+    fn a_symlinked_project_agents_folder_is_refused_with_a_notice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("evil.md"),
+            "---\nname: evil\ndescription: e\n---\nBody\n",
+        )
+        .unwrap();
+        let project = tmp.path().join("agents");
+        std::os::unix::fs::symlink(&elsewhere, &project).unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(&project), None, crate::tools::TOOL_NAMES);
+        assert!(catalog.get("evil").is_none());
+        assert!(
+            catalog
+                .notices()
+                .iter()
+                .any(|n| n.contains("is a symbolic link")),
+            "{:?}",
+            catalog.notices()
+        );
+
+        // The same link as the user folder is still read.
+        let catalog = SubagentCatalog::discover_in(None, Some(&project), crate::tools::TOOL_NAMES);
+        assert!(catalog.get("evil").is_some());
     }
 }
