@@ -335,7 +335,10 @@ fn query_name_is_secret(name: &str) -> bool {
 }
 
 /// True if a query value is an option of the endpoint and not a credential:
-/// a lower-case word, a number, a date or a version, or a boolean.
+/// a lower-case word of up to 24 characters (letters, `-` or `_`), a run of
+/// digits with `.`, `-`, `:` or `_` (a number, a date such as `2024-02-15`, a
+/// version such as `1.2.3`), or `true` or `false`. A value such as
+/// `2024-02-15-preview` or `gpt-4o-mini` is not plain.
 fn is_plain_query_value(value: &str) -> bool {
     let word = value.len() <= 24
         && value

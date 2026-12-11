@@ -400,7 +400,8 @@ impl ShaiConfig {
     }
 
     /// Apply the `secrets` section to the scrubbers of the process, and have
-    /// them know the credentials of the configured MCP servers.
+    /// them know the credentials of the configured MCP servers and the base
+    /// URL of the selected provider.
     ///
     /// Called by [`Self::set_env_vars`]: the config whose provider the
     /// process exports is the one whose setting applies.
@@ -421,6 +422,18 @@ impl ShaiConfig {
                 // The address whole when it has to be, and the user name
                 // and secret query values in it.
                 shai_llm::secrets::remember_address(&value);
+            }
+        }
+        // The base URL the selected provider exports to the process is
+        // read back from the environment by the clients, so it is known
+        // under the same rule as a named agent's base URL: hidden whole
+        // when it carries more than a plain host and path, with its user
+        // name and secret query values on their own.
+        if let Some(provider) = self.get_selected_provider() {
+            for (name, value) in &provider.env_vars {
+                if name.to_ascii_uppercase().ends_with("_BASE_URL") {
+                    shai_llm::secrets::remember_address(value);
+                }
             }
         }
     }
@@ -1629,6 +1642,60 @@ mod tests {
         );
         assert!(!scrubbed.contains(&token), "{scrubbed}");
         assert!(scrubbed.ends_with("&v=1"), "{scrubbed}");
+    }
+
+    /// Apply a config whose selected provider exports `url` as its base URL,
+    /// and scrub `text` with a scrubber of the process.
+    fn scrubbed_with_primary_base_url(url: &str, text: &str) -> String {
+        let config = config_with("ollama", &[("OLLAMA_BASE_URL", url)]);
+        config.apply_secret_scrubbing();
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        scrubber.scrub_text(text)
+    }
+
+    #[test]
+    fn a_query_token_of_the_primary_providers_base_url_is_hidden_with_the_address() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("prim{}", "Qk4Zm8Xv".repeat(2));
+        let url = format!("http://gateway.example.test:11434/v1?api_key={token}");
+        let scrubbed = scrubbed_with_primary_base_url(&url, &format!("curl {url} now"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(!scrubbed.contains("gateway.example.test"), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_query_token_of_the_primary_providers_base_url_is_hidden_in_a_derived_request_line() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("deri{}", "Wn6Ts3Bj".repeat(2));
+        let url = format!("http://derived.example.test:11434/v1?api_key={token}");
+        let line = format!("POST http://derived.example.test:11434/v1/api/chat?api_key={token}");
+        let scrubbed = scrubbed_with_primary_base_url(&url, &line);
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_user_name_of_the_primary_providers_base_url_is_hidden_on_its_own() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let token = format!("usr{}", "Hp2Rd9Lc".repeat(2));
+        let url = format!("http://{token}@users.example.test:11434/v1");
+        let scrubbed = scrubbed_with_primary_base_url(&url, &format!("login {token} done"));
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+    }
+
+    #[test]
+    fn a_plain_base_url_of_the_primary_provider_stays_readable() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        let url = "http://plain-primary.example.test:11434/v1";
+        let text = format!("curl {url}/api/tags");
+        assert_eq!(scrubbed_with_primary_base_url(url, &text), text);
     }
 
     #[test]
