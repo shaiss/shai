@@ -40,6 +40,9 @@ fn restore_env_vars(applied: &mut Vec<(String, Option<OsString>)>) {
 pub struct AppliedEnvSnapshot {
     applied: Vec<(String, Option<OsString>)>,
     current: Vec<(String, Option<OsString>)>,
+    /// The process-wide scrub setting at the time, which
+    /// [`ShaiConfig::set_env_vars`] also changes.
+    scrub_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,7 +414,11 @@ impl ShaiConfig {
             .iter()
             .map(|(name, _)| (name.clone(), std::env::var_os(name)))
             .collect();
-        AppliedEnvSnapshot { applied, current }
+        AppliedEnvSnapshot {
+            applied,
+            current,
+            scrub_enabled: shai_llm::secrets::enabled(),
+        }
     }
 
     /// Restore the process environment to a previous [`Self::snapshot_applied_env`].
@@ -429,6 +436,9 @@ impl ShaiConfig {
             }
         }
         *applied = snapshot.applied.clone();
+        // The scrub setting goes back with the variables: a config whose
+        // agent did not start must not leave scrubbing off.
+        shai_llm::secrets::set_enabled(snapshot.scrub_enabled);
     }
 
     pub fn remove_provider(&mut self, index: usize) -> Result<ProviderConfig, String> {
@@ -1486,6 +1496,48 @@ mod tests {
             Some(value) => std::env::set_var("OVH_API_KEY", value),
             None => std::env::remove_var("OVH_API_KEY"),
         }
+    }
+
+    /// Puts the process-wide scrub setting back on drop.
+    struct ScrubSettingGuard(bool);
+
+    impl ScrubSettingGuard {
+        fn capture() -> Self {
+            Self(shai_llm::secrets::enabled())
+        }
+    }
+
+    impl Drop for ScrubSettingGuard {
+        fn drop(&mut self) {
+            shai_llm::secrets::set_enabled(self.0);
+        }
+    }
+
+    fn with_scrub(mut config: ShaiConfig, scrub: bool) -> ShaiConfig {
+        config.secrets = serde_json::from_value::<ShaiConfig>(serde_json::json!({
+            "providers": [],
+            "selected_provider": 0,
+            "secrets": {"scrub": scrub},
+        }))
+        .expect("config parses")
+        .secrets;
+        config
+    }
+
+    #[test]
+    fn restoring_the_applied_env_puts_the_scrub_setting_back() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        shai_llm::secrets::set_enabled(true);
+        let snapshot = ShaiConfig::snapshot_applied_env();
+        // An `/auth` choice that turns scrubbing off, then cannot start.
+        with_scrub(config_with("openai", &[("OPENAI_API_KEY", "k")]), false).set_env_vars();
+        assert!(!shai_llm::secrets::enabled());
+        ShaiConfig::restore_applied_env(&snapshot);
+        assert!(
+            shai_llm::secrets::enabled(),
+            "a rolled-back config must not leave scrubbing off"
+        );
     }
 
     #[test]

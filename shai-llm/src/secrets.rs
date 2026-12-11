@@ -100,6 +100,12 @@ pub fn set_enabled(enabled: bool) {
     SHARED.enabled.store(enabled, Ordering::Relaxed);
 }
 
+/// Whether the process-wide setting has scrubbing on (what [`set_enabled`]
+/// last stored). [`DISABLE_ENV`] is not taken into account here.
+pub fn enabled() -> bool {
+    SHARED.enabled.load(Ordering::Relaxed)
+}
+
 /// Environment variable that turns scrubbing off for the whole process.
 pub const DISABLE_ENV: &str = "SHAI_SECRET_SCRUB";
 
