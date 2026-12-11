@@ -68,7 +68,7 @@ The tool description lists every available agent with its description.
 
 The call waits until the subagent is done. When the main agent calls `task` several times in one reply, those subagents run at the same time and the main agent continues once all of them have reported.
 
-The report is the subagent's last message, prefixed with the agent name and the model it ran on, and cut to 12,000 characters. A model error, or a turn that ended on a denied tool call without a report, is returned as a tool error.
+The report is the subagent's last message, prefixed with the agent name and the model it ran on, and cut to 12,000 characters, or shorter so that the whole result fits the main agent's tool-output limit (`compaction.max_output_chars`, 8,000 bytes by default) with about 1 KiB to spare; a cut report ends with a note saying how much was shown. A model error, or a turn that ended on a denied tool call without a report, is returned as a tool error.
 
 Subagents cannot start subagents: they never get the `task` tool.
 

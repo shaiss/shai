@@ -44,8 +44,23 @@ use tokio_util::sync::CancellationToken;
 /// Name of the tool.
 pub const TASK_TOOL_NAME: &str = "task";
 
-/// Longest report handed back to the parent, in characters.
+/// Longest report handed back to the parent, in characters. The parent's
+/// tool-output compaction can lower it (see [`report_limit_bytes`]).
 pub const MAX_REPORT_CHARS: usize = 12_000;
+
+/// Room left in the parent's tool-output limit for what goes around the
+/// report: the header, a skipped-file note and the truncation marker.
+const REPORT_FRAME_BYTES: usize = 1024;
+
+/// Longest report, in bytes, that still fits the parent's tool-output
+/// compaction (which counts bytes and drops a line it cannot fit whole).
+pub(crate) fn report_limit_bytes(config: &CompactionConfig) -> usize {
+    if config.enabled {
+        config.max_output_chars.saturating_sub(REPORT_FRAME_BYTES)
+    } else {
+        usize::MAX
+    }
+}
 
 /// Tools that hold per-agent state and are created fresh for a subagent
 /// rather than shared with the parent. The file tools hold the operation
@@ -702,7 +717,11 @@ async fn run_subagent(
             def.name,
             label,
             chosen.source,
-            truncate_report(&report, MAX_REPORT_CHARS)
+            truncate_report_within(
+                &report,
+                MAX_REPORT_CHARS,
+                report_limit_bytes(&link.compaction_config)
+            )
         ),
         metadata,
     )
@@ -784,10 +803,27 @@ pub(crate) fn last_report(trace: &[ChatMessage]) -> Option<String> {
 
 /// At most `max` characters of `report`, with a note when cut.
 pub(crate) fn truncate_report(report: &str, max: usize) -> String {
+    truncate_report_within(report, max, usize::MAX)
+}
+
+/// At most `max_chars` characters and `max_bytes` bytes of `report` (cut on
+/// a character boundary), with a note when cut.
+pub(crate) fn truncate_report_within(report: &str, max_chars: usize, max_bytes: usize) -> String {
     let total = report.chars().count();
-    if total <= max {
+    if total <= max_chars && report.len() <= max_bytes {
         return report.to_string();
     }
-    let kept: String = report.chars().take(max).collect();
-    format!("{kept}\n\n[report truncated: {max} of {total} characters shown]")
+    let mut end = 0;
+    let mut kept = 0;
+    for (index, c) in report.char_indices() {
+        if kept == max_chars || index + c.len_utf8() > max_bytes {
+            break;
+        }
+        end = index + c.len_utf8();
+        kept += 1;
+    }
+    format!(
+        "{}\n\n[report truncated: {kept} of {total} characters shown]",
+        &report[..end]
+    )
 }

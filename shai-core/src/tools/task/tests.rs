@@ -572,10 +572,48 @@ async fn long_reports_are_truncated() {
         ClaimManager::new(),
     );
     let out = output(&parent.spawn(serde_json::json!({"task": "t"})).await);
+    // The effective limit: the parent's compaction limit, less the frame.
+    let limit =
+        task::report_limit_bytes(&parent.agent.tool_ctx.compaction_config).min(MAX_REPORT_CHARS);
     assert!(out.ends_with(&format!(
-        "[report truncated: {MAX_REPORT_CHARS} of {} characters shown]",
+        "[report truncated: {limit} of {} characters shown]",
         MAX_REPORT_CHARS + 500
     )));
+    let (_header, rest) = out.split_once("\n\n").unwrap();
+    let (report, _marker) = rest.split_once("\n\n[report truncated").unwrap();
+    assert_eq!(report.chars().count(), limit);
+}
+
+#[test]
+fn truncation_respects_a_byte_limit_on_a_char_boundary() {
+    // 'é' is two bytes: 5 bytes hold two of them, not two and a half.
+    assert!(
+        task::truncate_report_within("ééé", 10, 5).starts_with("éé\n\n[report truncated: 2 of 3")
+    );
+    assert_eq!(task::truncate_report_within("ééé", 10, 6), "ééé");
+}
+
+#[tokio::test]
+async fn a_long_single_line_report_survives_the_parents_compaction() {
+    let long = "y".repeat(9_000);
+    let script = Script::new(vec![text(&long)]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let result = parent.spawn(serde_json::json!({"task": "t"})).await;
+    let out = output(&result);
+    let config = &parent.agent.tool_ctx.compaction_config;
+    assert!(config.enabled);
+    // What the parent stores in its conversation.
+    let stored =
+        crate::runners::compacter::compact_tool_result("task", result.metadata(), &out, config);
+    assert_eq!(stored, out);
+    assert!(stored.contains(&"y".repeat(1_000)));
+    assert!(stored.contains("[report truncated: "), "{stored}");
 }
 
 #[test]
