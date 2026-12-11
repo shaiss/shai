@@ -35,6 +35,14 @@ const DROP_KILL_GRACE: Duration = Duration::from_millis(100);
 /// not its children. Drop is synchronous, so SIGTERM is sent immediately and
 /// the SIGKILL follows from a short-lived thread, which works even if the
 /// runtime is already shutting down.
+///
+/// Limits of the delayed SIGKILL:
+/// - It is lost if the shai process itself exits within the
+///   [`DROP_KILL_GRACE`] window, because the thread dies with the process.
+///   Descendants that ignored SIGTERM would then survive.
+/// - If the group has fully exited and its ID is reused by an unrelated
+///   process group within that window, the SIGKILL could hit the new group.
+///   This is a theoretical risk: reuse within 100 ms is extremely unlikely.
 #[cfg(unix)]
 struct ProcessGroupGuard {
     pgid: Option<i32>,

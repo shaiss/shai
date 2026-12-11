@@ -670,8 +670,8 @@ mod tests {
     ) -> (JoinHandle<ToolResult>, Vec<i32>) {
         // bash -> sleep, and bash -> sh -> sleep; PIDs recorded in files.
         let command = "echo $$ > leader.pid; \
-             sh -c 'sleep 300 & echo $! > grandchild.pid; wait' & \
-             sleep 300 & echo $! > sibling.pid; \
+             sh -c 'sleep 60 & echo $! > grandchild.pid; wait' & \
+             sleep 60 & echo $! > sibling.pid; \
              wait";
         let mut claims = ClaimManager::new();
         claims.sudo();
@@ -682,7 +682,7 @@ mod tests {
                 "bash",
                 serde_json::json!({
                     "command": command,
-                    "timeout": 120,
+                    "timeout": 90,
                     "working_dir": dir.to_string_lossy(),
                 }),
             ),
@@ -709,33 +709,18 @@ mod tests {
 
     #[cfg(unix)]
     async fn assert_processes_gone(pids: &[i32]) {
-        let is_alive = |pid: i32| {
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                return false;
-            }
-            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Ok(stat) => {
-                    stat.rsplit(')')
-                        .next()
-                        .and_then(|rest| rest.trim_start().chars().next())
-                        != Some('Z')
-                }
-                Err(_) => true,
-            }
-        };
+        // Zombie-aware and portable: see `test_proc::process_is_alive`.
+        let is_alive = crate::tools::test_proc::process_is_alive;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let alive: Vec<i32> = pids.iter().copied().filter(|p| is_alive(*p)).collect();
             if alive.is_empty() {
                 return;
             }
-            if std::time::Instant::now() >= deadline {
-                for p in &alive {
-                    unsafe { libc::kill(-*p, libc::SIGKILL) };
-                    unsafe { libc::kill(*p, libc::SIGKILL) };
-                }
-                panic!("processes survived cancellation: {alive:?}");
-            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "processes survived cancellation: {alive:?}"
+            );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
@@ -748,6 +733,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let token = CancellationToken::new();
         let (handle, pids) = spawn_sleeping_bash(dir.path(), token.clone()).await;
+        let _cleanup = crate::tools::test_proc::KillRecorded(pids.clone());
         token.cancel();
         let result = handle.await.expect("tool execution task panicked");
         assert!(matches!(result, ToolResult::Error { .. }), "{result:?}");
@@ -759,6 +745,7 @@ mod tests {
     async fn aborting_a_bash_call_kills_its_whole_process_group() {
         let dir = tempfile::TempDir::new().unwrap();
         let (handle, pids) = spawn_sleeping_bash(dir.path(), CancellationToken::new()).await;
+        let _cleanup = crate::tools::test_proc::KillRecorded(pids.clone());
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
         assert_processes_gone(&pids).await;
