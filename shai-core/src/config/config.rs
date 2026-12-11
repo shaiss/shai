@@ -1623,7 +1623,7 @@ mod tests {
     fn a_token_in_the_query_of_a_configured_mcp_address_is_hidden_with_the_address() {
         let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
         let _scrub = ScrubSettingGuard::capture();
-        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        let token = format!("mcptok{}", "Jy3Ed8Rc".repeat(2));
         let url = format!("https://mcp.example.test/sse?api_key={token}");
         let scrubbed = scrubbed_with_mcp_address(&url, &format!("connect to {url} now"));
         assert!(!scrubbed.contains(&token), "{scrubbed}");
@@ -1634,7 +1634,7 @@ mod tests {
     fn a_query_token_of_a_configured_mcp_address_is_scrubbed_where_it_is_written_apart() {
         let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
         let _scrub = ScrubSettingGuard::capture();
-        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        let token = format!("mcptok{}", "Kz4De9Qd".repeat(2));
         let url = format!("https://mcp.example.test/sse?api_key={token}");
         let scrubbed = scrubbed_with_mcp_address(
             &url,

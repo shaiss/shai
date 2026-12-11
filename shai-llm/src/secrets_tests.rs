@@ -1776,7 +1776,7 @@ fn a_path_segment_is_a_token_by_length_and_mixed_characters() {
 
 #[test]
 fn a_token_in_the_query_of_a_client_constructors_address_is_hidden_with_it() {
-    let token = format!("ctok{}", "Fake5Token".repeat(2));
+    let token = format!("ctok{}", "Lb5Ca2Pe".repeat(2));
     let url = format!("http://127.0.0.1:9/v1?api_key={token}");
     let clients = [
         LlmClient::compatible(format!("plain{}", "Key7Value".repeat(2)), url.clone()),
@@ -1805,7 +1805,7 @@ fn a_plain_address_given_to_a_client_constructor_stays_readable() {
 
 #[test]
 fn a_query_token_of_a_client_constructors_address_is_scrubbed_where_it_is_written_apart() {
-    let token = format!("ctok{}", "Fake5Token".repeat(2));
+    let token = format!("ctok{}", "Mc6Bd3Of".repeat(2));
     let client = LlmClient::compatible(
         format!("plain{}", "Key7Value".repeat(2)),
         format!("http://127.0.0.1:9/v1?api_key={token}"),
@@ -1818,4 +1818,148 @@ fn a_query_token_of_a_client_constructors_address_is_scrubbed_where_it_is_writte
     ));
     assert!(!scrubbed.contains(&token), "{scrubbed}");
     assert!(scrubbed.ends_with("&stream=true"), "{scrubbed}");
+}
+
+#[test]
+fn a_query_value_is_remembered_as_written_and_percent_decoded() {
+    let forms = address_secret_forms("https://h.test/v1?api_key=Ab%2FcD3%2BefG9&x=1");
+    assert!(forms.contains(&"Ab%2FcD3%2BefG9".to_string()), "{forms:?}");
+    assert!(forms.contains(&"Ab/cD3+efG9".to_string()), "{forms:?}");
+    // The first form is the address whole.
+    assert_eq!(forms[0], "https://h.test/v1?api_key=Ab%2FcD3%2BefG9&x=1");
+}
+
+#[test]
+fn a_user_name_is_remembered_as_written_and_percent_decoded_with_or_without_a_password() {
+    let forms = address_secret_forms("https://us%40er%2FName9@h.test/v1");
+    assert!(forms.contains(&"us%40er%2FName9".to_string()), "{forms:?}");
+    assert!(forms.contains(&"us@er/Name9".to_string()), "{forms:?}");
+
+    let forms = address_secret_forms("https://bobsmith9:pw12345678@h.test/v1");
+    assert!(forms.contains(&"bobsmith9".to_string()), "{forms:?}");
+    // The password is for `url_password_forms`, not for this.
+    assert!(!forms.contains(&"pw12345678".to_string()), "{forms:?}");
+}
+
+#[test]
+fn a_query_value_is_remembered_when_its_name_says_it_is_a_credential() {
+    // A lower-case word is plain, unless it stands under such a name.
+    for name in [
+        "api_key",
+        "API_KEY",
+        "x-api-key",
+        "access_token",
+        "client_secret",
+        "password",
+        "passwd",
+        "sig",
+        "auth",
+        "credential",
+    ] {
+        let forms = address_secret_forms(&format!("https://h.test/v1?{name}=streaming-mode"));
+        assert!(
+            forms.contains(&"streaming-mode".to_string()),
+            "{name}: {forms:?}"
+        );
+    }
+    for name in ["mode", "format", "model", "stream", "monkeys"] {
+        let forms = address_secret_forms(&format!("https://h.test/v1?{name}=streaming-mode&k=1"));
+        assert!(
+            !forms.contains(&"streaming-mode".to_string()),
+            "{name}: {forms:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plain_query_value_under_a_harmless_name_is_not_remembered() {
+    for value in [
+        "streaming-mode",
+        "some_long_option",
+        "20240215",
+        "2024-02-15",
+        "1.2.3.4.5",
+        "12:30:00.000",
+        "TRUE",
+        "false",
+    ] {
+        let forms = address_secret_forms(&format!("https://h.test/v1?opt={value}"));
+        assert!(!forms.contains(&value.to_string()), "{value}: {forms:?}");
+        assert_eq!(forms.len(), 1, "{value}: {forms:?}");
+    }
+}
+
+#[test]
+fn a_query_value_that_is_not_plain_is_remembered_under_a_harmless_name() {
+    for value in [
+        // Upper case, a digit with a letter, or a word of more than 24
+        // characters is not plain; neither is a date with a suffix.
+        "StreamingMode",
+        "gpt-4o-mini-2024-07-18",
+        "2024-02-15-preview",
+        "abcdefghijklmnopqrstuvwxyzabc",
+        "Zk3pQ9wL",
+    ] {
+        let forms = address_secret_forms(&format!("https://h.test/v1?opt={value}"));
+        assert!(forms.contains(&value.to_string()), "{value}: {forms:?}");
+    }
+    // A word of 24 characters is plain.
+    let word = "abcdefghijklmnopqrstuvwx";
+    assert_eq!(word.len(), 24);
+    let forms = address_secret_forms(&format!("https://h.test/v1?opt={word}"));
+    assert!(!forms.contains(&word.to_string()), "{forms:?}");
+}
+
+#[test]
+fn a_part_of_fewer_than_eight_characters_is_not_remembered_apart() {
+    let forms = address_secret_forms("https://seven77@h.test/v1?api_key=Ab1cD2e&token=Ab1cD2ef");
+    assert!(!forms.contains(&"seven77".to_string()), "{forms:?}");
+    assert!(!forms.contains(&"Ab1cD2e".to_string()), "{forms:?}");
+    assert!(forms.contains(&"Ab1cD2ef".to_string()), "{forms:?}");
+    let forms = address_secret_forms("https://eight888@h.test/v1");
+    assert!(forms.contains(&"eight888".to_string()), "{forms:?}");
+}
+
+#[test]
+fn a_fragment_is_not_part_of_the_last_query_value() {
+    let forms = address_secret_forms("https://h.test/v1?api_key=Tok12345678#frag12345678");
+    assert!(forms.contains(&"Tok12345678".to_string()), "{forms:?}");
+    assert!(
+        !forms.contains(&"Tok12345678#frag12345678".to_string()),
+        "{forms:?}"
+    );
+    assert!(!forms.contains(&"frag12345678".to_string()), "{forms:?}");
+}
+
+#[test]
+fn an_address_that_is_not_hidden_whole_gives_no_forms() {
+    for plain in [
+        "http://localhost:11434/v1",
+        "https://h.test/openai/deployments/chat-model/v1",
+    ] {
+        assert!(address_secret_forms(plain).is_empty(), "{plain}");
+    }
+}
+
+#[test]
+fn a_query_token_of_every_address_taking_constructor_is_scrubbed_where_it_is_written_apart() {
+    let key = format!("plain{}", "Key7Value".repeat(2));
+    let tokens =
+        ["Nd7Ce4Pg", "Oe8Df5Qh", "Pf9Eg6Ri", "Qg2Fh7Sj"].map(|t| format!("ctok{}", t.repeat(2)));
+    let at = |token: &str| format!("http://127.0.0.1:9/v1?api_key={token}");
+    let clients = [
+        LlmClient::compatible(key.clone(), at(&tokens[0])),
+        LlmClient::ovhcloud(key.clone(), Some(at(&tokens[1]))),
+        LlmClient::ollama(at(&tokens[2])),
+        LlmClient::ollama_with_key(at(&tokens[3]), Some(key.clone())),
+    ];
+    for (client, token) in clients.iter().zip(&tokens) {
+        let scrubber = client.secret_scrubber();
+        scrubber.set_enabled(true);
+        assert!(scrubber.is_enabled(), "scrubbing is off");
+        let scrubbed = scrubber.scrub_text(&format!(
+            "POST http://127.0.0.1:9/v1/chat/completions?api_key={token}&stream=true"
+        ));
+        assert!(!scrubbed.contains(token), "{scrubbed}");
+    }
 }

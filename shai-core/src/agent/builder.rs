@@ -856,7 +856,7 @@ mod tests {
     #[test]
     fn a_named_agents_base_url_with_only_a_user_name_is_hidden_whole() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
-        let token = format!("tok{}", "Fake9Token".repeat(2));
+        let token = format!("tok{}", "Bq3Nv8Zt".repeat(2));
         assert_hidden_whole(
             &format!("https://{token}@models.example.test/v1"),
             &[&token],
@@ -866,7 +866,7 @@ mod tests {
     #[test]
     fn a_named_agents_base_url_with_a_query_is_hidden_whole() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
-        let token = format!("tok{}", "Fake9Token".repeat(2));
+        let token = format!("tok{}", "Cr4Mw9Yu".repeat(2));
         assert_hidden_whole(
             &format!("https://models.example.test/v1?api_key={token}"),
             &[&token],
@@ -882,7 +882,7 @@ mod tests {
     #[test]
     fn a_named_agents_base_url_with_a_fragment_is_hidden_whole() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
-        let token = format!("tok{}", "Fake9Token".repeat(2));
+        let token = format!("tok{}", "Ds5Lx2Xv".repeat(2));
         assert_hidden_whole(
             &format!("https://models.example.test/v1#{token}"),
             &[&token],
@@ -933,7 +933,7 @@ mod tests {
     #[test]
     fn a_named_agents_mcp_address_with_a_query_token_is_hidden_whole() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
-        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        let token = format!("mcptok{}", "Et6Ky3Wx".repeat(2));
         assert_named_agent_mcp_hidden_whole(
             &format!("https://mcp.example.test/sse?api_key={token}"),
             &token,
@@ -943,7 +943,7 @@ mod tests {
     #[test]
     fn a_named_agents_mcp_address_with_a_fragment_is_hidden_whole() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
-        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        let token = format!("mcptok{}", "Fu7Jz4Vy".repeat(2));
         assert_named_agent_mcp_hidden_whole(
             &format!("https://mcp.example.test/sse#{token}"),
             &token,
@@ -953,7 +953,7 @@ mod tests {
     #[test]
     fn a_named_agents_mcp_address_with_only_a_user_name_is_hidden_whole() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
-        let token = format!("mcptok{}", "Fake3Token".repeat(2));
+        let token = format!("mcptok{}", "Gv8Ha5Uz".repeat(2));
         assert_named_agent_mcp_hidden_whole(
             &format!("https://{token}@mcp.example.test/sse"),
             &token,
@@ -971,7 +971,7 @@ mod tests {
     #[test]
     fn a_query_token_of_a_named_agents_base_url_is_scrubbed_in_a_request_line() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
-        let token = format!("tok{}", "Fake9Token".repeat(2));
+        let token = format!("tok{}", "Hw9Gb6Ta".repeat(2));
         let url = format!("https://host.test/v1?api_key={token}");
         let line = format!("POST https://host.test/v1/chat/completions?api_key={token}");
         assert_hidden_whole(&url, &[&token]);
@@ -986,7 +986,7 @@ mod tests {
     #[test]
     fn a_user_name_only_token_of_a_named_agents_base_url_is_scrubbed_on_its_own() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
-        let token = format!("tok{}", "Fake9Token".repeat(2));
+        let token = format!("tok{}", "Ix2Fc7Sb".repeat(2));
         scrubbed_base_url(&format!("https://{token}@models.example.test/v1"));
         let scrubbed =
             shai_llm::secrets::SecretScrubber::new().scrub_text(&format!("user {token} here"));
