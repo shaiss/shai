@@ -1796,4 +1796,128 @@ mod provider_settings_tests {
         }
         assert_eq!(posts, 2);
     }
+
+    /// One error-only JSON body on `LlmClient::chat`, with `SHAI_LLM_MAX_RETRIES=1`.
+    /// The guard is installed on the worker that first polls `chat`.
+    async fn error_only_chat_body(error: serde_json::Value) -> (usize, crate::chat::ChatError) {
+        use crate::chat::ChatClient;
+        use crate::providers::openrouter::OpenRouterProvider;
+        use openai_dive::v1::resources::chat::{
+            ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let body = serde_json::json!({"error": error}).to_string();
+
+        let mut server = mockito::Server::new_async().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = attempts.clone();
+        let _mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body_from_request(move |_| {
+                attempts_cb.fetch_add(1, Ordering::SeqCst);
+                body.clone().into_bytes()
+            })
+            .create_async()
+            .await;
+
+        let mut provider = OpenRouterProvider::new("test-key".into());
+        provider.client = ChatClient::new("test-key".into(), server.url());
+        let llm = LlmClient {
+            provider: Box::new(provider),
+        };
+        let request = ChatCompletionParametersBuilder::default()
+            .model("test-model".to_string())
+            .messages(vec![ChatMessage::User {
+                content: ChatMessageContent::Text("hello".into()),
+                name: None,
+            }])
+            .build()
+            .expect("valid chat parameters");
+
+        let _env = test_env::guard(&[("SHAI_LLM_MAX_RETRIES", "1")]);
+        let err = match llm.chat(request).await {
+            Err(err) => *err
+                .downcast::<crate::chat::ChatError>()
+                .expect("chat failure should be a ChatError"),
+            Ok(_) => panic!("error-only body should fail the chat call"),
+        };
+        (attempts.load(Ordering::SeqCst), err)
+    }
+
+    #[tokio::test]
+    async fn chat_error_only_415_is_not_retried() {
+        use crate::chat::ChatError;
+        use openai_dive::v1::error::APIError;
+
+        let (posts, err) =
+            error_only_chat_body(serde_json::json!({"code": 415, "message": "media"})).await;
+        assert_eq!(
+            posts, 1,
+            "a 415 error-only body must not be retried, got {err:?}"
+        );
+        assert!(
+            matches!(err, ChatError::Api(APIError::InvalidRequestError(_))),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_error_only_400_is_not_retried() {
+        use crate::chat::ChatError;
+        use openai_dive::v1::error::APIError;
+
+        let (posts, err) =
+            error_only_chat_body(serde_json::json!({"code": 400, "message": "bad"})).await;
+        assert!(
+            matches!(err, ChatError::Api(APIError::InvalidRequestError(_))),
+            "{err:?}"
+        );
+        assert_eq!(posts, 1);
+    }
+
+    #[tokio::test]
+    async fn chat_error_only_408_is_retried_within_the_cap() {
+        use crate::chat::ChatError;
+        use openai_dive::v1::error::APIError;
+
+        let (posts, err) =
+            error_only_chat_body(serde_json::json!({"code": 408, "message": "timeout"})).await;
+        assert!(
+            matches!(err, ChatError::Api(APIError::ServerError(_))),
+            "{err:?}"
+        );
+        assert_eq!(posts, 2, "408 stays retryable, capped at one retry");
+    }
+
+    #[tokio::test]
+    async fn chat_error_only_429_is_retried_within_the_cap() {
+        use crate::chat::ChatError;
+        use openai_dive::v1::error::APIError;
+
+        let (posts, err) =
+            error_only_chat_body(serde_json::json!({"code": 429, "message": "slow"})).await;
+        assert!(
+            matches!(err, ChatError::Api(APIError::ServerError(_))),
+            "{err:?}"
+        );
+        assert_eq!(posts, 2);
+    }
+
+    #[tokio::test]
+    async fn chat_error_only_500_is_retried_within_the_cap() {
+        use crate::chat::ChatError;
+        use openai_dive::v1::error::APIError;
+
+        let (posts, err) =
+            error_only_chat_body(serde_json::json!({"code": 500, "message": "boom"})).await;
+        assert!(
+            matches!(err, ChatError::Api(APIError::ServerError(_))),
+            "{err:?}"
+        );
+        assert_eq!(posts, 2);
+    }
 }

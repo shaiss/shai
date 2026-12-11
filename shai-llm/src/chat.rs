@@ -75,10 +75,12 @@ impl std::error::Error for ChatError {
 /// - `"error"` (sent by OpenRouter when the upstream provider fails mid-generation)
 ///   becomes an error built from the choice's `error`, else the top-level `error`
 ///   (a `null` value counts as absent).
-/// - In both cases the provider's numeric `code` picks the [`APIError`] variant:
-///   400/413/422 invalid request, 401 authentication, 402/403 permission and
-///   404 not found are not retried; anything else (429, 408, 5xx, string codes,
-///   no code) is an [`APIError::ServerError`] and stays retryable.
+/// - In both cases the provider's numeric `code` picks the [`APIError`] variant
+///   through [`classify_provider_status`]: 401 authentication, 402/403
+///   permission, 404 not found, and every other numeric 4xx except 408 and 429
+///   are not retried. 408, 429, 503, other 5xx, string codes, and a missing
+///   code are an [`APIError::ServerError`] and stay retryable. This path has
+///   no rate-limit variant, so 429 and 503 stay server errors here.
 /// - Any other unknown value is mapped to [`FinishReason::Other`] and logged.
 pub(crate) fn normalize_finish_reasons(json: &mut Value) -> Result<(), APIError> {
     let top_level_error = json.get("error").filter(|e| !e.is_null()).cloned();
@@ -124,17 +126,47 @@ pub(crate) fn normalize_finish_reasons(json: &mut Value) -> Result<(), APIError>
     Ok(())
 }
 
+/// Classification of a numeric provider `code`.
+///
+/// Shared by the non-stream mapping ([`provider_error`]) and the SSE open
+/// mapping ([`chat_error_from_provider_payload`]).
+enum ProviderStatusClass {
+    InvalidRequest,
+    Authentication,
+    Permission,
+    NotFound,
+    /// 408, 429, 503, and every other 5xx.
+    Retryable,
+}
+
+fn classify_provider_status(status: u64) -> ProviderStatusClass {
+    match status {
+        401 => ProviderStatusClass::Authentication,
+        402 | 403 => ProviderStatusClass::Permission,
+        404 => ProviderStatusClass::NotFound,
+        408 | 429 => ProviderStatusClass::Retryable,
+        400..=499 => ProviderStatusClass::InvalidRequest,
+        _ => ProviderStatusClass::Retryable,
+    }
+}
+
 /// Map a provider error object to an [`APIError`], using its numeric `code`
 /// (OpenRouter mirrors the HTTP status there) so deterministic client errors
 /// are not retried.
+///
+/// 429 and 503 stay [`APIError::ServerError`]. [`APIError`] has no rate-limit
+/// variant; that variant is still retryable in `LlmClient::chat`.
 fn provider_error(prefix: &str, error: &Value) -> APIError {
     let message = format!("{}: {}", prefix, describe_provider_error(error));
-    match error.get("code").and_then(Value::as_u64) {
-        Some(400 | 413 | 422) => APIError::InvalidRequestError(message),
-        Some(401) => APIError::AuthenticationError(message),
-        Some(402 | 403) => APIError::PermissionError(message),
-        Some(404) => APIError::NotFoundError(message),
-        _ => APIError::ServerError(message),
+    let Some(status) = error.get("code").and_then(Value::as_u64) else {
+        return APIError::ServerError(message);
+    };
+    match classify_provider_status(status) {
+        ProviderStatusClass::InvalidRequest => APIError::InvalidRequestError(message),
+        ProviderStatusClass::Authentication => APIError::AuthenticationError(message),
+        ProviderStatusClass::Permission => APIError::PermissionError(message),
+        ProviderStatusClass::NotFound => APIError::NotFoundError(message),
+        ProviderStatusClass::Retryable => APIError::ServerError(message),
     }
 }
 
@@ -150,28 +182,34 @@ fn is_error_only_payload(json: &Value) -> bool {
 
 /// Map a provider `error` object from an error-only SSE payload to [`ChatError`].
 ///
-/// Numeric 429 and 503 are [`ChatError::RateLimited`]. Numeric 408 stays a
-/// retryable [`APIError::ServerError`]. Every other numeric 4xx is a
-/// non-retryable client error so the outer loop does not repeat the POST.
-/// Other 5xx, string codes, and a missing code stay [`APIError::ServerError`].
+/// Uses [`classify_provider_status`]. Numeric 429 and 503 are
+/// [`ChatError::RateLimited`]. Numeric 408 and other 5xx stay a retryable
+/// [`APIError::ServerError`]. Every other numeric 4xx is a non-retryable
+/// client error so the outer loop does not repeat the POST. String codes and
+/// a missing code stay [`APIError::ServerError`].
 fn chat_error_from_provider_payload(error: &Value) -> ChatError {
     let message = format!(
         "provider returned an error: {}",
         describe_provider_error(error)
     );
-    match error.get("code").and_then(Value::as_u64) {
-        Some(status @ (429 | 503)) => {
-            ChatError::RateLimited(RateLimitedError::new(status as u16, None, message))
-        }
-        Some(400 | 413 | 422) => ChatError::Api(APIError::InvalidRequestError(message)),
-        Some(401) => ChatError::Api(APIError::AuthenticationError(message)),
-        Some(402 | 403) => ChatError::Api(APIError::PermissionError(message)),
-        Some(404) => ChatError::Api(APIError::NotFoundError(message)),
-        // 408 is excluded: it stays on the ServerError fallback below.
-        Some(status @ 400..=499) if status != 408 => {
+    let Some(status) = error.get("code").and_then(Value::as_u64) else {
+        return ChatError::Api(APIError::ServerError(message));
+    };
+    match classify_provider_status(status) {
+        ProviderStatusClass::InvalidRequest => {
             ChatError::Api(APIError::InvalidRequestError(message))
         }
-        _ => ChatError::Api(provider_error("provider returned an error", error)),
+        ProviderStatusClass::Authentication => {
+            ChatError::Api(APIError::AuthenticationError(message))
+        }
+        ProviderStatusClass::Permission => ChatError::Api(APIError::PermissionError(message)),
+        ProviderStatusClass::NotFound => ChatError::Api(APIError::NotFoundError(message)),
+        ProviderStatusClass::Retryable => match status {
+            429 | 503 => {
+                ChatError::RateLimited(RateLimitedError::new(status as u16, None, message))
+            }
+            _ => ChatError::Api(APIError::ServerError(message)),
+        },
     }
 }
 
@@ -1215,50 +1253,97 @@ mod tests {
 
     #[test]
     fn error_only_provider_payload_classifies_status_codes() {
-        fn mapped(code: Option<serde_json::Value>) -> ChatError {
+        fn error_value(code: Option<serde_json::Value>) -> Value {
             let mut error = serde_json::json!({"message": "nope"});
             if let Some(code) = code {
                 error["code"] = code;
             }
-            chat_error_from_provider_payload(&error)
+            error
+        }
+        fn sse(code: Option<serde_json::Value>) -> ChatError {
+            chat_error_from_provider_payload(&error_value(code))
+        }
+        fn non_stream(code: Option<serde_json::Value>) -> APIError {
+            provider_error("provider returned an error", &error_value(code))
         }
 
+        for code in [400_u64, 415] {
+            let code = Some(serde_json::json!(code));
+            assert!(matches!(
+                sse(code.clone()),
+                ChatError::Api(APIError::InvalidRequestError(_))
+            ));
+            assert!(matches!(non_stream(code), APIError::InvalidRequestError(_)));
+        }
         assert!(matches!(
-            mapped(Some(serde_json::json!(415))),
-            ChatError::Api(APIError::InvalidRequestError(_))
+            sse(Some(serde_json::json!(401))),
+            ChatError::Api(APIError::AuthenticationError(_))
         ));
         assert!(matches!(
-            mapped(Some(serde_json::json!(400))),
-            ChatError::Api(APIError::InvalidRequestError(_))
+            non_stream(Some(serde_json::json!(401))),
+            APIError::AuthenticationError(_)
         ));
+        for code in [402_u64, 403] {
+            let code = Some(serde_json::json!(code));
+            assert!(matches!(
+                sse(code.clone()),
+                ChatError::Api(APIError::PermissionError(_))
+            ));
+            assert!(matches!(non_stream(code), APIError::PermissionError(_)));
+        }
         assert!(matches!(
-            mapped(Some(serde_json::json!(404))),
+            sse(Some(serde_json::json!(404))),
             ChatError::Api(APIError::NotFoundError(_))
         ));
         assert!(matches!(
-            mapped(Some(serde_json::json!(408))),
+            non_stream(Some(serde_json::json!(404))),
+            APIError::NotFoundError(_)
+        ));
+        assert!(matches!(
+            sse(Some(serde_json::json!(408))),
             ChatError::Api(APIError::ServerError(_))
         ));
-        match mapped(Some(serde_json::json!(429))) {
+        assert!(matches!(
+            non_stream(Some(serde_json::json!(408))),
+            APIError::ServerError(_)
+        ));
+        match sse(Some(serde_json::json!(429))) {
             ChatError::RateLimited(rate_limited) => assert_eq!(rate_limited.status, 429),
             other => panic!("expected RateLimited, got {other:?}"),
         }
         assert!(matches!(
-            mapped(Some(serde_json::json!(500))),
+            non_stream(Some(serde_json::json!(429))),
+            APIError::ServerError(_)
+        ));
+        assert!(matches!(
+            sse(Some(serde_json::json!(500))),
             ChatError::Api(APIError::ServerError(_))
         ));
-        match mapped(Some(serde_json::json!(503))) {
+        assert!(matches!(
+            non_stream(Some(serde_json::json!(500))),
+            APIError::ServerError(_)
+        ));
+        match sse(Some(serde_json::json!(503))) {
             ChatError::RateLimited(rate_limited) => assert_eq!(rate_limited.status, 503),
             other => panic!("expected RateLimited, got {other:?}"),
         }
         assert!(matches!(
-            mapped(Some(serde_json::json!("server_error"))),
+            non_stream(Some(serde_json::json!(503))),
+            APIError::ServerError(_)
+        ));
+        assert!(matches!(
+            sse(Some(serde_json::json!("server_error"))),
             ChatError::Api(APIError::ServerError(_))
         ));
         assert!(matches!(
-            mapped(None),
+            non_stream(Some(serde_json::json!("server_error"))),
+            APIError::ServerError(_)
+        ));
+        assert!(matches!(
+            sse(None),
             ChatError::Api(APIError::ServerError(_))
         ));
+        assert!(matches!(non_stream(None), APIError::ServerError(_)));
     }
 
     #[test]
