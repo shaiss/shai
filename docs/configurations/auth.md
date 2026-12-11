@@ -186,12 +186,12 @@ Not covered: a step in which a tool call was denied, and the agent's final answe
 
 ## Secrets
 
-Secrets are kept out of what is sent to model providers. This is on by default. Before a request leaves the process, each secret in it is replaced by a placeholder such as `__SHAI_SECRET_1__`: in the system prompt, in your messages, in the model's earlier answers and tool calls, and in tool results (the output of `bash`, the contents of a file that was read). When the model answers, placeholders it repeats are put back to the real value, in its text and in the arguments of its tool calls, so a tool it asks to run gets the value it needs. The conversation kept in memory and in saved sessions holds the real values; only the copy that is sent is scrubbed.
+Secrets are kept out of what is sent to model providers. This is on by default. Before a request leaves the process, each secret in it is replaced by a placeholder such as `__SHAI_SECRET_1__`: in the system prompt, in your messages, in the model's earlier answers and tool calls, and in tool results (the output of `bash`, the contents of a file that was read). When the model answers, placeholders it repeats in the arguments of a tool call are put back to the real value, so a tool it asks to run gets the value it needs. Only the placeholders that went out with the request being answered are put back, and only in tool-call arguments: a placeholder in the text of an answer stays as it is. Each client (so each session of `shai serve`) keeps its own placeholders. The conversation kept in memory and in saved sessions holds the real values in what was sent and in the tool calls; only the copy that is sent is scrubbed.
 
 What counts as a secret:
 
-- The value of every environment variable whose name says it holds a credential (a name with a part ending in `KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `PAT`, `AUTH`, `CREDENTIAL(S)`, `PRIVATE` or `OAUTH`), the password of a `scheme://user:password@host` value in any variable, and the API keys and MCP access tokens in this config file. Values shorter than 8 characters, and values that are paths, are not treated as known.
-- Text that is a credential by its form: GitHub, GitLab, OpenAI and Anthropic keys, AWS access key ids, Google API keys, Slack, npm, Stripe and Hugging Face tokens, SendGrid keys, JSON Web Tokens, `Bearer` values and PEM private key blocks. There is no entropy rule, so identifiers such as `token_expiry_seconds` stay readable.
+- The value of every environment variable whose name says it holds a credential (a name with a part ending in `SECRET`, `TOKEN`, `PASSWORD`, `OAUTH` or `API_KEY`-like, or a part that is exactly `KEY`, `PASS`, `PAT`, `AUTH`, `PRIVATE` or `CREDENTIAL(S)`; `HOTKEY` or `BYPASS` are not), the password of a `scheme://user:password@host` value in any variable, and the API keys and MCP access tokens in this config file. Values shorter than 8 characters, and values that are paths, are not treated as known. For the names that only suggest a credential (`KEY`, `PASS`, `PAT`, `AUTH`, `PRIVATE`, `CREDENTIAL(S)`), a value that is a few lowercase words, a boolean, a number or a URL without credentials is left alone. A value that is a plain word is replaced only where it stands alone, not inside a longer word.
+- Text that is a credential by its form: GitHub, GitLab, OpenAI and Anthropic keys, AWS access key ids, Google API keys, Slack, npm, Stripe and Hugging Face tokens, SendGrid keys, JSON Web Tokens, `Bearer` values and PEM private key blocks (a block whose end is missing is replaced from its start to the end of the text). There is no entropy rule, so identifiers such as `token_expiry_seconds` stay readable.
 
 To turn it off, in your own config file:
 
@@ -199,7 +199,7 @@ To turn it off, in your own config file:
 "secrets": { "scrub": false }
 ```
 
-or set `SHAI_SECRET_SCRUB=0` (also `false`, `off`, `no`) in the environment, which wins over the file. A `secrets` section that is invalid or given twice leaves scrubbing on, and a config pulled from a URL cannot turn it off.
+or set `SHAI_SECRET_SCRUB=0` (also `false`, `off`, `no`) in the environment, which wins over the file. The variable is read when the session's client is created, not again afterwards. With debug logging on, a request that had values replaced logs how many and the names of the variables they came from, never the values. A `secrets` section that is invalid or given twice leaves scrubbing on, and a config pulled from a URL cannot turn it off.
 
 Limits: a secret the rules above do not know (a short value, one in a variable whose name does not look like a credential, one that is not in a well-known shape) is sent as it is. A reply that is streamed is passed on as it arrives, and placeholders in it are not put back. A secret that a tool call writes to disk in a changed form (encoded, split) is no longer recognised. A placeholder never reveals anything about the secret: it is a counter.
 

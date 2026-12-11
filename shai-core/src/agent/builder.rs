@@ -319,7 +319,7 @@ impl AgentBuilder {
         // them out of provider requests as well.
         for (name, value) in &builder.redaction_secrets {
             if shai_llm::secrets::is_secret_env_name(name) || name == "MCP_ACCESS_TOKEN" {
-                shai_llm::secrets::global().remember(value);
+                shai_llm::secrets::remember(value);
             }
         }
         Ok(builder

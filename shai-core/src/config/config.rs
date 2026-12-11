@@ -353,18 +353,17 @@ impl ShaiConfig {
         }
     }
 
-    /// Apply the `secrets` section to the process-wide scrubber, and have it
-    /// know the credentials of the configured MCP servers.
+    /// Apply the `secrets` section to the scrubbers of the process, and have
+    /// them know the credentials of the configured MCP servers.
     ///
     /// Called by [`Self::set_env_vars`]: the config whose provider the
     /// process exports is the one whose setting applies.
     pub fn apply_secret_scrubbing(&self) {
-        let scrubber = shai_llm::secrets::global();
-        scrubber.set_enabled(super::secrets::scrub_enabled(&self.secrets));
+        shai_llm::secrets::set_enabled(super::secrets::scrub_enabled(&self.secrets));
         for mcp in self.mcp_configs.values() {
             for (name, value) in crate::advisor::mcp_settings(mcp) {
                 if name == "MCP_ACCESS_TOKEN" {
-                    scrubber.remember(&value);
+                    shai_llm::secrets::remember(&value);
                 }
             }
         }

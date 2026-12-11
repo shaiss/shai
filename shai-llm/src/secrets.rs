@@ -8,41 +8,92 @@
 //! user, assistant text and tool-call arguments, tool results) goes through a
 //! [`SecretScrubber`], which replaces each secret with a placeholder such as
 //! `__SHAI_SECRET_1__`. When the answer comes back, placeholders the model
-//! repeats are put back to the real value, in the text and in the arguments
-//! of the tool calls, so a tool the model asks to run still gets the value it
-//! needs. The conversation kept in memory therefore always holds the real
-//! values; only the copy that is sent is scrubbed.
+//! repeats in the arguments of a tool call are put back to the real value, so
+//! a tool the model asks to run still gets the value it needs. The text of an
+//! answer is left as it is: a placeholder in it is never expanded. The
+//! conversation kept in memory therefore holds the real values in what was
+//! sent and the tool calls, and only the copy that is sent is scrubbed.
 //!
 //! What counts as a secret:
 //!
 //! * **Known values.** The value of every environment variable whose name
-//!   says it holds a credential (see [`is_secret_env_name`]), the password of
+//!   says it holds a credential (see [`is_secret_env_name`]; for a name that
+//!   only suggests one, such as `SERVICE_KEY`, a value that is a plain word, a
+//!   boolean, a number or a URL without credentials is left alone), the password of
 //!   a `scheme://user:password@host` value in any variable, and the values
 //!   handed to [`SecretScrubber::remember`] (provider API keys from the
 //!   config, for example). A value shorter than [`MIN_SECRET_LEN`] is not
-//!   treated as known: it cannot be told apart from ordinary text.
+//!   treated as known: it cannot be told apart from ordinary text. A known
+//!   value that is a plain word is replaced only where it stands alone, not
+//!   inside a longer word.
 //! * **Shapes.** Text that is a credential by its form: vendor-prefixed API
 //!   keys and tokens (OpenAI, Anthropic, GitHub, GitLab, AWS, Google, Slack,
 //!   npm, Stripe, Hugging Face, SendGrid), JSON Web Tokens, `Bearer` values
 //!   and PEM private key blocks. There is no generic entropy rule, so that
 //!   ordinary identifiers stay readable.
 //!
-//! A placeholder stands for the same secret for the life of the process, so
-//! the model sees a stable name across turns. It carries no information about
-//! the secret: it is a counter, not a hash.
+//! Placeholders belong to one scrubber, and every [`crate::LlmClient`] has its
+//! own (so, in a server, every session has its own): a placeholder stands for
+//! the same secret for the life of that scrubber, so the model sees a stable
+//! name across turns, and one that a scrubber never handed out is never
+//! expanded. A placeholder carries no information about the secret: it is a
+//! counter, not a hash. What the scrubbers share process-wide is only the list
+//! of values to treat as secrets and the on/off setting (see [`remember`] and
+//! [`set_enabled`]), never a placeholder.
+//!
+//! What is put back is limited to the arguments of the tool calls in the
+//! answer to a request, and to the placeholders that went into that request.
 //!
 //! Scrubbing is on by default. It is turned off with
-//! [`SecretScrubber::set_enabled`], or for the whole process by setting
-//! `SHAI_SECRET_SCRUB` to `0`, `false`, `off` or `no`.
+//! [`SecretScrubber::set_enabled`], or by setting `SHAI_SECRET_SCRUB` to `0`,
+//! `false`, `off` or `no`. The variable is read when a scrubber is created
+//! (with its client), not again afterwards.
+//!
+//! The log (at debug level) says how many values were replaced in a request
+//! and which variables or kinds of value they came from, never the values.
 
 use openai_dive::v1::resources::chat::{
     ChatCompletionParameters, ChatCompletionResponse, ChatMessage, ChatMessageContent,
     ChatMessageContentPart,
 };
 use regex::{Regex, RegexBuilder};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
+
+/// What the scrubbers of a process have in common: values the configuration
+/// says are secrets, and whether scrubbing is on. It holds no placeholder.
+struct Shared {
+    enabled: AtomicBool,
+    remembered: Mutex<Vec<String>>,
+}
+
+static SHARED: Shared = Shared {
+    enabled: AtomicBool::new(true),
+    remembered: Mutex::new(Vec::new()),
+};
+
+/// Treat `value` as a secret from now on in every scrubber of the process
+/// that reads the process environment (the ones of [`crate::LlmClient`]s).
+pub fn remember(value: &str) {
+    let value = value.trim();
+    if !can_be_known(value) {
+        return;
+    }
+    let mut remembered = SHARED
+        .remembered
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !remembered.iter().any(|known| known == value) {
+        remembered.push(value.to_string());
+    }
+}
+
+/// Turn scrubbing on or off in every scrubber of the process that reads the
+/// process environment. [`DISABLE_ENV`] still turns it off.
+pub fn set_enabled(enabled: bool) {
+    SHARED.enabled.store(enabled, Ordering::Relaxed);
+}
 
 /// Environment variable that turns scrubbing off for the whole process.
 pub const DISABLE_ENV: &str = "SHAI_SECRET_SCRUB";
@@ -57,34 +108,88 @@ static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"__SHAI_SECRET_[0-9]+__").expect("valid placeholder regex"));
 
 /// Words that, at the end of a part of a variable name, say the value is a
-/// credential: `OPENAI_API_KEY`, `GITHUB_TOKEN`, `DB_PASSWORD`, `APIKEY`.
-const SECRET_NAME_WORDS: &[&str] = &[
-    "KEY",
+/// credential: `GITHUB_TOKEN`, `DB_PASSWORD`, `APP_SECRET`, `OPENAIAPIKEY`.
+const STRONG_NAME_WORDS: &[&str] = &[
     "SECRET",
     "TOKEN",
     "PASSWORD",
     "PASSWD",
+    "PASSPHRASE",
+    "OAUTH",
+    "APIKEY",
+    "ACCESSKEY",
+    "SECRETKEY",
+    "PRIVATEKEY",
+    "SIGNINGKEY",
+    "MASTERKEY",
+    "ENCRYPTIONKEY",
+];
+
+/// Words that say so only when they are a whole part of the name:
+/// `SERVICE_KEY`, `NPM_AUTH`, `GITHUB_PAT`. Their value has to look like a
+/// credential too (see [`is_plain_value`]). `HOTKEY`, `COMPAT` and `BYPASS`
+/// are not among the names.
+const WEAK_NAME_WORDS: &[&str] = &[
+    "KEY",
     "PASS",
     "PAT",
     "AUTH",
+    "PRIVATE",
     "CREDENTIAL",
     "CREDENTIALS",
-    "PRIVATE",
-    "OAUTH",
 ];
 
-/// Names that match [`SECRET_NAME_WORDS`] but hold no secret.
+/// Words that make `KEY`, after them, a credential: `API_KEY`.
+const KEY_QUALIFIERS: &[&str] = &[
+    "API",
+    "ACCESS",
+    "SECRET",
+    "PRIVATE",
+    "SIGNING",
+    "MASTER",
+    "ENCRYPTION",
+    "AUTH",
+    "SSH",
+    "GPG",
+];
+
+/// Names that match the words above but hold no secret.
 const PLAIN_NAMES: &[&str] = &["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "PWD", "OLDPWD"];
+
+/// How surely a variable name says it holds a credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NameKind {
+    Strong,
+    Weak,
+}
+
+fn secret_name_kind(name: &str) -> Option<NameKind> {
+    let upper = name.to_ascii_uppercase();
+    if PLAIN_NAMES.contains(&upper.as_str()) {
+        return None;
+    }
+    let parts: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect();
+    let mut kind = None;
+    for (at, part) in parts.iter().enumerate() {
+        if STRONG_NAME_WORDS.iter().any(|word| part.ends_with(word)) {
+            return Some(NameKind::Strong);
+        }
+        if *part == "KEY" && at > 0 && KEY_QUALIFIERS.contains(&parts[at - 1]) {
+            return Some(NameKind::Strong);
+        }
+        if WEAK_NAME_WORDS.contains(part) {
+            kind = Some(NameKind::Weak);
+        }
+    }
+    kind
+}
 
 /// True if a variable with this name is taken to hold a credential.
 pub fn is_secret_env_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    if PLAIN_NAMES.contains(&upper.as_str()) {
-        return false;
-    }
-    upper
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| SECRET_NAME_WORDS.iter().any(|word| part.ends_with(word)))
+    secret_name_kind(name).is_some()
 }
 
 /// The password of a `scheme://user:password@host` value, if it has one.
@@ -133,6 +238,8 @@ fn can_be_known(value: &str) -> bool {
 
 /// A credential recognized by its form.
 struct Shape {
+    /// What it is, for the log.
+    name: &'static str,
     regex: Regex,
     /// Capture group holding the secret (0 for the whole match).
     group: usize,
@@ -144,47 +251,99 @@ struct Shape {
 }
 
 static SHAPES: LazyLock<Vec<Shape>> = LazyLock::new(|| {
-    let shape = |pattern: &str, group: usize, mixed: bool, bounded: bool| Shape {
-        regex: Regex::new(pattern).expect("valid secret shape"),
-        group,
-        mixed,
-        bounded,
-    };
+    let shape =
+        |name: &'static str, pattern: &str, group: usize, mixed: bool, bounded: bool| Shape {
+            name,
+            regex: Regex::new(pattern).expect("valid secret shape"),
+            group,
+            mixed,
+            bounded,
+        };
     vec![
         // GitHub, GitLab, OpenAI and Anthropic keys.
+        // Case is folded for ASCII only.
         shape(
-            r"(?i)gh[opusr]_[a-z0-9_]{36,}|github_pat_[a-z0-9_]{36,}|glpat-[a-z0-9_-]{20,}|sk-proj-[a-z0-9_-]{36,}|sk-ant-[a-z0-9_-]{36,}|sk-[a-z0-9_-]{48,}",
+            "GitHub, GitLab, OpenAI or Anthropic key",
+            r"(?i-u:gh[opusr]_[a-z0-9_]{36,}|github_pat_[a-z0-9_]{36,}|glpat-[a-z0-9_-]{20,}|sk-proj-[a-z0-9_-]{36,}|sk-ant-[a-z0-9_-]{36,}|sk-[a-z0-9_-]{48,})",
             0,
             true,
             true,
         ),
         // AWS access key ids.
-        shape(r"(?:AKIA|ASIA)[A-Z0-9]{16}", 0, false, true),
+        shape(
+            "AWS access key id",
+            r"(?:AKIA|ASIA)[A-Z0-9]{16}",
+            0,
+            false,
+            true,
+        ),
         // Google API keys.
-        shape(r"AIza[A-Za-z0-9_-]{30,}", 0, false, true),
+        shape("Google API key", r"AIza[A-Za-z0-9_-]{30,}", 0, false, true),
         // Slack tokens.
-        shape(r"xox[abprs]-[A-Za-z0-9-]{10,}", 0, false, true),
+        shape(
+            "Slack token",
+            r"xox[abprs]-[A-Za-z0-9-]{10,}",
+            0,
+            false,
+            true,
+        ),
         // npm tokens.
-        shape(r"npm_[A-Za-z0-9]{30,}", 0, false, true),
+        shape("npm token", r"npm_[A-Za-z0-9]{30,}", 0, false, true),
         // Stripe keys and webhook secrets.
-        shape(r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}", 0, false, true),
-        shape(r"whsec_[A-Za-z0-9]{20,}", 0, false, true),
+        shape(
+            "Stripe key",
+            r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{20,}",
+            0,
+            false,
+            true,
+        ),
+        shape(
+            "Stripe webhook secret",
+            r"whsec_[A-Za-z0-9]{20,}",
+            0,
+            false,
+            true,
+        ),
         // Hugging Face tokens.
-        shape(r"hf_[A-Za-z0-9]{30,}", 0, false, true),
+        shape("Hugging Face token", r"hf_[A-Za-z0-9]{30,}", 0, false, true),
         // SendGrid keys.
-        shape(r"SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}", 0, false, true),
+        shape(
+            "SendGrid key",
+            r"SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}",
+            0,
+            false,
+            true,
+        ),
         // JSON Web Tokens.
         shape(
+            "JSON Web Token",
             r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
             0,
             false,
             true,
         ),
         // The value of a bearer authorization.
-        shape(r"(?i)\bBearer ([A-Za-z0-9._~+/=-]{20,})", 1, false, true),
+        shape(
+            "Bearer value",
+            r"\b(?i-u:Bearer) ([A-Za-z0-9._~+/=-]{20,})",
+            1,
+            false,
+            true,
+        ),
         // PEM private key blocks.
         shape(
+            "PEM private key",
             r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+            0,
+            false,
+            false,
+        ),
+        // The same cut short: the end of the block is missing (truncated
+        // output). Everything from the start of the block on is taken, and
+        // it comes after the complete blocks, which are already replaced.
+        shape(
+            "PEM private key (cut short)",
+            r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*",
             0,
             false,
             false,
@@ -205,7 +364,9 @@ fn has_mixed_characters(token: &str) -> bool {
         .find(|p| lower.starts_with(*p))
         .map(|p| p.len())
         .unwrap_or(if lower.starts_with("gh") { 4 } else { 3 });
-    let rest = &token[prefix.min(token.len())..];
+    // `get` and not a slice, so that no text can make this fail. A token
+    // that cannot be cut there is judged whole.
+    let rest = token.get(prefix..).unwrap_or(token);
     [
         rest.chars().any(|c| c.is_ascii_lowercase()),
         rest.chars().any(|c| c.is_ascii_uppercase()),
@@ -218,22 +379,88 @@ fn has_mixed_characters(token: &str) -> bool {
         >= 2
 }
 
-/// Where the known values were last matched from.
+/// A value known to be a secret, and where it came from (a variable name or
+/// a kind of value, for the log: never the value itself).
+#[derive(Clone, PartialEq, Eq)]
+struct Known {
+    value: String,
+    label: String,
+}
+
+/// Biggest compiled pattern for the known values.
+const REGEX_SIZE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Characters that make a word: a known value that is itself a plain word
+/// is not replaced inside a longer one.
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// How many kinds of characters `value` has: lower case, upper case, digits,
+/// anything else.
+fn character_kinds(value: &str) -> usize {
+    [
+        value.chars().any(|c| c.is_ascii_lowercase()),
+        value.chars().any(|c| c.is_ascii_uppercase()),
+        value.chars().any(|c| c.is_ascii_digit()),
+        value.chars().any(|c| !c.is_ascii_alphanumeric()),
+    ]
+    .iter()
+    .filter(|kind| **kind)
+    .count()
+}
+
+/// True if `value` looks like ordinary text rather than a credential: a
+/// boolean, a number, a URL without credentials, or a few lowercase words.
+fn is_plain_value(value: &str) -> bool {
+    static BARE_URL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[A-Za-z][A-Za-z0-9+.\-]*://[^/?#@\s]*(?:[/?#]|$)")
+            .expect("valid bare url regex")
+    });
+    let lower = value.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "none" | "enabled" | "disabled"
+    ) {
+        return true;
+    }
+    if !value.is_empty() && value.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return true;
+    }
+    if BARE_URL.is_match(value) {
+        return true;
+    }
+    value.len() <= 24
+        && value.chars().any(|c| c.is_ascii_lowercase())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || matches!(c, '-' | '_' | '.' | '/' | ' ' | ':'))
+}
+
+/// True if `value` is replaced only where it stands alone, not inside a
+/// longer word: a plain value, or one made of a single kind of character.
+fn needs_boundaries(value: &str) -> bool {
+    character_kinds(value) <= 1 || is_plain_value(value)
+}
+
+/// The known values, ready to be looked for in a text.
 struct Matcher {
-    secrets: Vec<String>,
+    known: Vec<Known>,
     /// Text to look for, and the secret it stands for: each secret as it is
     /// and, when that differs, as it is written inside a JSON string.
     needles: HashMap<String, usize>,
+    /// Whether the secret at the same index is left alone inside a word.
+    boundaries: Vec<bool>,
     regex: Option<Regex>,
 }
 
 impl Matcher {
-    fn new(secrets: Vec<String>) -> Self {
+    fn new(known: Vec<Known>, one_by_one: bool) -> Self {
         let mut needles: HashMap<String, usize> = HashMap::new();
-        for (index, secret) in secrets.iter().enumerate() {
-            needles.entry(secret.clone()).or_insert(index);
-            let escaped = json_escaped(secret);
-            if escaped != *secret {
+        for (index, secret) in known.iter().enumerate() {
+            needles.entry(secret.value.clone()).or_insert(index);
+            let escaped = json_escaped(&secret.value);
+            if escaped != secret.value {
                 needles.entry(escaped).or_insert(index);
             }
         }
@@ -241,7 +468,7 @@ impl Matcher {
         // Longest first, so that a secret that holds another is replaced
         // whole.
         ordered.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-        let regex = (!ordered.is_empty())
+        let regex = (!ordered.is_empty() && !one_by_one)
             .then(|| {
                 let pattern = ordered
                     .iter()
@@ -249,16 +476,84 @@ impl Matcher {
                     .collect::<Vec<_>>()
                     .join("|");
                 RegexBuilder::new(&pattern)
-                    .size_limit(64 * 1024 * 1024)
+                    .size_limit(REGEX_SIZE_LIMIT)
                     .build()
                     .ok()
             })
             .flatten();
+        let boundaries = known
+            .iter()
+            .map(|secret| needs_boundaries(&secret.value))
+            .collect();
         Self {
-            secrets,
+            known,
             needles,
+            boundaries,
             regex,
         }
+    }
+
+    /// True if the match `start..end` of the secret at `index` may be
+    /// replaced.
+    fn accepts(&self, text: &str, start: usize, end: usize, index: usize) -> bool {
+        if !self.boundaries[index] {
+            return true;
+        }
+        let before = text.get(..start).and_then(|s| s.chars().next_back());
+        let after = text.get(end..).and_then(|s| s.chars().next());
+        !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
+    }
+
+    /// Where the known values are in `text`: `(start, end, index)`, in
+    /// order, not overlapping.
+    fn find(&self, text: &str) -> Vec<(usize, usize, usize)> {
+        let mut found = Vec::new();
+        match &self.regex {
+            Some(regex) => {
+                let mut at = 0;
+                while at <= text.len() {
+                    let Some(hit) = regex.find_at(text, at) else {
+                        break;
+                    };
+                    let index = self.needles[hit.as_str()];
+                    if self.accepts(text, hit.start(), hit.end(), index) {
+                        found.push((hit.start(), hit.end(), index));
+                        at = hit.end();
+                    } else {
+                        // Look again from the next character.
+                        let width = text[hit.start()..]
+                            .chars()
+                            .next()
+                            .map_or(1, |c| c.len_utf8());
+                        at = hit.start() + width;
+                    }
+                }
+            }
+            // Too many or too large values for one pattern: look for each
+            // one, then keep the first of those that overlap, the longest
+            // first. The text is read once, so that nothing that is put in
+            // is looked at again.
+            None => {
+                let mut candidates = Vec::new();
+                for (needle, index) in &self.needles {
+                    for (start, _) in text.match_indices(needle.as_str()) {
+                        let end = start + needle.len();
+                        if self.accepts(text, start, end, *index) {
+                            candidates.push((start, end, *index));
+                        }
+                    }
+                }
+                candidates.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
+                let mut last = 0;
+                for candidate in candidates {
+                    if candidate.0 >= last {
+                        last = candidate.1;
+                        found.push(candidate);
+                    }
+                }
+            }
+        }
+        found
     }
 }
 
@@ -272,37 +567,108 @@ fn json_escaped(text: &str) -> String {
         .to_string()
 }
 
+/// The placeholders that were put into one request, and so the only ones
+/// that may be put back into the answer to it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Placeholders(HashSet<String>);
+
+impl Placeholders {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn contains(&self, placeholder: &str) -> bool {
+        self.0.contains(placeholder)
+    }
+}
+
 #[derive(Default)]
 struct State {
     remembered: Vec<String>,
     by_secret: HashMap<String, String>,
     by_placeholder: HashMap<String, String>,
+    /// What each placeholder put into the request being scrubbed stands for,
+    /// by kind: for the log.
+    emitted: BTreeMap<String, String>,
+    /// Those of them that are in the text that goes out.
+    visible: HashSet<String>,
     matcher: Option<Matcher>,
+    /// Look for the known values one by one, as when they do not fit in one
+    /// pattern: for tests of that case.
+    one_by_one: bool,
 }
 
 impl State {
-    fn placeholder(&mut self, secret: &str) -> String {
-        if let Some(existing) = self.by_secret.get(secret) {
-            return existing.clone();
-        }
-        let placeholder = format!("{PLACEHOLDER_PREFIX}{}__", self.by_secret.len() + 1);
-        self.by_secret
-            .insert(secret.to_string(), placeholder.clone());
-        self.by_placeholder
-            .insert(placeholder.clone(), secret.to_string());
+    /// The placeholder of `secret`, a value from `label` (a variable name
+    /// or a kind of value).
+    fn placeholder(&mut self, secret: &str, label: &str) -> String {
+        let placeholder = match self.by_secret.get(secret) {
+            Some(existing) => existing.clone(),
+            None => {
+                let placeholder = format!("{PLACEHOLDER_PREFIX}{}__", self.by_secret.len() + 1);
+                self.by_secret
+                    .insert(secret.to_string(), placeholder.clone());
+                self.by_placeholder
+                    .insert(placeholder.clone(), secret.to_string());
+                placeholder
+            }
+        };
+        self.emitted
+            .entry(placeholder.clone())
+            .or_insert_with(|| label.to_string());
         placeholder
     }
 
-    /// Bring the matcher up to date with `secrets`.
-    fn prepare(&mut self, secrets: Vec<String>) {
-        if self.matcher.as_ref().map(|m| &m.secrets) != Some(&secrets) {
-            self.matcher = Some(Matcher::new(secrets));
+    /// Bring the matcher up to date with `known`.
+    fn prepare(&mut self, known: Vec<Known>) {
+        if self.matcher.as_ref().map(|m| &m.known) != Some(&known) {
+            self.matcher = Some(Matcher::new(known, self.one_by_one));
         }
+    }
+
+    /// Start a request: nothing has been put into it yet.
+    fn begin_request(&mut self) {
+        self.emitted.clear();
+        self.visible.clear();
+    }
+
+    /// End a request: the placeholders that went out with it. The log gets
+    /// how many, and which variables or kinds of value they stand for.
+    fn finish_request(&mut self) -> Placeholders {
+        let visible = std::mem::take(&mut self.visible);
+        let emitted = std::mem::take(&mut self.emitted);
+        if !visible.is_empty() {
+            let mut sources: Vec<&str> = emitted
+                .iter()
+                .filter(|(placeholder, _)| visible.contains(*placeholder))
+                .map(|(_, label)| label.as_str())
+                .collect();
+            sources.sort_unstable();
+            sources.dedup();
+            tracing::debug!(
+                count = visible.len(),
+                sources = %sources.join(", "),
+                "secrets replaced by placeholders in a request"
+            );
+        }
+        Placeholders(visible)
     }
 
     fn scrub(&mut self, text: &str) -> String {
         let known = self.scrub_known(text);
-        self.scrub_shapes(known)
+        let out = self.scrub_shapes(known);
+        if !self.emitted.is_empty() {
+            for found in PLACEHOLDER.find_iter(&out) {
+                if self.emitted.contains_key(found.as_str()) {
+                    self.visible.insert(found.as_str().to_string());
+                }
+            }
+        }
+        out
     }
 
     fn scrub_known(&mut self, text: &str) -> String {
@@ -310,30 +676,14 @@ impl State {
             return text.to_string();
         };
         let mut out = String::with_capacity(text.len());
-        match &matcher.regex {
-            Some(regex) => {
-                let mut last = 0;
-                for found in regex.find_iter(text) {
-                    let secret = &matcher.secrets[matcher.needles[found.as_str()]];
-                    out.push_str(&text[last..found.start()]);
-                    out.push_str(&self.placeholder(secret));
-                    last = found.end();
-                }
-                out.push_str(&text[last..]);
-            }
-            // Too many or too large values for one pattern: one at a time.
-            None => {
-                out.push_str(text);
-                let mut needles: Vec<(&String, &usize)> = matcher.needles.iter().collect();
-                needles.sort_by_key(|needle| std::cmp::Reverse(needle.0.len()));
-                for (needle, index) in needles {
-                    if out.contains(needle.as_str()) {
-                        let placeholder = self.placeholder(&matcher.secrets[*index]);
-                        out = out.replace(needle.as_str(), &placeholder);
-                    }
-                }
-            }
+        let mut last = 0;
+        for (start, end, index) in matcher.find(text) {
+            let known = &matcher.known[index];
+            out.push_str(&text[last..start]);
+            out.push_str(&self.placeholder(&known.value, &known.label));
+            last = end;
         }
+        out.push_str(&text[last..]);
         self.matcher = Some(matcher);
         out
     }
@@ -360,7 +710,11 @@ impl State {
                     continue;
                 }
                 out.push_str(&text[last..secret.start()]);
-                out.push_str(&self.placeholder(secret.as_str()));
+                // A secret found by its shape can hold a known one that was
+                // already replaced: it stands for the whole, with the real
+                // values in it, so that it is put back as it was.
+                let whole = self.expanded(secret.as_str());
+                out.push_str(&self.placeholder(&whole, shape.name));
                 last = secret.end();
             }
             out.push_str(&text[last..]);
@@ -369,15 +723,39 @@ impl State {
         text
     }
 
-    fn restore(&self, text: &str, escape: bool) -> String {
+    /// `text` with the placeholders this state handed out replaced by their
+    /// secrets as they are. Only for the secrets themselves, never for text
+    /// that came from a model.
+    fn expanded(&self, text: &str) -> String {
         if self.by_placeholder.is_empty() || !text.contains(PLACEHOLDER_PREFIX) {
             return text.to_string();
         }
         PLACEHOLDER
             .replace_all(text, |found: &regex::Captures<'_>| {
                 match self.by_placeholder.get(&found[0]) {
-                    Some(secret) if escape => json_escaped(secret),
                     Some(secret) => secret.clone(),
+                    None => found[0].to_string(),
+                }
+            })
+            .into_owned()
+    }
+
+    /// `arguments`, the JSON of a tool call, with the placeholders of
+    /// `allowed` (those of the request it answers) replaced by their secret,
+    /// written as it is inside a JSON string so that the arguments stay valid
+    /// JSON. Any other placeholder is left as it is.
+    fn restore_arguments(&self, arguments: &str, allowed: &Placeholders) -> String {
+        if allowed.is_empty() || !arguments.contains(PLACEHOLDER_PREFIX) {
+            return arguments.to_string();
+        }
+        PLACEHOLDER
+            .replace_all(arguments, |found: &regex::Captures<'_>| {
+                match self
+                    .by_placeholder
+                    .get(&found[0])
+                    .filter(|_| allowed.contains(&found[0]))
+                {
+                    Some(secret) => json_escaped(secret),
                     None => found[0].to_string(),
                 }
             })
@@ -386,13 +764,17 @@ impl State {
 }
 
 /// Replaces secrets with placeholders on the way to a provider, and the
-/// placeholders with the secrets on the way back.
+/// placeholders in tool calls with the secrets on the way back.
+///
+/// The placeholders it hands out are its own: see the module documentation.
 pub struct SecretScrubber {
     enabled: AtomicBool,
     /// Turned off by [`DISABLE_ENV`], whatever [`Self::set_enabled`] says.
     disabled_by_env: bool,
     /// The environment the known values are read from; `None` for the
-    /// process environment, read again for every request.
+    /// process environment, read again for every request. Only a scrubber
+    /// that reads the process environment follows the process-wide
+    /// [`remember`] and [`set_enabled`].
     environment: Option<Vec<(String, String)>>,
     state: Mutex<State>,
 }
@@ -448,10 +830,13 @@ impl SecretScrubber {
     }
 
     pub fn is_enabled(&self) -> bool {
-        !self.disabled_by_env && self.enabled.load(Ordering::Relaxed)
+        !self.disabled_by_env
+            && self.enabled.load(Ordering::Relaxed)
+            && (self.environment.is_some() || SHARED.enabled.load(Ordering::Relaxed))
     }
 
-    /// Treat `value` as a secret from now on, wherever it is found.
+    /// Treat `value` as a secret from now on, wherever it is found, in what
+    /// this scrubber sends.
     pub fn remember(&self, value: &str) {
         let value = value.trim();
         if !can_be_known(value) {
@@ -470,7 +855,7 @@ impl SecretScrubber {
     }
 
     /// Every known secret, longest first.
-    fn known(&self, remembered: &[String]) -> Vec<String> {
+    fn known(&self, remembered: &[String]) -> Vec<Known> {
         let environment: Vec<(String, String)> = match &self.environment {
             Some(environment) => environment.clone(),
             None => std::env::vars_os()
@@ -482,23 +867,51 @@ impl SecretScrubber {
                 })
                 .collect(),
         };
-        let mut known: Vec<String> = Vec::new();
+        let mut known: Vec<Known> = Vec::new();
+        let mut add = |value: &str, label: &str| {
+            known.push(Known {
+                value: value.to_string(),
+                label: label.to_string(),
+            });
+        };
         for (name, value) in &environment {
             let trimmed = value.trim();
-            if is_secret_env_name(name) && can_be_known(trimmed) {
-                known.push(trimmed.to_string());
+            if let Some(kind) = secret_name_kind(name) {
+                // A name that is only suggestive of a credential does not
+                // make a plain word one.
+                let plain = kind == NameKind::Weak && is_plain_value(trimmed);
+                if can_be_known(trimmed) && !plain {
+                    add(trimmed, name);
+                }
             }
             if let Some(password) = url_password(trimmed) {
                 for form in [password.to_string(), percent_decoded(password)] {
                     if can_be_known(&form) {
-                        known.push(form);
+                        add(&form, &format!("{name} (password of a URL)"));
                     }
                 }
             }
         }
-        known.extend(remembered.iter().cloned());
-        known.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-        known.dedup();
+        for value in remembered {
+            add(value, "configured value");
+        }
+        if self.environment.is_none() {
+            for value in SHARED
+                .remembered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+            {
+                add(value, "configured value");
+            }
+        }
+        known.sort_by(|a, b| {
+            b.value
+                .len()
+                .cmp(&a.value.len())
+                .then(a.value.cmp(&b.value))
+        });
+        known.dedup_by(|a, b| a.value == b.value);
         known
     }
 
@@ -514,59 +927,65 @@ impl SecretScrubber {
         if !self.is_enabled() {
             return text.to_string();
         }
-        self.prepared().scrub(text)
+        let mut state = self.prepared();
+        state.begin_request();
+        let scrubbed = state.scrub(text);
+        state.finish_request();
+        scrubbed
     }
 
-    /// `text` with every placeholder this scrubber handed out replaced by
-    /// its secret.
-    pub fn restore_text(&self, text: &str) -> String {
-        self.lock().restore(text, false)
+    /// `arguments`, the JSON of a tool call, with the placeholders of
+    /// `allowed` (those of the request it answers) replaced by their secret,
+    /// JSON-escaped. There is no counterpart for plain text: a placeholder in
+    /// the text of an answer is never expanded, and neither is one that this
+    /// scrubber handed out for another request.
+    pub fn restore_arguments(&self, arguments: &str, allowed: &Placeholders) -> String {
+        self.lock().restore_arguments(arguments, allowed)
     }
 
-    /// Scrub every message of `request` before it is sent.
-    pub fn scrub_request(&self, request: &mut ChatCompletionParameters) {
+    /// Scrub every message of `request` before it is sent. The placeholders
+    /// that went into it are returned: they are the only ones that
+    /// [`Self::restore_response`] puts back into the answer to it.
+    pub fn scrub_request(&self, request: &mut ChatCompletionParameters) -> Placeholders {
         if !self.is_enabled() {
-            return;
+            return Placeholders::default();
         }
         let mut state = self.prepared();
+        state.begin_request();
         for message in &mut request.messages {
             scrub_message(&mut state, message);
         }
+        state.finish_request()
     }
 
-    /// Put the secrets back into what the model answered: its text and the
-    /// arguments of its tool calls.
-    pub fn restore_response(&self, response: &mut ChatCompletionResponse) {
-        let state = self.lock();
-        if state.by_placeholder.is_empty() {
+    /// Put the secrets back into the arguments of the tool calls the model
+    /// answered with, for the placeholders `given` for the request it
+    /// answers. Nothing else is touched: a placeholder in the text, the
+    /// reasoning or the refusal stays a placeholder.
+    pub fn restore_response(&self, response: &mut ChatCompletionResponse, given: &Placeholders) {
+        if given.is_empty() {
             return;
         }
+        let state = self.lock();
         for choice in &mut response.choices {
-            if let ChatMessage::Assistant {
-                content,
-                reasoning,
-                reasoning_content,
-                refusal,
-                tool_calls,
-                ..
-            } = &mut choice.message
-            {
-                if let Some(content) = content {
-                    map_content(content, &mut |text| state.restore(text, false));
-                }
-                for text in [reasoning, reasoning_content, refusal]
-                    .into_iter()
-                    .flatten()
-                {
-                    *text = state.restore(text, false);
-                }
+            if let ChatMessage::Assistant { tool_calls, .. } = &mut choice.message {
                 for call in tool_calls.iter_mut().flatten() {
                     // The arguments are JSON: a secret goes back in the form
                     // it takes inside a JSON string.
-                    call.function.arguments = state.restore(&call.function.arguments, true);
+                    call.function.arguments =
+                        state.restore_arguments(&call.function.arguments, given);
                 }
             }
         }
+    }
+
+    /// Look for the known values one by one, for tests of what is done when
+    /// one pattern cannot hold them.
+    #[cfg(test)]
+    fn look_for_values_one_by_one(&self) {
+        let mut state = self.lock();
+        state.one_by_one = true;
+        state.matcher = None;
     }
 }
 
@@ -613,12 +1032,6 @@ fn scrub_message(state: &mut State, message: &mut ChatMessage) {
             }
         }
     }
-}
-
-/// The scrubber every [`crate::LlmClient`] uses unless it was given its own.
-pub fn global() -> &'static SecretScrubber {
-    static GLOBAL: LazyLock<SecretScrubber> = LazyLock::new(SecretScrubber::new);
-    &GLOBAL
 }
 
 #[cfg(test)]

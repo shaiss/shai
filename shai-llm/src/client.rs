@@ -24,8 +24,9 @@ static THINK_REGEX: LazyLock<Regex> =
 #[derive(Debug)]
 pub struct LlmClient {
     provider: Box<dyn LlmProvider>,
-    /// Keeps secrets out of requests; `None` for [`crate::secrets::global`].
-    scrubber: Option<std::sync::Arc<SecretScrubber>>,
+    /// Keeps secrets out of this client's requests. Every client has its own,
+    /// so the placeholders it hands out mean nothing to another client.
+    scrubber: std::sync::Arc<SecretScrubber>,
 }
 
 /// Provider Factory related method
@@ -35,7 +36,7 @@ impl LlmClient {
     pub fn from_env_openai() -> Option<Self> {
         OpenAIProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -44,7 +45,7 @@ impl LlmClient {
     pub fn from_env_anthropic() -> Option<Self> {
         AnthropicProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -53,7 +54,7 @@ impl LlmClient {
     pub fn from_env_ollama() -> Option<Self> {
         OllamaProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -62,7 +63,7 @@ impl LlmClient {
     pub fn from_env_openrouter() -> Option<Self> {
         OpenRouterProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -71,7 +72,7 @@ impl LlmClient {
     pub fn from_env_orcarouter() -> Option<Self> {
         OrcaRouterProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -80,7 +81,7 @@ impl LlmClient {
     pub fn from_env_openai_compatible() -> Option<Self> {
         OpenAICompatibleProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -89,7 +90,7 @@ impl LlmClient {
     pub fn from_env_ovhcloud() -> Option<Self> {
         OvhCloudProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         })
     }
 
@@ -98,56 +99,56 @@ impl LlmClient {
     pub fn from_env_mistral() -> Option<Self> {
         MistralProvider::from_env().map(|provider| Self {
             provider: Box::new(provider),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         })
     }
 
     pub fn openai(api_key: String) -> Self {
         Self {
             provider: Box::new(OpenAIProvider::new(api_key)),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn compatible(api_key: String, base_url: String) -> Self {
         Self {
             provider: Box::new(OpenAICompatibleProvider::new(api_key, base_url)),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn openrouter(api_key: String) -> Self {
         Self {
             provider: Box::new(OpenRouterProvider::new(api_key)),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn orcarouter(api_key: String) -> Self {
         Self {
             provider: Box::new(OrcaRouterProvider::new(api_key)),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn ovhcloud(api_key: String, base_url: Option<String>) -> Self {
         Self {
             provider: Box::new(OvhCloudProvider::new(api_key, base_url)),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn anthropic(api_key: String) -> Self {
         Self {
             provider: Box::new(AnthropicProvider::new(api_key)),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn ollama(base_url: String) -> Self {
         Self {
             provider: Box::new(OllamaProvider::new(Some(base_url))),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
@@ -155,14 +156,14 @@ impl LlmClient {
     pub fn ollama_with_key(base_url: String, api_key: Option<String>) -> Self {
         Self {
             provider: Box::new(OllamaProvider::with_api_key(Some(base_url), api_key)),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
     pub fn mistral(api_key: String) -> Self {
         Self {
             provider: Box::new(MistralProvider::new(api_key)),
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
@@ -173,23 +174,20 @@ impl LlmClient {
     pub fn from_provider(provider: Box<dyn LlmProvider>) -> Self {
         Self {
             provider,
-            scrubber: None,
+            scrubber: std::sync::Arc::default(),
         }
     }
 
-    /// Use `scrubber` instead of [`crate::secrets::global`] to keep secrets
-    /// out of this client's requests.
+    /// Use `scrubber` instead of the one every client is created with to keep
+    /// secrets out of this client's requests.
     pub fn with_secret_scrubber(mut self, scrubber: std::sync::Arc<SecretScrubber>) -> Self {
-        self.scrubber = Some(scrubber);
+        self.scrubber = scrubber;
         self
     }
 
     /// The scrubber this client's requests go through.
     pub fn secret_scrubber(&self) -> &SecretScrubber {
-        match &self.scrubber {
-            Some(scrubber) => scrubber,
-            None => crate::secrets::global(),
-        }
+        &self.scrubber
     }
 
     /// Get all available LLM clients from environment variables
@@ -472,7 +470,7 @@ impl ProviderSettings {
         // A key from the config need not be in the environment: make sure
         // it is still kept out of what the client sends.
         if let Some(key) = self.api_key() {
-            crate::secrets::global().remember(key);
+            crate::secrets::remember(key);
         }
         match self {
             Self::OpenAi { api_key } => LlmClient::openai(api_key),
@@ -682,7 +680,7 @@ impl LlmClient {
     ) -> Result<ChatCompletionResponse, LlmError> {
         let mut request = request.fix_mistral_alternating();
         let scrubber = self.secret_scrubber();
-        scrubber.scrub_request(&mut request);
+        let given = scrubber.scrub_request(&mut request);
 
         let max_retries = Self::max_retries_from_env();
         let mut last_error: Option<LlmError> = None;
@@ -691,7 +689,7 @@ impl LlmClient {
             match self.provider.chat(request.clone()).await {
                 Ok(response) => {
                     let mut response = response.extract_think_content();
-                    scrubber.restore_response(&mut response);
+                    scrubber.restore_response(&mut response, &given);
                     return Ok(response);
                 }
                 Err(error) => {
@@ -727,7 +725,7 @@ impl LlmClient {
         // Streamed answers are passed on as they come: placeholders the model
         // repeats in them are not put back.
         let mut request = request.fix_mistral_alternating();
-        self.secret_scrubber().scrub_request(&mut request);
+        let _ = self.secret_scrubber().scrub_request(&mut request);
 
         let max_retries = Self::max_retries_from_env();
         let mut last_error: Option<LlmError> = None;

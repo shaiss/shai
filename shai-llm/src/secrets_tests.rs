@@ -96,6 +96,12 @@ fn response(message: ChatMessage) -> ChatCompletionResponse {
     }
 }
 
+/// What a request holding `text` has put into it: the placeholders that
+/// went out with it.
+fn given_for(scrubber: &SecretScrubber, text: &str) -> Placeholders {
+    scrubber.scrub_request(&mut request(vec![user(text)]))
+}
+
 fn body_of(request: &ChatCompletionParameters) -> String {
     serde_json::to_string(request).expect("request serializes")
 }
@@ -112,6 +118,9 @@ fn names_that_hold_credentials() {
         "NPM_AUTH",
         "github_pat",
         "MY_CREDENTIALS",
+        "SERVICE_KEY",
+        "STRIPE_PRIVATE_KEY",
+        "APP_PASSPHRASE",
     ] {
         assert!(is_secret_env_name(name), "{name} should hold a secret");
     }
@@ -122,6 +131,11 @@ fn names_that_hold_credentials() {
         "PWD",
         "KEYBOARD_LAYOUT",
         "SHAI_MODEL",
+        "HOTKEY",
+        "COMPAT",
+        "BYPASS",
+        "MONKEY",
+        "COMPAT_MODE",
     ] {
         assert!(!is_secret_env_name(name), "{name} should not hold a secret");
     }
@@ -216,11 +230,15 @@ fn a_secret_keeps_its_placeholder_and_comes_back() {
     let second = scrubber.scrub_text(&format!("again {key}"));
     assert_eq!(first, "__SHAI_SECRET_1__");
     assert_eq!(second, "again __SHAI_SECRET_1__");
-    assert_eq!(scrubber.restore_text(&second), format!("again {key}"));
+    let given = given_for(&scrubber, &format!("again {key}"));
+    assert_eq!(
+        scrubber.restore_arguments(r#"{"text":"again __SHAI_SECRET_1__"}"#, &given),
+        format!(r#"{{"text":"again {key}"}}"#)
+    );
     // A placeholder that was never handed out stays as it is.
     assert_eq!(
-        scrubber.restore_text("__SHAI_SECRET_99__"),
-        "__SHAI_SECRET_99__"
+        scrubber.restore_arguments(r#"{"text":"__SHAI_SECRET_99__"}"#, &given),
+        r#"{"text":"__SHAI_SECRET_99__"}"#
     );
 }
 
@@ -265,11 +283,11 @@ fn every_message_of_a_request_is_scrubbed() {
 
 #[test]
 fn a_secret_written_inside_json_is_scrubbed_and_restored_as_json() {
-    let key = format!("quote\"back\\slash{}", "Secret0".repeat(2));
+    let key = format!("quote\"back\\slash\nline\ttab{}", "Secret0".repeat(2));
     let scrubber = scrubber_with(&[("ODD_SECRET", &key)]);
     let arguments = serde_json::json!({ "command": format!("echo {key}") }).to_string();
     let mut sent = request(vec![assistant_call(&arguments)]);
-    scrubber.scrub_request(&mut sent);
+    let given = scrubber.scrub_request(&mut sent);
     let ChatMessage::Assistant { tool_calls, .. } = &sent.messages[0] else {
         unreachable!()
     };
@@ -277,7 +295,7 @@ fn a_secret_written_inside_json_is_scrubbed_and_restored_as_json() {
     assert_eq!(scrubbed, r#"{"command":"echo __SHAI_SECRET_1__"}"#);
 
     let mut answer = response(assistant_call(scrubbed));
-    scrubber.restore_response(&mut answer);
+    scrubber.restore_response(&mut answer, &given);
     let ChatMessage::Assistant { tool_calls, .. } = &answer.choices[0].message else {
         unreachable!()
     };
@@ -287,36 +305,171 @@ fn a_secret_written_inside_json_is_scrubbed_and_restored_as_json() {
     assert_eq!(restored["command"], format!("echo {key}"));
 }
 
+fn answer_with(
+    content: Option<String>,
+    reasoning: Option<String>,
+    arguments: Option<&str>,
+) -> ChatCompletionResponse {
+    response(ChatMessage::Assistant {
+        content: content.map(ChatMessageContent::Text),
+        reasoning: reasoning.clone(),
+        reasoning_content: reasoning,
+        refusal: Some("refused __SHAI_SECRET_1__".to_string()),
+        name: None,
+        audio: None,
+        tool_calls: arguments.map(|arguments| {
+            vec![ToolCall {
+                id: "call_1".to_string(),
+                r#type: "function".to_string(),
+                function: Function {
+                    name: "bash".to_string(),
+                    arguments: arguments.to_string(),
+                },
+            }]
+        }),
+    })
+}
+
 #[test]
-fn the_answer_text_gets_the_secret_back() {
+fn a_placeholder_in_the_answer_text_is_not_expanded() {
     let key = fake_env_key();
     let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
     let placeholder = scrubber.scrub_text(&key);
-    let mut answer = response(ChatMessage::Assistant {
-        content: Some(ChatMessageContent::Text(format!(
-            "The key is {placeholder}."
-        ))),
-        reasoning: None,
-        reasoning_content: Some(format!("saw {placeholder}")),
-        refusal: None,
-        name: None,
-        audio: None,
-        tool_calls: None,
-    });
-    scrubber.restore_response(&mut answer);
+    assert_eq!(placeholder, "__SHAI_SECRET_1__");
+    let given = given_for(&scrubber, &key);
+    assert!(given.contains(&placeholder));
+    let text = format!("The key is {placeholder}.");
+    let mut answer = answer_with(
+        Some(text.clone()),
+        Some(format!("saw {placeholder}")),
+        Some(&format!(r#"{{"command":"echo {placeholder}"}}"#)),
+    );
+    scrubber.restore_response(&mut answer, &given);
     let ChatMessage::Assistant {
         content,
+        reasoning,
         reasoning_content,
+        refusal,
+        tool_calls,
         ..
     } = &answer.choices[0].message
     else {
         unreachable!()
     };
+    assert_eq!(content, &Some(ChatMessageContent::Text(text)));
+    assert_eq!(reasoning, &Some(format!("saw {placeholder}")));
+    assert_eq!(reasoning_content, &Some(format!("saw {placeholder}")));
+    assert_eq!(refusal, &Some("refused __SHAI_SECRET_1__".to_string()));
+    // Only the arguments of the tool call get the value back.
     assert_eq!(
-        content,
-        &Some(ChatMessageContent::Text(format!("The key is {key}.")))
+        tool_calls.as_ref().unwrap()[0].function.arguments,
+        format!(r#"{{"command":"echo {key}"}}"#)
     );
-    assert_eq!(reasoning_content, &Some(format!("saw {key}")));
+    assert!(!format!("{:?}", answer.choices[0].message)
+        .replace(&format!(r#"echo {key}"#), "")
+        .contains(&key));
+}
+
+#[test]
+fn a_scrubber_does_not_expand_what_another_one_handed_out() {
+    let (key_a, key_b) = (fake_env_key(), format!("other-{}", "Key1".repeat(6)));
+    let first = scrubber_with(&[("SERVICE_API_KEY", &key_a)]);
+    let second = scrubber_with(&[("SERVICE_API_KEY", &key_b)]);
+    let given_first = given_for(&first, &key_a);
+    assert!(given_first.contains("__SHAI_SECRET_1__"));
+
+    // The second one has handed out nothing: the placeholder means nothing
+    // to it, whatever set of placeholders it is asked to restore.
+    let arguments = r#"{"command":"echo __SHAI_SECRET_1__"}"#.to_string();
+    assert_eq!(
+        second.restore_arguments(&arguments, &given_first),
+        arguments
+    );
+    let mut answer = answer_with(
+        Some("__SHAI_SECRET_1__".to_string()),
+        None,
+        Some(&arguments),
+    );
+    second.restore_response(&mut answer, &given_first);
+    let body = format!("{:?}", answer.choices[0].message);
+    assert!(!body.contains(&key_a), "{body}");
+    assert!(!body.contains(&key_b), "{body}");
+
+    // Once the second one has its own `__SHAI_SECRET_1__`, that is the only
+    // value the name stands for in its answers.
+    let given_second = given_for(&second, &key_b);
+    let restored = second.restore_arguments(&arguments, &given_second);
+    assert!(restored.contains(&key_b), "{restored}");
+    assert!(!restored.contains(&key_a), "{restored}");
+    // And the first one is not affected by what the second one handed out.
+    assert!(!first
+        .restore_arguments(&arguments, &given_second)
+        .contains(&key_b));
+}
+
+#[test]
+fn only_the_placeholders_of_the_request_being_answered_are_restored() {
+    let key = fake_env_key();
+    let other = format!("other-{}", "Key1".repeat(6));
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key), ("OTHER_SECRET", &other)]);
+    // The first request carried the first key (`__SHAI_SECRET_1__`)...
+    let first = given_for(&scrubber, &format!("use {key}"));
+    assert!(first.contains("__SHAI_SECRET_1__"));
+    // ...the second one carries the other key only.
+    let second = given_for(&scrubber, &format!("use {other}"));
+    assert!(second.contains("__SHAI_SECRET_2__"));
+    assert!(!second.contains("__SHAI_SECRET_1__"));
+
+    let arguments = r#"{"command":"echo __SHAI_SECRET_1__ __SHAI_SECRET_2__"}"#;
+    let mut answer = answer_with(None, None, Some(arguments));
+    scrubber.restore_response(&mut answer, &second);
+    let restored = arguments_of(&answer.choices[0].message);
+    assert_eq!(
+        restored,
+        format!(r#"{{"command":"echo __SHAI_SECRET_1__ {other}"}}"#)
+    );
+
+    // A request that carries no secret restores nothing.
+    let none = given_for(&scrubber, "nothing to hide");
+    assert!(none.is_empty());
+    assert_eq!(scrubber.restore_arguments(arguments, &none), arguments);
+
+    // A placeholder that only appears as text someone wrote (say, in a tool
+    // result) is not one that was put in: it is not restored either.
+    let mut sent = request(vec![
+        tool_result("see __SHAI_SECRET_1__ in the notes"),
+        user(&format!("and {other}")),
+    ]);
+    let given = scrubber.scrub_request(&mut sent);
+    assert!(given.contains("__SHAI_SECRET_2__"));
+    assert!(!given.contains("__SHAI_SECRET_1__"));
+    assert!(!scrubber.restore_arguments(arguments, &given).contains(&key));
+}
+
+#[test]
+fn every_client_has_its_own_scrubber() {
+    // Nothing is sent: the clients are only built.
+    let first = LlmClient::compatible("test-key".to_string(), "http://127.0.0.1:9".to_string());
+    let second = LlmClient::compatible("test-key".to_string(), "http://127.0.0.1:9".to_string());
+    assert!(!std::ptr::eq(
+        first.secret_scrubber(),
+        second.secret_scrubber()
+    ));
+
+    let value = format!("client-only-{}", "Value0".repeat(3));
+    first.secret_scrubber().remember(&value);
+    let placeholder = first.secret_scrubber().scrub_text(&value);
+    assert!(placeholder.starts_with("__SHAI_SECRET_"), "{placeholder}");
+    // The other client neither scrubs the value nor expands the placeholder.
+    assert_eq!(second.secret_scrubber().scrub_text(&value), value);
+    let arguments = format!(r#"{{"command":"echo {placeholder}"}}"#);
+    let given = given_for(first.secret_scrubber(), &value);
+    assert_eq!(
+        second
+            .secret_scrubber()
+            .restore_arguments(&arguments, &given),
+        arguments
+    );
 }
 
 #[test]
@@ -424,4 +577,437 @@ async fn secrets_never_reach_the_provider_request_body() {
     assert!(command.contains(&key), "{command}");
     assert!(command.contains(&token), "{command}");
     assert!(!command.contains("__SHAI_SECRET_"), "{command}");
+}
+
+/// An HTTP server standing in for the provider: every request is answered
+/// with the same text and the same tool-call arguments.
+async fn server_answering(
+    server: &mut mockito::ServerGuard,
+    content: &str,
+    arguments: &str,
+) -> mockito::Mock {
+    let body = serde_json::json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": [{
+                    "id": "call_2",
+                    "type": "function",
+                    "function": { "name": "bash", "arguments": arguments }
+                }]
+            }
+        }]
+    })
+    .to_string();
+    server
+        .mock("POST", "/chat/completions")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(body)
+        .expect_at_least(1)
+        .create_async()
+        .await
+}
+
+fn text_of(message: &ChatMessage) -> String {
+    match message {
+        ChatMessage::Assistant {
+            content: Some(ChatMessageContent::Text(text)),
+            ..
+        } => text.clone(),
+        other => panic!("expected assistant text, got {other:?}"),
+    }
+}
+
+fn arguments_of(message: &ChatMessage) -> String {
+    match message {
+        ChatMessage::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } => calls[0].function.arguments.clone(),
+        other => panic!("expected a tool call, got {other:?}"),
+    }
+}
+
+/// Through real clients: the reply text keeps the placeholder while the tool
+/// call gets the value, and a client that never handed the placeholder out
+/// expands neither.
+#[tokio::test]
+async fn clients_expand_only_their_own_placeholders_and_only_in_tool_calls() {
+    let key = fake_env_key();
+    let mut server = mockito::Server::new_async().await;
+    let _mock = server_answering(
+        &mut server,
+        "your key is __SHAI_SECRET_1__",
+        r#"{"command":"echo __SHAI_SECRET_1__"}"#,
+    )
+    .await;
+
+    let owner = LlmClient::compatible("test-key".to_string(), server.url())
+        .with_secret_scrubber(Arc::new(scrubber_with(&[("SERVICE_API_KEY", &key)])));
+    let answer = owner
+        .chat(request(vec![user(&format!("my key is {key}"))]))
+        .await
+        .expect("the stand-in provider answers");
+    let message = &answer.choices[0].message;
+    assert_eq!(text_of(message), "your key is __SHAI_SECRET_1__");
+    assert_eq!(
+        arguments_of(message),
+        format!(r#"{{"command":"echo {key}"}}"#)
+    );
+
+    // The same client, in a request that holds no secret: nothing is put
+    // back, though the client did name the key before.
+    let answer = owner
+        .chat(request(vec![user("what was it?")]))
+        .await
+        .expect("the stand-in provider answers");
+    assert_eq!(
+        arguments_of(&answer.choices[0].message),
+        r#"{"command":"echo __SHAI_SECRET_1__"}"#
+    );
+
+    // Another session: it holds the same key, but has sent nothing with it,
+    // so `__SHAI_SECRET_1__` is not a name it gave to anything.
+    let other = LlmClient::compatible("test-key".to_string(), server.url())
+        .with_secret_scrubber(Arc::new(scrubber_with(&[("SERVICE_API_KEY", &key)])));
+    let answer = other
+        .chat(request(vec![user("__SHAI_SECRET_1__ please")]))
+        .await
+        .expect("the stand-in provider answers");
+    let message = &answer.choices[0].message;
+    assert_eq!(text_of(message), "your key is __SHAI_SECRET_1__");
+    assert_eq!(
+        arguments_of(message),
+        r#"{"command":"echo __SHAI_SECRET_1__"}"#
+    );
+}
+
+/// What a tool receives is valid JSON whatever characters the secret holds.
+#[tokio::test]
+async fn a_secret_with_quotes_and_backslashes_stays_valid_json_in_tool_arguments() {
+    let key = format!("a\"b\\c\n{}\u{1}tail", "Secret0".repeat(2));
+    let mut server = mockito::Server::new_async().await;
+    let _mock = server_answering(
+        &mut server,
+        "ok",
+        r#"{"path":"/tmp/x","content":"key=__SHAI_SECRET_1__","count":2}"#,
+    )
+    .await;
+    let client = LlmClient::compatible("test-key".to_string(), server.url())
+        .with_secret_scrubber(Arc::new(scrubber_with(&[("ODD_SECRET", &key)])));
+    let answer = client
+        .chat(request(vec![tool_result(&format!("ODD_SECRET={key}"))]))
+        .await
+        .expect("the stand-in provider answers");
+    let arguments: serde_json::Value =
+        serde_json::from_str(&arguments_of(&answer.choices[0].message))
+            .expect("restored arguments stay JSON");
+    assert_eq!(arguments["content"], format!("key={key}"));
+    assert_eq!(arguments["path"], "/tmp/x");
+    assert_eq!(arguments["count"], 2);
+}
+
+/// Look-alikes of the letters in key prefixes: each is a different character
+/// from the ASCII letter, whatever Unicode case folding says of it.
+const LOOK_ALIKES: &[(&str, char)] = &[
+    ("s", '\u{17F}'),   // long s
+    ("k", '\u{212A}'),  // non-ASCII K
+    ("i", '\u{131}'),   // dotless i
+    ("g", '\u{1E7}'),   // g with caron
+    ("h", '\u{210E}'),  // Planck constant
+    ("p", '\u{1D429}'), // mathematical bold p
+    ("-", '\u{2010}'),  // hyphen
+    ("_", '\u{FF3F}'),  // full width low line
+];
+
+#[test]
+fn non_ascii_letters_in_a_key_prefix_are_handled() {
+    let tail = "aB1".repeat(20);
+    // Letters that Unicode case folding equates with `k` (U+212A) and `s`
+    // (U+017F) are not those letters here.
+    for text in [
+        format!("s\u{212A}-{tail}"),
+        format!("\u{17F}k-{tail}"),
+        format!("\u{17F}\u{212A}-{tail}"),
+        format!("x \u{17F}k-proj-{tail} y"),
+        format!("\u{17F}k-ant-{tail}"),
+        format!("g\u{17F}p_{tail}"),
+        format!("gl\u{17F}at-{tail}"),
+        format!("github_pat_\u{17F}{tail}"),
+    ] {
+        assert_eq!(scrubber_with(&[]).scrub_text(&text), text, "{text:?}");
+    }
+    // The helper is safe on its own, whatever it is given.
+    for token in [
+        format!("s\u{212A}-{tail}"),
+        format!("\u{17F}k-{tail}"),
+        format!("s\u{17F}-{tail}"),
+        format!("g\u{212A}p_{tail}"),
+        format!("gh\u{212A}_{tail}"),
+        format!("\u{212A}{tail}"),
+        format!("sk-proj\u{212A}{tail}"),
+        format!("github_pat\u{212A}{tail}"),
+        "\u{212A}".to_string(),
+        "\u{17F}".to_string(),
+        String::new(),
+    ] {
+        let _ = has_mixed_characters(&token);
+    }
+    // A genuine key is still found, in any ASCII case.
+    let genuine = format!("SK-{}", "aB1".repeat(20));
+    assert!(!scrubber_with(&[]).scrub_text(&genuine).contains("aB1aB1"));
+}
+
+#[test]
+fn multibyte_look_alikes_never_stand_for_ascii_in_a_key() {
+    let scrubber = scrubber_with(&[]);
+    let tail = "aB1".repeat(20);
+    let keys = [
+        format!("sk-{tail}"),
+        format!("sk-proj-{tail}"),
+        format!("sk-ant-{tail}"),
+        format!("ghp_{tail}"),
+        format!("github_pat_{tail}"),
+        format!("glpat-{tail}"),
+    ];
+    for key in &keys {
+        assert_ne!(scrubber.scrub_text(key), *key, "the real key is found");
+        for (ascii, look_alike) in LOOK_ALIKES {
+            for (at, _) in key.match_indices(ascii).take(2) {
+                let mut changed = key.clone();
+                changed.replace_range(at..at + 1, &look_alike.to_string());
+                let scrubbed = scrubber.scrub_text(&changed);
+                assert_eq!(scrubbed, changed, "{look_alike:?} is not {ascii:?}");
+            }
+        }
+    }
+    let bearer = format!("Bearer {}", "fakeBearer0".repeat(3));
+    assert_ne!(scrubber.scrub_text(&bearer), bearer);
+    assert_ne!(
+        scrubber.scrub_text(&bearer.to_uppercase()),
+        bearer.to_uppercase()
+    );
+    // No `Bearer` written with a look-alike letter, and one `Bearer` with
+    // multibyte text right before it, are a problem either.
+    let _ = scrubber.scrub_text(&format!("\u{212A}{bearer} \u{212A}"));
+}
+
+#[test]
+fn random_unicode_never_panics_and_always_round_trips() {
+    const FRAGMENTS: &[&str] = &[
+        "sk-",
+        "sk-proj-",
+        "sk-ant-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "glpat-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "xoxb-",
+        "npm_",
+        "sk_live_",
+        "hf_",
+        "SG.",
+        "eyJ",
+        "Bearer ",
+        "bearer ",
+        "%",
+        "%4",
+        "%41",
+        "://",
+        ":",
+        "@",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----END PRIVATE KEY-----",
+        "__SHAI_SECRET_",
+        "\"",
+        "\\",
+        "\n",
+        "aB1",
+        "Zz9_-",
+        "0123456789",
+        "\u{212A}",
+        "\u{17F}",
+        "\u{131}",
+        "\u{130}",
+        "é",
+        "ß",
+        "日本語",
+        "🔑",
+        "\u{0}",
+        "\u{200D}",
+        "\u{FF53}\u{FF4B}",
+    ];
+    let env_key = fake_env_key();
+    let url = format!(
+        "postgres://app:p%C3%A9ss{}@db.internal/app",
+        "Word9".repeat(2)
+    );
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &env_key), ("DATABASE_URL", &url)]);
+    let mut rng = fastrand::Rng::with_seed(0x5ec7e75);
+    for round in 0..20_000 {
+        let mut text = String::new();
+        for _ in 0..rng.usize(0..24) {
+            match rng.u8(0..10) {
+                0..=4 => text.push_str(FRAGMENTS[rng.usize(0..FRAGMENTS.len())]),
+                5 => text.push_str(&env_key),
+                6 => {
+                    let c = char::from_u32(rng.u32(0..0x11_0000)).unwrap_or('\u{FFFD}');
+                    text.push(c);
+                }
+                7 => text.push_str(&"aB1_-".repeat(rng.usize(0..30))),
+                _ => text.push(rng.alphanumeric()),
+            }
+        }
+        // Never a panic, whatever the text.
+        let scrubbed = scrubber.scrub_text(&text);
+        let mut sent = request(vec![user(&text), tool_result(&text), assistant_call(&text)]);
+        scrubber.scrub_request(&mut sent);
+        let _ = percent_decoded(&text);
+        let _ = url_password(&text);
+        let _ = has_mixed_characters(&text);
+        let given = given_for(&scrubber, &text);
+        let _ = scrubber.restore_arguments(&text, &given);
+        // What was taken out comes back unchanged: the arguments of a tool
+        // call are JSON, and the secrets go back in as JSON string content.
+        if !text.contains("__SHAI_SECRET_") {
+            let quoted = |text: &str| serde_json::to_string(text).unwrap();
+            let restored = scrubber.restore_arguments(&quoted(&scrubbed), &given);
+            assert_eq!(restored, quoted(&text), "round {round}: {text:?}");
+        }
+    }
+}
+
+#[test]
+fn a_shape_that_holds_a_known_secret_comes_back_whole() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    let pem = format!("-----BEGIN PRIVATE KEY-----\n{key}\nabc\n-----END PRIVATE KEY-----");
+    let scrubbed = scrubber.scrub_text(&format!("x {pem} y"));
+    assert!(!scrubbed.contains(&key), "{scrubbed}");
+    let given = given_for(&scrubber, &format!("x {pem} y"));
+    let restored = scrubber.restore_arguments(&serde_json::to_string(&scrubbed).unwrap(), &given);
+    let restored: String = serde_json::from_str(&restored).unwrap();
+    assert_eq!(restored, format!("x {pem} y"));
+}
+
+#[test]
+fn a_private_key_block_without_its_end_is_replaced_to_the_end_of_the_text() {
+    let scrubber = scrubber_with(&[]);
+    let cut = "-----BEGIN RSA PRIVATE KEY-----\nMIIfakefakefake\nfakefakefake";
+    let scrubbed = scrubber.scrub_text(&format!("head\n{cut}"));
+    assert_eq!(scrubbed, "head\n__SHAI_SECRET_1__");
+
+    // A complete block is replaced as it was, and a cut one after it too.
+    let whole = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----";
+    let later = "-----BEGIN OPENSSH PRIVATE KEY-----\nBBBB";
+    let scrubbed = scrubber.scrub_text(&format!("{whole}\nmore\n{later}"));
+    assert!(
+        !scrubbed.contains("AAAA") && !scrubbed.contains("BBBB"),
+        "{scrubbed}"
+    );
+    assert!(scrubbed.contains("\nmore\n"), "{scrubbed}");
+    assert_eq!(scrubbed.matches("__SHAI_SECRET_").count(), 2, "{scrubbed}");
+    // The cut block comes back as it was.
+    let given = given_for(&scrubber, &format!("{whole}\nmore\n{later}"));
+    let restored = scrubber.restore_arguments(&serde_json::to_string(&scrubbed).unwrap(), &given);
+    let restored: String = serde_json::from_str(&restored).unwrap();
+    assert_eq!(restored, format!("{whole}\nmore\n{later}"));
+}
+
+#[test]
+fn a_known_word_is_replaced_only_where_it_stands_alone() {
+    let scrubber = scrubber_with(&[("NODE_TOKEN", "production")]);
+    let scrubbed =
+        scrubber.scrub_text("production developmental production_x (production) reproduction");
+    assert_eq!(
+        scrubbed,
+        "__SHAI_SECRET_1__ developmental production_x (__SHAI_SECRET_1__) reproduction"
+    );
+    // A value that is not a plain word is replaced wherever it is.
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    let scrubbed = scrubber.scrub_text(&format!("x{key}y {key}_v2"));
+    assert!(!scrubbed.contains(&key), "{scrubbed}");
+}
+
+#[test]
+fn a_plain_value_under_a_weak_name_is_not_a_secret() {
+    let text = "development true 12345678 https://example.com/x my-org/private-repo \
+                http://localhost:3000 plain";
+    let plain = [
+        ("SERVICE_KEY", "development"),
+        ("APP_PASS", "true"),
+        ("APP_PAT", "12345678"),
+        ("API_AUTH", "https://example.com/x"),
+        ("GIT_PRIVATE", "my-org/private-repo"),
+        ("AUTH_URL", "http://localhost:3000"),
+        ("APP_CREDENTIAL", "plain-words here"),
+    ];
+    for (name, value) in plain {
+        let scrubber = scrubber_with(&[(name, value)]);
+        assert_eq!(scrubber.scrub_text(text), text, "{name}={value}");
+    }
+    // Under a name that says more, the same value is a secret.
+    let scrubber = scrubber_with(&[("DB_PASSWORD", "development")]);
+    assert!(scrubber.scrub_text(text).starts_with("__SHAI_SECRET_1__ "));
+    let scrubber = scrubber_with(&[("NODE_TOKEN", "my-org/private-repo")]);
+    assert!(scrubber.scrub_text(text).contains("__SHAI_SECRET_1__"));
+    // A weak name with a value that looks like a credential is a secret.
+    let key = fake_env_key();
+    let with_login = "https://user:pw0rdpw0rd@host.example/x".to_string();
+    for value in [key.as_str(), with_login.as_str()] {
+        let scrubber = scrubber_with(&[("SERVICE_KEY", value)]);
+        assert!(!scrubber.scrub_text(value).contains(value), "{value}");
+    }
+}
+
+#[test]
+fn values_are_found_one_by_one_when_one_pattern_cannot_hold_them() {
+    let (short, long) = ("abcdefgh1234", "abcdefgh1234WXYZ9876");
+    let quoted = "quo\"te-abcd1234EFGH";
+    for limit in [None, Some(10)] {
+        let scrubber = scrubber_with(&[
+            ("A_SECRET", short),
+            ("B_SECRET", long),
+            ("C_SECRET", quoted),
+            ("D_SECRET", "SECRET_2__abc"),
+            ("E_SECRET", "production"),
+        ]);
+        if limit.is_some() {
+            scrubber.look_for_values_one_by_one();
+        }
+        // What is replaced is the same either way: the longest value first.
+        let text = format!(
+            "{long} {short} \"{}\" developmental production {short}abc",
+            json_escaped(quoted)
+        );
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(!scrubbed.contains(short), "{limit:?}: {scrubbed}");
+        assert!(!scrubbed.contains("WXYZ"), "{limit:?}: {scrubbed}");
+        assert!(!scrubbed.contains("abcd1234EFGH"), "{limit:?}: {scrubbed}");
+        assert!(scrubbed.contains("developmental"), "{limit:?}: {scrubbed}");
+        assert_eq!(
+            scrubbed.matches("__SHAI_SECRET_").count(),
+            5,
+            "{limit:?}: {scrubbed}"
+        );
+        // Nothing that was put in is looked at again: the value of `short`
+        // is `__SHAI_SECRET_2__` by now, and a known value that ends like it
+        // and goes on with what follows it must not be found in it.
+        let scrubbed = scrubber.scrub_text(&format!("{short}abc"));
+        assert_eq!(scrubbed, "__SHAI_SECRET_2__abc", "{limit:?}");
+        let regex_missing = scrubber.lock().matcher.as_ref().unwrap().regex.is_none();
+        assert_eq!(regex_missing, limit.is_some(), "{limit:?}");
+    }
 }

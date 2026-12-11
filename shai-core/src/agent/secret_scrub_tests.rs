@@ -11,6 +11,7 @@ use crate::config::test_env::ENV_TEST_LOCK;
 use crate::runners::coder::CoderBrain;
 use crate::tools::FsOperationLog;
 use serde_json::json;
+use shai_llm::LlmClient;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -35,13 +36,13 @@ impl Drop for FakeKey {
     }
 }
 
-async fn run(script: &Script) {
+async fn run(script: &Script, client: Arc<LlmClient>, goal: &str) {
     let (tools, todos) = AgentBuilder::create_default_tools(Arc::new(FsOperationLog::new()));
-    let brain = CoderBrain::new(script.client("main"), "test-model".to_string());
+    let brain = CoderBrain::new(client, "test-model".to_string());
     let mut agent = AgentBuilder::with_brain(Box::new(brain))
         .tools(tools)
         .set_todo_storage(todos)
-        .goal("check the config")
+        .goal(goal)
         .sudo()
         .build();
     tokio::time::timeout(Duration::from_secs(60), agent.run())
@@ -64,7 +65,7 @@ async fn a_key_in_the_environment_or_a_tool_result_never_reaches_the_provider() 
         call("read", json!({"files": [{"path": file.to_string_lossy()}]})),
         text("done"),
     ]);
-    run(&script).await;
+    run(&script, script.client("main"), "check the config").await;
 
     let served = script.served();
     assert!(
@@ -93,9 +94,11 @@ async fn a_placeholder_in_a_tool_call_is_run_with_the_real_value() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("out.txt");
 
-    // The model only ever sees the placeholder, and writes it back.
-    let placeholder = shai_llm::secrets::global().scrub_text(&key.0);
-    assert!(placeholder.starts_with("__SHAI_SECRET_"), "{placeholder}");
+    // The model only ever sees the placeholder, and writes it back. The key
+    // is in the goal, so the agent's own client hands out the placeholder
+    // (the first one it hands out: a fresh scrubber names it the same).
+    let placeholder = shai_llm::SecretScrubber::new().scrub_text(&key.0);
+    assert_eq!(placeholder, "__SHAI_SECRET_1__");
     let script = Script::new(vec![
         call(
             "write",
@@ -103,7 +106,12 @@ async fn a_placeholder_in_a_tool_call_is_run_with_the_real_value() {
         ),
         text("done"),
     ]);
-    run(&script).await;
+    run(
+        &script,
+        script.client("main"),
+        &format!("use the key {}", key.0),
+    )
+    .await;
 
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
@@ -117,4 +125,28 @@ async fn a_placeholder_in_a_tool_call_is_run_with_the_real_value() {
             "the key reached the provider: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_placeholder_that_this_agent_never_handed_out_is_not_expanded() {
+    let _guard = ENV_TEST_LOCK.lock().await;
+    let key = FakeKey::set();
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("out.txt");
+
+    // The key never appears in this session, so the client never named it:
+    // a model (or a client of a shared server) that asks for the name gets
+    // the name written, not the key.
+    let script = Script::new(vec![
+        call(
+            "write",
+            json!({"files": [{"path": file.to_string_lossy(), "content": "key=__SHAI_SECRET_1__"}]}),
+        ),
+        text("done"),
+    ]);
+    run(&script, script.client("main"), "check the config").await;
+
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(written, "key=__SHAI_SECRET_1__");
+    assert!(!written.contains(&key.0));
 }
