@@ -74,9 +74,48 @@ fn read_agent_file(path: &Path, root: Option<&Path>) -> Result<String, String> {
 /// characters.
 const MAX_NOTICE_VALUE_CHARS: usize = 80;
 
+/// Unicode format characters (general category Cf): invisible characters
+/// such as bidirectional overrides (U+202E), zero-width spaces and joiners
+/// (U+200B to U+200D) and the byte order mark (U+FEFF). Shown in a terminal
+/// they can make text read differently from what it is.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
+}
+
+/// A character that must not reach a notice, a log line or the model's
+/// context from a file: a control character (Unicode Cc, including ESC, CR,
+/// LF and TAB), a format character (Cf), or the line and paragraph
+/// separators U+2028 and U+2029.
+pub(crate) fn is_unsafe_char(c: char) -> bool {
+    c.is_control() || is_format_char(c) || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// Make text that came from a file or a path safe to show: drop every
-/// control character (Unicode Cc, including ESC, CR, LF and TAB), and cut it
-/// to [`MAX_NOTICE_VALUE_CHARS`] characters with an ellipsis.
+/// character [`is_unsafe_char`] refuses, and cut it to
+/// [`MAX_NOTICE_VALUE_CHARS`] characters with an ellipsis.
 pub(crate) fn notice_safe(text: &str) -> String {
     notice_safe_bounded(text, MAX_NOTICE_VALUE_CHARS)
 }
@@ -84,7 +123,7 @@ pub(crate) fn notice_safe(text: &str) -> String {
 /// [`notice_safe`] with its own length limit, for a whole message made of
 /// several pieces.
 pub(crate) fn notice_safe_bounded(text: &str, max: usize) -> String {
-    let clean: Vec<char> = text.chars().filter(|c| !c.is_control()).collect();
+    let clean: Vec<char> = text.chars().filter(|c| !is_unsafe_char(*c)).collect();
     if clean.len() > max {
         let mut out: String = clean[..max].iter().collect();
         out.push('…');
@@ -483,8 +522,8 @@ mod notice_safety_tests {
         assert!(!notices.is_empty());
         for n in notices {
             assert!(
-                !n.chars().any(char::is_control),
-                "control character in {n:?}"
+                !n.chars().any(is_unsafe_char),
+                "control or format character in {n:?}"
             );
             assert!(n.chars().count() <= 260, "notice too long: {}", n.len());
         }
@@ -498,6 +537,19 @@ mod notice_safety_tests {
         assert_eq!(safe.chars().count(), MAX_NOTICE_VALUE_CHARS + 1);
         assert!(safe.ends_with('…'));
         assert_eq!(notice_safe("plain"), "plain");
+    }
+
+    #[test]
+    fn notice_safe_strips_format_characters_and_separators() {
+        let sneaky = "a\u{202E}b\u{200B}c\u{FEFF}d\u{2028}e\u{2029}f\u{2066}g\u{00AD}h\u{E0041}i";
+        assert_eq!(notice_safe(sneaky), "abcdefghi");
+        // Ordinary non-ASCII text is kept.
+        assert_eq!(notice_safe("café · naïve — 日本"), "café · naïve — 日本");
+        for c in ['\u{202E}', '\u{200B}', '\u{FEFF}', '\u{2028}', '\u{2029}', '\u{1B}'] {
+            assert!(is_unsafe_char(c), "{:?}", c);
+        }
+        assert!(!is_unsafe_char('é'));
+        assert!(!is_unsafe_char(' '));
     }
 
     #[test]
