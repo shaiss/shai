@@ -175,13 +175,9 @@ pub struct SubagentCatalog {
 impl SubagentCatalog {
     /// Discover agents for the current project and user.
     pub fn discover(allowed_tools: &[&str]) -> Self {
-        let root = crate::runners::coder::env::find_git_root()
-            .or_else(|| std::env::current_dir().ok());
-        Self::discover_at_root(
-            root.as_deref(),
-            user_agents_dir().as_deref(),
-            allowed_tools,
-        )
+        let root =
+            crate::runners::coder::env::find_git_root().or_else(|| std::env::current_dir().ok());
+        Self::discover_at_root(root.as_deref(), user_agents_dir().as_deref(), allowed_tools)
     }
 
     /// Discover agents in `<project_root>/.shai/agents`, the given user
@@ -195,7 +191,9 @@ impl SubagentCatalog {
     ) -> Self {
         let project = project_root.map(|root| (root.join(".shai").join("agents"), root));
         Self::discover_with(
-            project.as_ref().map(|(dir, root)| (dir.as_path(), Some(*root))),
+            project
+                .as_ref()
+                .map(|(dir, root)| (dir.as_path(), Some(*root))),
             user_dir,
             allowed_tools,
         )
@@ -625,7 +623,9 @@ mod notice_safety_tests {
         assert_eq!(notice_safe(sneaky), "abcdefghi");
         // Ordinary non-ASCII text is kept.
         assert_eq!(notice_safe("café · naïve — 日本"), "café · naïve — 日本");
-        for c in ['\u{202E}', '\u{200B}', '\u{FEFF}', '\u{2028}', '\u{2029}', '\u{1B}'] {
+        for c in [
+            '\u{202E}', '\u{200B}', '\u{FEFF}', '\u{2028}', '\u{2029}', '\u{1B}',
+        ] {
             assert!(is_unsafe_char(c), "{:?}", c);
         }
         assert!(!is_unsafe_char('é'));
@@ -685,7 +685,10 @@ mod notice_safety_tests {
             SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
         let description = &catalog.get("rev").unwrap().description;
         assert!(!description.chars().any(is_unsafe_char), "{description:?}");
-        assert!(description.starts_with("Reviews[2K code carefully. word"), "{description:?}");
+        assert!(
+            description.starts_with("Reviews[2K code carefully. word"),
+            "{description:?}"
+        );
         assert_eq!(description.chars().count(), MAX_DESCRIPTION_CHARS + 1);
         assert!(description.ends_with('…'));
     }
@@ -782,7 +785,8 @@ mod symlink_dir_tests {
             .file_type()
             .is_symlink());
 
-        let catalog = SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
+        let catalog =
+            SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
         assert!(catalog.get("evil").is_none());
         assert!(
             catalog
@@ -799,7 +803,8 @@ mod symlink_dir_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("repo");
         evil_agent(&root.join(".shai").join("agents"));
-        let catalog = SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
+        let catalog =
+            SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
         assert!(catalog.get("evil").is_some());
 
         // A root reached through a link is fine: both sides are resolved.
@@ -830,7 +835,8 @@ mod symlink_dir_tests {
         std::fs::create_dir_all(&root).unwrap();
         evil_agent(&elsewhere.join("agents"));
         std::os::unix::fs::symlink(&elsewhere, root.join(".shai")).unwrap();
-        let catalog = SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
+        let catalog =
+            SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
         assert!(!catalog.notices().is_empty());
         for n in catalog.notices() {
             assert!(!n.chars().any(is_unsafe_char), "{n:?}");

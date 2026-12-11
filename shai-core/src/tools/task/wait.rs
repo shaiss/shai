@@ -3,7 +3,9 @@
 
 //! `task_wait` and `task_cancel`: collect and stop background subagents.
 
-use super::background::{wait_timeout, Cancelled, Subagents, WaitEnd, Waited, DEFAULT_WAIT_SECS, MAX_WAIT_SECS};
+use super::background::{
+    wait_timeout, Cancelled, Subagents, WaitEnd, Waited, DEFAULT_WAIT_SECS, MAX_WAIT_SECS,
+};
 use super::task::{TASK_CANCEL_TOOL_NAME, TASK_TOOL_NAME, TASK_WAIT_TOOL_NAME};
 use crate::tools::types::{Tool, ToolCapability, ToolResult};
 use crate::tools::BUILTIN_TOOL_GROUP;

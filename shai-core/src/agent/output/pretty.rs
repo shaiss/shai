@@ -678,13 +678,22 @@ mod tests {
             "model".to_string(),
             serde_json::json!("orcarouter/openai/gpt-4o-mini"),
         )]);
-        let ok = ToolResult::success_with_metadata("[subagent scout]\n\nreport".into(), metadata.clone());
+        let ok = ToolResult::success_with_metadata(
+            "[subagent scout]\n\nreport".into(),
+            metadata.clone(),
+        );
         let out = formatter.format_tool_result(&call, &ok);
-        assert!(out.contains("Task\x1b[0m scout · orcarouter/openai/gpt-4o-mini"), "{out:?}");
+        assert!(
+            out.contains("Task\x1b[0m scout · orcarouter/openai/gpt-4o-mini"),
+            "{out:?}"
+        );
 
         let failed = ToolResult::error_with_metadata("model error".into(), metadata.clone());
         let out = formatter.format_tool_result(&call, &failed);
-        assert!(out.contains("scout · orcarouter/openai/gpt-4o-mini"), "{out:?}");
+        assert!(
+            out.contains("scout · orcarouter/openai/gpt-4o-mini"),
+            "{out:?}"
+        );
 
         let mut background = metadata;
         background.insert("task_id".to_string(), serde_json::json!("bg-2"));
@@ -718,5 +727,4 @@ mod tests {
         );
         assert!(out.contains("Task\x1b[0m a[2Kb · p/mx"), "{out:?}");
     }
-
 }

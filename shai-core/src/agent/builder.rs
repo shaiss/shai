@@ -352,13 +352,13 @@ impl AgentBuilder {
         let todo_storage = Arc::new(TodoStorage::new());
 
         // Add builtin tools based on config
-        let mut builtin_tools_to_add: Vec<&str> =
-            if config.tools.builtin.contains(&"*".to_string()) {
-                TOOL_NAMES.to_vec()
-            } else {
-                // Add only specified tools
-                config.tools.builtin.iter().map(|s| s.as_str()).collect()
-            };
+        let mut builtin_tools_to_add: Vec<&str> = if config.tools.builtin.contains(&"*".to_string())
+        {
+            TOOL_NAMES.to_vec()
+        } else {
+            // Add only specified tools
+            config.tools.builtin.iter().map(|s| s.as_str()).collect()
+        };
         let mut excluded: Vec<&str> = config
             .tools
             .builtin_excluded

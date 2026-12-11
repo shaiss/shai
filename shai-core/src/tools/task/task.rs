@@ -27,6 +27,7 @@ use super::background::{Subagents, TaskInfo};
 use super::catalog::{notice_safe, notice_safe_bounded, SubagentCatalog, DEFAULT_AGENT};
 use super::definition::SubagentDefinition;
 use super::model::{choose_model, ChosenModel, ConfigModels, SubagentModels};
+use super::wait::{TaskCancelTool, TaskWaitTool};
 use crate::agent::{
     Agent, AgentBuilder, AgentController, AgentCore, AgentEvent, Brain, ClaimManager,
     InternalAgentEvent, PublicAgentState,
@@ -34,7 +35,6 @@ use crate::agent::{
 use crate::config::agent::{CompactionConfig, VerificationConfig};
 use crate::runners::coder::CoderBrain;
 use crate::tools::types::{AnyTool, Tool, ToolCapability, ToolResult};
-use super::wait::{TaskCancelTool, TaskWaitTool};
 use crate::tools::{create_tool, FsOperationLog, TodoStorage, BUILTIN_TOOL_GROUP, TOOL_NAMES};
 use async_trait::async_trait;
 use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
@@ -396,7 +396,8 @@ impl Tool for TaskTool {
         };
 
         if params.background {
-            let result = self.start_background(def, chosen, link.clone(), first_message(&params), slot);
+            let result =
+                self.start_background(def, chosen, link.clone(), first_message(&params), slot);
             return self.with_notices(result, &link);
         }
 

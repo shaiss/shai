@@ -2237,7 +2237,10 @@ mod tests {
 
         // A subagent that pins `orcarouter/<model>` while the key is only in
         // the environment, which is enough for the main agent.
-        let cfg = config(vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])], &[]);
+        let cfg = config(
+            vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])],
+            &[],
+        );
         let models = crate::tools::task::ConfigModels::from_config(cfg.clone());
         use crate::tools::task::SubagentModels;
         let (llm, model) = models
@@ -2284,7 +2287,10 @@ mod tests {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
         let _guard = UserEnvGuard::enter(&[]);
         user_env::capture_user_env();
-        let cfg = config(vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])], &[]);
+        let cfg = config(
+            vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])],
+            &[],
+        );
         let error = cfg
             .resolve_model_target("orcarouter/openai/gpt-4o-mini")
             .unwrap_err()

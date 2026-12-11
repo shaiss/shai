@@ -916,7 +916,10 @@ async fn the_prompt_lists_exactly_the_subagents_tools() {
         prompt.contains("Your tools are exactly these, and no others: read, ls."),
         "{prompt}"
     );
-    assert!(prompt.contains("report \"I don't have tool X\""), "{prompt}");
+    assert!(
+        prompt.contains("report \"I don't have tool X\""),
+        "{prompt}"
+    );
     let bare = system_prompt(&served[1]);
     assert!(bare.contains("You have no tools at all."), "{bare}");
     assert!(served[1].tools.is_empty());
@@ -1014,7 +1017,10 @@ async fn a_background_task_returns_an_id_and_task_wait_collects_its_report() {
         ),
         "{out}"
     );
-    assert_eq!(waited.metadata().unwrap()["finished"], serde_json::json!(["bg-1"]));
+    assert_eq!(
+        waited.metadata().unwrap()["finished"],
+        serde_json::json!(["bg-1"])
+    );
     // Collected once: a second wait does not know it any more.
     let again = parent.wait(serde_json::json!({"ids": "bg-1"})).await;
     assert!(error(&again).contains("[task bg-1 · unknown"), "{again:?}");
@@ -1050,7 +1056,10 @@ async fn several_background_tasks_and_wait_all() {
         );
     }
     assert_eq!(child.served().len(), 3);
-    assert_eq!(waited.metadata().unwrap()["timed_out"], serde_json::json!(false));
+    assert_eq!(
+        waited.metadata().unwrap()["timed_out"],
+        serde_json::json!(false)
+    );
     assert_eq!(parent.task_tool().subagents().running(), 0);
 }
 
@@ -1061,7 +1070,10 @@ async fn wait_any_returns_the_first_and_task_cancel_stops_the_other() {
     let slow = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
     let parent = Parent::new(
         &Script::new(vec![]),
-        vec![def("fast", "model: fast\n", "F."), def("slow", "model: slow\n", "S.")],
+        vec![
+            def("fast", "model: fast\n", "F."),
+            def("slow", "model: slow\n", "S."),
+        ],
         models_on(&[("fast", &fast), ("slow", &slow)]),
         WITH_WAIT,
         ClaimManager::new(),
@@ -1095,7 +1107,11 @@ async fn wait_any_returns_the_first_and_task_cancel_stops_the_other() {
     assert!(out.starts_with("Stopped waiting after 0 s"), "{out}");
     assert!(!held.load(Ordering::SeqCst));
 
-    let cancelled = output(&parent.cancel(serde_json::json!({"ids": ["bg-1", "bg-7"]})).await);
+    let cancelled = output(
+        &parent
+            .cancel(serde_json::json!({"ids": ["bg-1", "bg-7"]}))
+            .await,
+    );
     assert_eq!(cancelled, "bg-1: cancelled (slow)\nbg-7: unknown task id");
     wait_for(|| held.load(Ordering::SeqCst)).await;
     wait_for(|| parent.task_tool().subagents().running() == 0).await;
@@ -1104,14 +1120,14 @@ async fn wait_any_returns_the_first_and_task_cancel_stops_the_other() {
 #[tokio::test]
 async fn over_the_limit_a_spawn_is_refused_until_one_ends() {
     let held = Arc::new(AtomicBool::new(false));
-    let slow = Script::with_replies(vec![
-        Reply::HoldUntilDropped(held.clone()),
-        Reply::Hold,
-    ]);
+    let slow = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone()), Reply::Hold]);
     let quick = Script::new(vec![text("done")]);
     let parent = Parent::new(
         &Script::new(vec![]),
-        vec![def("slow", "model: slow\n", "S."), def("quick", "model: quick\n", "Q.")],
+        vec![
+            def("slow", "model: slow\n", "S."),
+            def("quick", "model: quick\n", "Q."),
+        ],
         models_on(&[("slow", &slow), ("quick", &quick)]),
         WITH_WAIT,
         ClaimManager::new(),
@@ -1131,7 +1147,10 @@ async fn over_the_limit_a_spawn_is_refused_until_one_ends() {
                 .spawn(serde_json::json!({"agent": "quick", "task": "t", "background": background}))
                 .await,
         );
-        assert!(refused.starts_with("subagent limit reached: 2 subagents are already running"), "{refused}");
+        assert!(
+            refused.starts_with("subagent limit reached: 2 subagents are already running"),
+            "{refused}"
+        );
     }
     assert!(quick.served().is_empty());
     output(&parent.cancel(serde_json::json!({"ids": ["bg-1"]})).await);
@@ -1166,7 +1185,10 @@ async fn a_background_subagent_never_prompts_and_is_refused_instead() {
     );
     let out = output(&parent.wait(serde_json::json!({"ids": [id]})).await);
     assert!(out.ends_with("could not write"), "{out}");
-    assert!(!target.exists(), "a background subagent must not write without approval");
+    assert!(
+        !target.exists(),
+        "a background subagent must not write without approval"
+    );
     let results = tool_messages(&child.served()[1]);
     assert!(results[0].contains("permission denied"), "{results:?}");
     while let Ok(event) = events.try_recv() {
@@ -1277,7 +1299,9 @@ async fn background_start_and_end_are_announced_with_clean_notices() {
         }
     }
     assert!(
-        notices.contains(&"subagents: background task bg-1 started: worker on child/child".to_string()),
+        notices.contains(
+            &"subagents: background task bg-1 started: worker on child/child".to_string()
+        ),
         "{notices:?}"
     );
     assert!(
@@ -1326,8 +1350,10 @@ async fn the_end_of_the_turn_cancels_background_subagents() {
         }
     }
     assert!(
-        notices.iter().any(|n| n
-            == "subagents: cancelled 1 background task still running (bg-1): the turn ended"),
+        notices
+            .iter()
+            .any(|n| n
+                == "subagents: cancelled 1 background task still running (bg-1): the turn ended"),
         "{notices:?}"
     );
 }
@@ -1412,7 +1438,12 @@ async fn task_wait_and_task_cancel_check_their_ids() {
         .wait(serde_json::json!({"ids": ["\u{1b}[2Kbg-1\u{202E}"]}))
         .await;
     let text = error(&odd);
-    assert!(!text.chars().any(crate::tools::task::catalog::is_unsafe_char), "{text:?}");
+    assert!(
+        !text
+            .chars()
+            .any(crate::tools::task::catalog::is_unsafe_char),
+        "{text:?}"
+    );
     let cancelled = output(&parent.cancel(serde_json::json!({"ids": "nope"})).await);
     assert_eq!(cancelled, "nope: unknown task id");
 }
@@ -1420,7 +1451,8 @@ async fn task_wait_and_task_cancel_check_their_ids() {
 #[tokio::test]
 async fn task_wait_without_a_task_tool_says_so() {
     let tool = TaskWaitTool::new();
-    let params: TaskWaitParams = serde_json::from_value(serde_json::json!({"ids": ["bg-1"]})).unwrap();
+    let params: TaskWaitParams =
+        serde_json::from_value(serde_json::json!({"ids": ["bg-1"]})).unwrap();
     let err = error(&tool.execute(params, None).await);
     assert!(err.contains("no task tool"), "{err}");
 }
@@ -1436,7 +1468,14 @@ fn the_task_schema_offers_background_and_task_wait_documents_its_defaults() {
     assert_eq!(schema["properties"]["background"]["type"], "boolean");
     assert!(tool.description().contains("task_wait"));
     let wait = TaskWaitTool::new();
-    assert!(wait.description().contains("600 seconds"), "{}", wait.description());
-    assert_eq!(wait.parameters_schema()["properties"]["mode"]["enum"], serde_json::json!(["all", "any"]));
+    assert!(
+        wait.description().contains("600 seconds"),
+        "{}",
+        wait.description()
+    );
+    assert_eq!(
+        wait.parameters_schema()["properties"]["mode"]["enum"],
+        serde_json::json!(["all", "any"])
+    );
     assert_eq!(tool.subagents().max_running(), DEFAULT_MAX_RUNNING);
 }
