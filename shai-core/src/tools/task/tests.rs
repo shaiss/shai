@@ -1217,3 +1217,26 @@ async fn early_errors_carry_the_notices_on_the_first_call_only() {
         assert!(script.served().is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_broken_override_is_explained_when_the_bundled_agent_runs() {
+    let script = Script::new(vec![text("done")]);
+    let tmp = tempfile::TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("task.md"), "---\nname: task\n---\nBody\n").unwrap();
+    let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, &subagent_tool_names());
+    let mut parent = Parent::new(&script, vec![], no_models(), &["read"], ClaimManager::new());
+    let tools = &mut parent.agent.tool_ctx.available_tools;
+    let position = tools
+        .iter()
+        .position(|t| t.as_any().downcast_ref::<TaskTool>().is_some())
+        .unwrap();
+    tools[position] = Arc::new(TaskTool::with_catalog(catalog, Arc::new(no_models())));
+    let out = output(&parent.spawn(serde_json::json!({"task": "t"})).await);
+    assert!(
+        out.starts_with("[note: a file for 'task' was skipped: "),
+        "{out}"
+    );
+    assert!(out.contains("'description' is required"), "{out}");
+    assert!(out.contains("[subagent task · "), "{out}");
+    assert!(out.ends_with("done"), "{out}");
+}

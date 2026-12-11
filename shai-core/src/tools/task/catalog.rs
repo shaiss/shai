@@ -7,7 +7,7 @@
 //! user's `~/.config/shai/agents/` (or `$XDG_CONFIG_HOME/shai/agents/`), then
 //! the agents bundled with shai.
 
-use super::definition::{parse_definition, SubagentDefinition, SubagentSource};
+use super::definition::{declared_name, parse_definition, SubagentDefinition, SubagentSource};
 use std::path::{Path, PathBuf};
 
 /// Agents compiled into shai: (file name, content).
@@ -101,12 +101,25 @@ pub const DEFAULT_AGENT: &str = "task";
 #[derive(Debug, Clone, Default)]
 pub struct SubagentCatalog {
     agents: Vec<SubagentDefinition>,
-    /// Files that could not be used, with the reason. Keyed by the agent
-    /// name when it could be read, so that a spawn by that name can say why.
-    problems: Vec<(Option<String>, String)>,
+    /// Files that could not be used, with the reason. Keyed by the file
+    /// name and by the declared agent name when it could be read, so that a
+    /// spawn by either name can say why. The number is the tier of the file
+    /// (see [`tier`]).
+    problems: Vec<(Option<String>, String, u8)>,
     /// One line per project agent that is in use, and per project `model:`
     /// that was ignored. Shown to the user when the session starts.
     notices: Vec<String>,
+    /// Tier of the files being loaded, for [`Self::problems`].
+    loading_tier: u8,
+}
+
+/// Priority of a source: 0 project, 1 user, 2 bundled (lower wins).
+fn tier(source: &SubagentSource) -> u8 {
+    match source {
+        SubagentSource::Project(_) => 0,
+        SubagentSource::User(_) => 1,
+        SubagentSource::Bundled => 2,
+    }
 }
 
 impl SubagentCatalog {
@@ -131,16 +144,20 @@ impl SubagentCatalog {
     ) -> Self {
         let mut catalog = Self::default();
         if let Some(dir) = project_dir {
+            catalog.loading_tier = 0;
             catalog.load_dir(dir, SubagentSource::Project, allowed_tools);
         }
         if let Some(dir) = user_dir {
+            catalog.loading_tier = 1;
             catalog.load_dir(dir, SubagentSource::User, allowed_tools);
         }
+        catalog.loading_tier = 2;
         for (file, content) in BUNDLED {
             catalog.add(
                 parse_definition(content, SubagentSource::Bundled, allowed_tools),
                 &format!("bundled {file}"),
                 Some(file.trim_end_matches(".md")),
+                None,
             );
         }
         catalog.agents.sort_by(|a, b| a.name.cmp(&b.name));
@@ -209,10 +226,17 @@ impl SubagentCatalog {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .map(str::to_string);
-            let parsed = read_agent_file(&path, root.as_deref()).and_then(|content| {
+            let content = read_agent_file(&path, root.as_deref());
+            let declared = content.as_deref().ok().and_then(declared_name);
+            let parsed = content.and_then(|content| {
                 parse_definition(&content, source(path.clone()), allowed_tools)
             });
-            self.add(parsed, &path.display().to_string(), stem.as_deref());
+            self.add(
+                parsed,
+                &path.display().to_string(),
+                stem.as_deref(),
+                declared.as_deref(),
+            );
         }
     }
 
@@ -241,6 +265,7 @@ impl SubagentCatalog {
         parsed: Result<SubagentDefinition, String>,
         origin: &str,
         fallback_name: Option<&str>,
+        declared_name: Option<&str>,
     ) {
         match parsed {
             Ok(mut def) => {
@@ -288,10 +313,15 @@ impl SubagentCatalog {
             }
             Err(reason) => {
                 tracing::warn!(target: "agent::subagent", file = %notice_safe(origin), "skipping subagent file: {}", notice_safe(&reason));
-                self.problems.push((
-                    fallback_name.map(str::to_string),
-                    notice_safe_bounded(&format!("{origin}: {reason}"), 3 * MAX_NOTICE_VALUE_CHARS),
-                ));
+                let reason =
+                    notice_safe_bounded(&format!("{origin}: {reason}"), 3 * MAX_NOTICE_VALUE_CHARS);
+                let tier = self.loading_tier;
+                self.problems
+                    .push((fallback_name.map(str::to_string), reason.clone(), tier));
+                if declared_name.is_some() && declared_name != fallback_name {
+                    self.problems
+                        .push((declared_name.map(str::to_string), reason, tier));
+                }
             }
         }
     }
@@ -310,8 +340,18 @@ impl SubagentCatalog {
     pub fn problem_for(&self, name: &str) -> Option<&str> {
         self.problems
             .iter()
-            .find(|(n, _)| n.as_deref() == Some(name))
-            .map(|(_, reason)| reason.as_str())
+            .find(|(n, _, _)| n.as_deref() == Some(name))
+            .map(|(_, reason, _)| reason.as_str())
+    }
+
+    /// Why a file for `def`'s name was skipped, when that file would have
+    /// been used instead of `def` (same or higher priority).
+    pub fn skipped_before(&self, def: &SubagentDefinition) -> Option<&str> {
+        let used = tier(&def.source);
+        self.problems
+            .iter()
+            .find(|(n, _, t)| n.as_deref() == Some(def.name.as_str()) && *t <= used)
+            .map(|(_, reason, _)| reason.as_str())
     }
 
     /// Names of all usable agents.
@@ -400,6 +440,16 @@ mod tests {
         assert!(catalog.get("broken").is_none());
         let problem = catalog.problem_for("broken").unwrap();
         assert!(problem.contains("'description' is required"), "{problem}");
+    }
+
+    #[test]
+    fn a_problem_is_found_by_the_declared_name_too() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("foo.md"), "---\nname: reviewer\n---\nBody").unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, TOOLS);
+        let problem = catalog.problem_for("reviewer").unwrap();
+        assert!(problem.contains("'description' is required"), "{problem}");
+        assert_eq!(catalog.problem_for("foo"), Some(problem));
     }
 
     #[test]

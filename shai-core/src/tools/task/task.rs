@@ -297,6 +297,12 @@ impl TaskTool {
         if params.task.trim().is_empty() {
             return ToolResult::error("'task' must not be empty".to_string());
         }
+        // A file that would have defined this agent was skipped: say why,
+        // since a lower-priority definition runs instead.
+        let note = self
+            .catalog
+            .skipped_before(def)
+            .map(|problem| format!("[note: a file for '{name}' was skipped: {problem}]"));
 
         let parent_model = link.brain.read().await.current_model();
         let chosen = match choose_model(def, self.models.as_ref(), parent_model) {
@@ -304,7 +310,7 @@ impl TaskTool {
             Err(error) => return ToolResult::error(error),
         };
 
-        run_subagent(
+        let result = run_subagent(
             self,
             def,
             chosen,
@@ -312,7 +318,14 @@ impl TaskTool {
             first_message(&params),
             cancel_token.unwrap_or_default(),
         )
-        .await
+        .await;
+        match (note, result) {
+            (Some(note), ToolResult::Success { output, metadata }) => ToolResult::Success {
+                output: format!("{note}\n\n{output}"),
+                metadata,
+            },
+            (_, result) => result,
+        }
     }
 
     /// Put the catalog notices in front of the first result, when there is

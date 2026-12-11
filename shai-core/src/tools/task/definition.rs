@@ -303,6 +303,22 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `name` a file declares, when it can be read even though the file as
+/// a whole may not parse (best effort, for explaining a failure).
+pub(crate) fn declared_name(content: &str) -> Option<String> {
+    let (entries, _) = split_frontmatter(content).ok()?;
+    let name = entries
+        .into_iter()
+        .find(|(key, _)| key == "name")?
+        .1
+        .scalar("name")
+        .ok()?
+        .trim()
+        .to_string();
+    validate_name(&name).ok()?;
+    Some(name)
+}
+
 /// Parse a subagent file.
 ///
 /// `allowed_tools` is the list of tool names a definition may ask for.
