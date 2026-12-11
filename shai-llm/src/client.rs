@@ -1681,4 +1681,119 @@ mod provider_settings_tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         mock.assert_async().await;
     }
+
+    /// One error-only first event, with `SHAI_LLM_MAX_RETRIES=1`.
+    /// The guard is installed on the worker that first polls `chat_stream`.
+    async fn error_only_first_event(error: serde_json::Value) -> (usize, crate::chat::ChatError) {
+        use crate::chat::ChatClient;
+        use crate::providers::openrouter::OpenRouterProvider;
+        use openai_dive::v1::resources::chat::{
+            ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let payload = serde_json::json!({"error": error});
+        let body = format!("data: {payload}\n\ndata: [DONE]\n\n");
+
+        let mut server = mockito::Server::new_async().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_cb = attempts.clone();
+        let _mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                attempts_cb.fetch_add(1, Ordering::SeqCst);
+                body.clone().into_bytes()
+            })
+            .create_async()
+            .await;
+
+        let mut provider = OpenRouterProvider::new("test-key".into());
+        provider.client = ChatClient::new("test-key".into(), server.url());
+        let llm = LlmClient {
+            provider: Box::new(provider),
+        };
+        let request = ChatCompletionParametersBuilder::default()
+            .model("test-model".to_string())
+            .messages(vec![ChatMessage::User {
+                content: ChatMessageContent::Text("hello".into()),
+                name: None,
+            }])
+            .build()
+            .expect("valid chat parameters");
+
+        let _env = test_env::guard(&[("SHAI_LLM_MAX_RETRIES", "1")]);
+        let err = match llm.chat_stream(request).await {
+            Err(err) => *err
+                .downcast::<crate::chat::ChatError>()
+                .expect("open failure should be a ChatError"),
+            Ok(_) => panic!("error-only first event should fail the open"),
+        };
+        (attempts.load(Ordering::SeqCst), err)
+    }
+
+    #[tokio::test]
+    async fn error_only_415_is_not_retried() {
+        use crate::chat::ChatError;
+        use openai_dive::v1::error::APIError;
+
+        let (posts, err) =
+            error_only_first_event(serde_json::json!({"code": 415, "message": "media"})).await;
+        assert_eq!(
+            posts, 1,
+            "a 415 error-only event must not be retried, got {err:?}"
+        );
+        assert!(
+            matches!(err, ChatError::Api(APIError::InvalidRequestError(_))),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_only_400_and_404_are_not_retried() {
+        use crate::chat::ChatError;
+        use openai_dive::v1::error::APIError;
+
+        let (posts, err) =
+            error_only_first_event(serde_json::json!({"code": 400, "message": "bad"})).await;
+        assert!(matches!(
+            err,
+            ChatError::Api(APIError::InvalidRequestError(_))
+        ));
+        assert_eq!(posts, 1);
+
+        let (posts, err) =
+            error_only_first_event(serde_json::json!({"code": 404, "message": "missing"})).await;
+        assert!(matches!(err, ChatError::Api(APIError::NotFoundError(_))));
+        assert_eq!(posts, 1);
+    }
+
+    #[tokio::test]
+    async fn error_only_408_is_retried_within_the_cap() {
+        use crate::chat::ChatError;
+        use openai_dive::v1::error::APIError;
+
+        let (posts, err) =
+            error_only_first_event(serde_json::json!({"code": 408, "message": "timeout"})).await;
+        assert!(
+            matches!(err, ChatError::Api(APIError::ServerError(_))),
+            "{err:?}"
+        );
+        assert_eq!(posts, 2, "408 stays retryable, capped at one retry");
+    }
+
+    #[tokio::test]
+    async fn error_only_429_is_rate_limited_and_retried_within_the_cap() {
+        use crate::chat::ChatError;
+
+        let (posts, err) =
+            error_only_first_event(serde_json::json!({"code": 429, "message": "slow"})).await;
+        match err {
+            ChatError::RateLimited(rate_limited) => assert_eq!(rate_limited.status, 429),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        assert_eq!(posts, 2);
+    }
 }

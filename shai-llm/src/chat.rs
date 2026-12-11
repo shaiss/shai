@@ -148,8 +148,12 @@ fn is_error_only_payload(json: &Value) -> bool {
     !has_choices && json.get("error").is_some_and(|e| !e.is_null())
 }
 
-/// Map a provider `error` object from an error-only SSE payload to [`ChatError`],
-/// mirroring HTTP status handling where numeric codes are present.
+/// Map a provider `error` object from an error-only SSE payload to [`ChatError`].
+///
+/// Numeric 429 and 503 are [`ChatError::RateLimited`]. Numeric 408 stays a
+/// retryable [`APIError::ServerError`]. Every other numeric 4xx is a
+/// non-retryable client error so the outer loop does not repeat the POST.
+/// Other 5xx, string codes, and a missing code stay [`APIError::ServerError`].
 fn chat_error_from_provider_payload(error: &Value) -> ChatError {
     let message = format!(
         "provider returned an error: {}",
@@ -163,6 +167,10 @@ fn chat_error_from_provider_payload(error: &Value) -> ChatError {
         Some(401) => ChatError::Api(APIError::AuthenticationError(message)),
         Some(402 | 403) => ChatError::Api(APIError::PermissionError(message)),
         Some(404) => ChatError::Api(APIError::NotFoundError(message)),
+        // 408 is excluded: it stays on the ServerError fallback below.
+        Some(status @ 400..=499) if status != 408 => {
+            ChatError::Api(APIError::InvalidRequestError(message))
+        }
         _ => ChatError::Api(provider_error("provider returned an error", error)),
     }
 }
@@ -1203,6 +1211,54 @@ mod tests {
             }
             other => panic!("expected RateLimited, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn error_only_provider_payload_classifies_status_codes() {
+        fn mapped(code: Option<serde_json::Value>) -> ChatError {
+            let mut error = serde_json::json!({"message": "nope"});
+            if let Some(code) = code {
+                error["code"] = code;
+            }
+            chat_error_from_provider_payload(&error)
+        }
+
+        assert!(matches!(
+            mapped(Some(serde_json::json!(415))),
+            ChatError::Api(APIError::InvalidRequestError(_))
+        ));
+        assert!(matches!(
+            mapped(Some(serde_json::json!(400))),
+            ChatError::Api(APIError::InvalidRequestError(_))
+        ));
+        assert!(matches!(
+            mapped(Some(serde_json::json!(404))),
+            ChatError::Api(APIError::NotFoundError(_))
+        ));
+        assert!(matches!(
+            mapped(Some(serde_json::json!(408))),
+            ChatError::Api(APIError::ServerError(_))
+        ));
+        match mapped(Some(serde_json::json!(429))) {
+            ChatError::RateLimited(rate_limited) => assert_eq!(rate_limited.status, 429),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        assert!(matches!(
+            mapped(Some(serde_json::json!(500))),
+            ChatError::Api(APIError::ServerError(_))
+        ));
+        match mapped(Some(serde_json::json!(503))) {
+            ChatError::RateLimited(rate_limited) => assert_eq!(rate_limited.status, 503),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        assert!(matches!(
+            mapped(Some(serde_json::json!("server_error"))),
+            ChatError::Api(APIError::ServerError(_))
+        ));
+        assert!(matches!(
+            mapped(None),
+            ChatError::Api(APIError::ServerError(_))
+        ));
     }
 
     #[test]
