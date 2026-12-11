@@ -984,3 +984,25 @@ fn find_key<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_jso
         _ => None,
     }
 }
+
+#[tokio::test]
+async fn no_skill_tool_when_the_parent_lacks_it() {
+    let script = Script::new(vec![]);
+    let parent = Parent::new(&script, vec![], no_models(), &["read"], ClaimManager::new());
+    parent.agent.attach_task_tools();
+    let link = parent.task_tool().link().unwrap();
+    assert!(toolset_names(&def("s", "tools: [skills]\n", "x"), &link).is_empty());
+    assert_eq!(toolset_names(&def("d", "", "x"), &link), vec!["read"]);
+}
+
+#[tokio::test]
+async fn read_twice_gives_exactly_one_read() {
+    let script = Script::new(vec![]);
+    let parent = Parent::new(&script, vec![], no_models(), &["read"], ClaimManager::new());
+    parent.agent.attach_task_tools();
+    let link = parent.task_tool().link().unwrap();
+    assert_eq!(
+        toolset_names(&def("dup", "tools: [read, read]\n", "x"), &link),
+        vec!["read"]
+    );
+}
