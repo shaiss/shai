@@ -1145,8 +1145,9 @@ fn a_shape_does_not_take_the_value_of_a_secret_the_request_does_not_carry() {
             .contains(&key));
     }
 
-    // While the key is in the request, a shape that holds its placeholder
-    // still stands for the whole, as before.
+    // While the key is in the request, and has that placeholder, the text
+    // in the block that only looks like it is still not the key: the block
+    // comes back as it was.
     let mut sent = request(vec![tool_result(&format!("key {key}\n{block}"))]);
     let given = scrubber.scrub_request(&mut sent);
     assert!(!body_of(&sent).contains(&key));
@@ -1164,10 +1165,7 @@ fn a_shape_does_not_take_the_value_of_a_secret_the_request_does_not_carry() {
         ),
     )
     .unwrap();
-    assert_eq!(
-        restored,
-        format!("key {key}\n{block}").replace("__SHAI_SECRET_1__", &key)
-    );
+    assert_eq!(restored, format!("key {key}\n{block}"));
 }
 
 #[test]

@@ -1030,7 +1030,8 @@ impl State {
                 // A secret found by its shape can hold a known one that was
                 // already replaced: it stands for the whole, with the real
                 // values in it, so that it is put back as it was.
-                let whole = self.unescaped(self.expanded(secret.as_str()));
+                let whole =
+                    self.unescaped(self.expanded_at(&text, secret.start(), secret.end()));
                 let placeholder = self.placeholder(&whole, shape.name);
                 spans.push((secret.start(), secret.end(), placeholder.clone()));
                 out.push_str(&placeholder);
@@ -1043,7 +1044,7 @@ impl State {
         // Private key blocks whose end is missing, from their start to the
         // end of the text.
         if let Some(start) = first_cut_short_pem_start(&text) {
-            let whole = self.unescaped(self.expanded(&text[start..]));
+            let whole = self.unescaped(self.expanded_at(&text, start, text.len()));
             let placeholder = self.placeholder(&whole, "PEM private key (cut short)");
             self.replaced(&[(start, text.len(), placeholder.clone())]);
             text = format!("{}{placeholder}", &text[..start]);
@@ -1061,28 +1062,30 @@ impl State {
         }
     }
 
-    /// `text` with the placeholders put into the request being scrubbed
-    /// (those in `emitted`) replaced by their secrets as they are. Only for
-    /// the secrets themselves, never for text that came from a model. A
-    /// placeholder that was handed out for an earlier request, and that only
-    /// looks like one in the text, stays as it is: the text is not given the
-    /// value of a secret that the request does not carry.
-    fn expanded(&self, text: &str) -> String {
-        if self.emitted.is_empty() || !text.contains(PLACEHOLDER_PREFIX) {
-            return text.to_string();
+    /// `text[start..end]` with the placeholders this pass wrote there (the
+    /// ones in `spots`) replaced by their secrets as they are. Only for the
+    /// secrets themselves, never for text that came from a model. Text that
+    /// only looks like a placeholder, because it was in the message already
+    /// (an example, or one handed out for an earlier request), stays as it
+    /// is, even when this request wrote the same placeholder elsewhere: the
+    /// text is not given the value of a secret it did not hold.
+    fn expanded_at(&self, text: &str, start: usize, end: usize) -> String {
+        let mut out = String::with_capacity(end - start);
+        let mut last = start;
+        for (at, placeholder) in &self.spots {
+            let stop = at + placeholder.len();
+            if *at < last || stop > end || text.get(*at..stop) != Some(placeholder.as_str()) {
+                continue;
+            }
+            let Some(secret) = self.by_placeholder.get(placeholder) else {
+                continue;
+            };
+            out.push_str(&text[last..*at]);
+            out.push_str(secret);
+            last = stop;
         }
-        PLACEHOLDER
-            .replace_all(text, |found: &regex::Captures<'_>| {
-                match self
-                    .by_placeholder
-                    .get(&found[0])
-                    .filter(|_| self.emitted.contains_key(&found[0]))
-                {
-                    Some(secret) => secret.clone(),
-                    None => found[0].to_string(),
-                }
-            })
-            .into_owned()
+        out.push_str(&text[last..end]);
+        out
     }
 
     /// `arguments`, the JSON of a tool call, with the placeholders of
