@@ -37,6 +37,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use shai_llm::{ToolCallMethod, ToolDescription};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -48,19 +49,19 @@ pub const TASK_TOOL_NAME: &str = "task";
 /// tool-output compaction can lower it (see [`report_limit_bytes`]).
 pub const MAX_REPORT_CHARS: usize = 12_000;
 
-/// Room left in the parent's tool-output limit for what goes around the
-/// report: the header, a skipped-file note and the truncation marker.
-const REPORT_FRAME_BYTES: usize = 1024;
-
-/// Longest report, in bytes, that still fits the parent's tool-output
-/// compaction (which counts bytes and drops a line it cannot fit whole).
-pub(crate) fn report_limit_bytes(config: &CompactionConfig) -> usize {
+/// Longest tool result, in bytes, that the parent's tool-output compaction
+/// keeps whole (it counts bytes and drops a line it cannot fit whole).
+pub(crate) fn output_limit_bytes(config: &CompactionConfig) -> usize {
     if config.enabled {
-        config.max_output_chars.saturating_sub(REPORT_FRAME_BYTES)
+        config.max_output_chars
     } else {
         usize::MAX
     }
 }
+
+/// Share of the output limit the catalog notices may take when they go in
+/// front of a result (one part in four).
+const NOTICES_SHARE: usize = 4;
 
 /// Tools that hold per-agent state and are created fresh for a subagent
 /// rather than shared with the parent. The file tools hold the operation
@@ -103,6 +104,8 @@ pub(crate) struct ParentLink {
     /// The parent's cache of `read` results, cleared after a subagent call
     /// because the subagent may have changed the files.
     read_cache: ReadCache,
+    /// Generation of the parent's read cache (see `ToolCache::read_generation`).
+    read_generation: Arc<AtomicU64>,
     /// The parent's built-in tools, minus every `task` tool.
     pub(crate) builtin_tools: Vec<Arc<dyn AnyTool>>,
     pub(crate) method: ToolCallMethod,
@@ -119,6 +122,10 @@ pub struct TaskTool {
     /// its channel.
     #[cfg(test)]
     pub(crate) last_child_events: Mutex<Option<broadcast::Sender<AgentEvent>>>,
+    /// The internal sender of the last subagent started, so a test can see
+    /// the answers it is given.
+    #[cfg(test)]
+    pub(crate) last_child_internal: Mutex<Option<broadcast::Sender<InternalAgentEvent>>>,
 }
 
 impl Default for TaskTool {
@@ -145,6 +152,8 @@ impl TaskTool {
             notices_reported: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             last_child_events: Mutex::new(None),
+            #[cfg(test)]
+            last_child_internal: Mutex::new(None),
         }
     }
 
@@ -220,6 +229,7 @@ impl AgentCore {
             verification_config: self.tool_ctx.verification_config.clone(),
             brain: self.brain.clone(),
             read_cache: self.tool_ctx.tool_cache.read_cache.clone(),
+            read_generation: self.tool_ctx.tool_cache.read_generation.clone(),
             builtin_tools,
             method: self.method,
         };
@@ -308,9 +318,33 @@ impl Tool for TaskTool {
             );
         };
         // Every result of an attached call, errors included, can carry the
-        // catalog notices.
-        let result = self.execute_attached(params, cancel_token, &link).await;
-        self.with_notices(result, &link)
+        // catalog notices. They are taken first so the report is sized to
+        // fit next to them.
+        let limit = output_limit_bytes(&link.compaction_config);
+        let notices = self.take_notices(&link, limit / NOTICES_SHARE);
+        let prefix = notices.map(|n| format!("{n}\n\n")).unwrap_or_default();
+        let result = self
+            .execute_attached(params, cancel_token, &link, prefix.len())
+            .await;
+        prepend(&prefix, result)
+    }
+}
+
+/// `prefix` in front of a result's text.
+fn prepend(prefix: &str, result: ToolResult) -> ToolResult {
+    if prefix.is_empty() {
+        return result;
+    }
+    match result {
+        ToolResult::Success { output, metadata } => ToolResult::Success {
+            output: format!("{prefix}{output}"),
+            metadata,
+        },
+        ToolResult::Error { error, metadata } => ToolResult::Error {
+            error: format!("{prefix}{error}"),
+            metadata,
+        },
+        other => other,
     }
 }
 
@@ -320,6 +354,7 @@ impl TaskTool {
         params: TaskParams,
         cancel_token: Option<CancellationToken>,
         link: &ParentLink,
+        reserved: usize,
     ) -> ToolResult {
         let name = params
             .agent
@@ -345,7 +380,7 @@ impl TaskTool {
         let note = self
             .catalog
             .skipped_before(def)
-            .map(|problem| format!("[note: a file for '{name}' was skipped: {problem}]"));
+            .map(|problem| format!("[note: a file for '{name}' was skipped: {problem}]\n\n"));
 
         let parent_model = link.brain.read().await.current_model();
         let chosen = match choose_model(def, self.models.as_ref(), parent_model) {
@@ -353,8 +388,11 @@ impl TaskTool {
             Err(error) => return ToolResult::error(error),
         };
 
-        // Cleared however the call ends, cancelled included.
-        let _reset = ReadCacheReset(link.read_cache.clone());
+        let note = note.unwrap_or_default();
+
+        // Invalidated however the call ends: before it returns, or when it
+        // is dropped (cancelled).
+        let reset = ReadCacheReset::new(link);
         let result = run_subagent(
             self,
             def,
@@ -362,40 +400,67 @@ impl TaskTool {
             link,
             first_message(&params),
             cancel_token.unwrap_or_default(),
+            reserved + note.len(),
         )
         .await;
-        match (note, result) {
-            (Some(note), ToolResult::Success { output, metadata }) => ToolResult::Success {
-                output: format!("{note}\n\n{output}"),
+        // Done before the result reaches the parent, so its next `read`
+        // cannot be served from before the subagent's edits.
+        reset.reset().await;
+        match result {
+            ToolResult::Success { output, metadata } => ToolResult::Success {
+                output: format!("{note}{output}"),
                 metadata,
             },
-            (_, result) => result,
+            result => result,
         }
     }
 
-    /// Put the catalog notices in front of the first result, when there is
-    /// no event channel to show them on (the agent is driven without one).
-    fn with_notices(&self, result: ToolResult, link: &ParentLink) -> ToolResult {
-        use std::sync::atomic::Ordering;
+    /// The catalog notices, at most `max_bytes` of them, to put in front of
+    /// the first result when there is no event channel to show them on (the
+    /// agent is driven without one). `None` once taken, or when there is an
+    /// event channel.
+    fn take_notices(&self, link: &ParentLink, max_bytes: usize) -> Option<String> {
         if link.public_event_tx.is_some()
             || self.catalog.notices().is_empty()
             || self.notices_reported.swap(true, Ordering::SeqCst)
         {
-            return result;
+            return None;
         }
-        let header = self.catalog.notices().join("\n");
-        match result {
-            ToolResult::Success { output, metadata } => ToolResult::Success {
-                output: format!("{header}\n\n{output}"),
-                metadata,
-            },
-            ToolResult::Error { error, metadata } => ToolResult::Error {
-                error: format!("{header}\n\n{error}"),
-                metadata,
-            },
-            other => other,
-        }
+        Some(cap_lines(self.catalog.notices(), max_bytes))
     }
+}
+
+/// The lines joined, keeping whole lines while they fit in `max_bytes`
+/// together with a closing "[N more notices not shown]" line.
+pub(crate) fn cap_lines(lines: &[String], max_bytes: usize) -> String {
+    let all = lines.join("\n");
+    if all.len() <= max_bytes {
+        return all;
+    }
+    let mut out = String::new();
+    for (shown, line) in lines.iter().enumerate() {
+        let more = format!("[{} more notices not shown]", lines.len() - shown);
+        let sep = if out.is_empty() { 0 } else { 1 };
+        // Room for this line and for the marker after it, unless it is the
+        // last line.
+        let after = if shown + 1 < lines.len() {
+            1 + format!("[{} more notices not shown]", lines.len() - shown - 1).len()
+        } else {
+            0
+        };
+        if out.len() + sep + line.len() + after > max_bytes {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&more);
+            return out;
+        }
+        if sep == 1 {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// The subagent's first (and only) user message.
@@ -491,16 +556,49 @@ fn runtime_tool_name(name: &str) -> &str {
 
 type ReadCache = Arc<RwLock<Vec<(String, String)>>>;
 
-/// Clears the parent's `read` cache when dropped: once a subagent ran, a
-/// cached read may hold contents from before its edits.
-struct ReadCacheReset(ReadCache);
+/// Invalidates the parent's `read` cache: once a subagent ran, a cached
+/// read may hold contents from before its edits. [`Self::reset`] does it
+/// before the call returns; if the call is dropped first (cancelled), the
+/// drop does it as well as it can.
+struct ReadCacheReset {
+    cache: ReadCache,
+    generation: Arc<AtomicU64>,
+    done: bool,
+}
+
+impl ReadCacheReset {
+    fn new(link: &ParentLink) -> Self {
+        Self {
+            cache: link.read_cache.clone(),
+            generation: link.read_generation.clone(),
+            done: false,
+        }
+    }
+
+    /// Clear the cache and bump its generation under the write lock, so
+    /// that a parent `read` that overlapped the subagent cannot store its
+    /// (possibly pre-edit) result afterwards.
+    async fn reset(mut self) {
+        let mut cache = self.cache.write().await;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        cache.clear();
+        self.done = true;
+    }
+}
 
 impl Drop for ReadCacheReset {
     fn drop(&mut self) {
-        if let Ok(mut cache) = self.0.try_write() {
+        if self.done {
+            return;
+        }
+        // No await here: bump the generation now, so no overlapping read
+        // stores its result, and clear the cache now or as soon as the lock
+        // is free.
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut cache) = self.cache.try_write() {
             cache.clear();
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let cache = self.0.clone();
+            let cache = self.cache.clone();
             handle.spawn(async move { cache.write().await.clear() });
         }
     }
@@ -537,6 +635,7 @@ async fn run_subagent(
     link: &ParentLink,
     goal: String,
     cancel: CancellationToken,
+    reserved: usize,
 ) -> ToolResult {
     let label = chosen.label();
 
@@ -591,6 +690,13 @@ async fn run_subagent(
             .unwrap_or_else(|p| p.into_inner()) = Some(tx);
     }
     let child_internal = child.tool_ctx.internal_tx.clone();
+    #[cfg(test)]
+    {
+        *_tool
+            .last_child_internal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(child_internal.clone());
+    }
     let mut parent_internal = link.internal_tx.subscribe();
     let mut guard = ChildGuard {
         controller: Some(controller.clone()),
@@ -600,52 +706,35 @@ async fn run_subagent(
     let run = tokio::spawn(async move { child.run().await });
     tokio::pin!(run);
 
-    let mut forwarded: HashSet<String> = HashSet::new();
+    let mut gate = PromptGate::new(forward_prompts);
     let mut model_error: Option<String> = None;
     let mut denied = false;
     let mut released = false;
     let mut cancelled = false;
-    let mut lagged = false;
     let mut events_open = true;
     // When to abort the subagent's task if it has not ended after a lag.
     let mut abort_at: Option<tokio::time::Instant> = None;
 
     let outcome = loop {
+        // Events first: a lag must be seen before any answer is passed on.
         tokio::select! {
+            biased;
             joined = &mut run => break joined,
             event = events.recv(), if events_open => match event {
                 Ok(event) => handle_event(
                     event,
                     def,
                     link,
-                    forward_prompts && !lagged,
+                    &mut gate,
                     &child_internal,
-                    &mut forwarded,
                     &mut model_error,
                     &mut denied,
                     &mut released,
                     &controller,
                 ).await,
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
-                    // Events were dropped, possibly a permission prompt. The
-                    // subagent would then wait for an answer nobody was
-                    // shown: stop it now instead. Prompts already shown are
-                    // denied, so a later approval cannot run a tool after
-                    // events were missed, and no prompt is forwarded again.
                     tracing::warn!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), missed, "subagent events missed; stopping it");
-                    if !lagged {
-                        lagged = true;
-                        for request_id in forwarded.drain() {
-                            let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
-                                request_id,
-                                response: PermissionResponse::Forbidden,
-                            });
-                        }
-                        abort_at = Some(match controller.terminate().await {
-                            Ok(()) => tokio::time::Instant::now() + LAG_STOP_GRACE,
-                            Err(_) => tokio::time::Instant::now(),
-                        });
-                    }
+                    stop_after_lag(&mut gate, &child_internal, &controller, &mut abort_at).await;
                 }
                 Err(broadcast::error::RecvError::Closed) => events_open = false,
             },
@@ -654,9 +743,32 @@ async fn run_subagent(
                 abort_at = None;
                 run.abort();
             },
-            answer = parent_internal.recv(), if forward_prompts && !lagged => {
+            answer = parent_internal.recv(), if gate.takes_answers() => {
                 if let Ok(InternalAgentEvent::PermissionResponseReceived { request_id, response }) = answer {
-                    if forwarded.remove(&request_id) {
+                    // Read every event the subagent has sent so far before
+                    // passing an answer on: if some were missed, the answer
+                    // must not reach it.
+                    loop {
+                        match events.try_recv() {
+                            Ok(event) => handle_event(
+                                event,
+                                def,
+                                link,
+                                &mut gate,
+                                &child_internal,
+                                &mut model_error,
+                                &mut denied,
+                                &mut released,
+                                &controller,
+                            ).await,
+                            Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                                tracing::warn!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), missed, "subagent events missed; stopping it");
+                                stop_after_lag(&mut gate, &child_internal, &controller, &mut abort_at).await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if gate.answer(&request_id) {
                         let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
                             request_id,
                             response,
@@ -673,6 +785,7 @@ async fn run_subagent(
     guard.disarm();
 
     // Events emitted right before the end (a model error, for one).
+    let mut lagged = gate.lagged();
     drain_trailing_events(&mut events, &mut model_error, &mut denied, &mut lagged);
 
     tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), cancelled, failed = model_error.is_some(), "subagent finished");
@@ -721,24 +834,129 @@ async fn run_subagent(
         "model_source".to_string(),
         serde_json::json!(chosen.source.to_string()),
     );
+    // The whole result (what goes in front of it included) must fit the
+    // parent's tool-output limit: the report gets what is left.
+    let header = format!(
+        "[subagent {} · {} ({})]\n\n",
+        def.name, label, chosen.source
+    );
+    let room = output_limit_bytes(&link.compaction_config)
+        .saturating_sub(reserved)
+        .saturating_sub(header.len());
     ToolResult::success_with_metadata(
-        format!(
-            "[subagent {} · {} ({})]\n\n{}",
-            def.name,
-            label,
-            chosen.source,
-            truncate_report_within(
-                &report,
-                MAX_REPORT_CHARS,
-                report_limit_bytes(&link.compaction_config)
-            )
-        ),
+        format!("{header}{}", fit_report(&report, MAX_REPORT_CHARS, room)),
         metadata,
     )
 }
 
+/// `report` whole if it fits `max_chars` characters and `room` bytes,
+/// otherwise cut so that the cut text and its truncation note together fit.
+pub(crate) fn fit_report(report: &str, max_chars: usize, room: usize) -> String {
+    let total = report.chars().count();
+    if total <= max_chars && report.len() <= room {
+        return report.to_string();
+    }
+    // Longest the note can be: it never shows more than `total`.
+    let marker = truncation_note(total, total).len();
+    truncate_report_within(report, max_chars, room.saturating_sub(marker))
+}
+
+fn truncation_note(kept: usize, total: usize) -> String {
+    format!("\n\n[report truncated: {kept} of {total} characters shown]")
+}
+
 /// How long a subagent gets to stop after a lag before its task is aborted.
 const LAG_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Events were dropped, possibly a permission prompt. The subagent would
+/// then wait for an answer nobody was shown: stop it now instead. Prompts
+/// already shown are denied, so a later approval cannot run a tool after
+/// events were missed, and no prompt or answer is passed on again.
+async fn stop_after_lag(
+    gate: &mut PromptGate,
+    child_internal: &broadcast::Sender<InternalAgentEvent>,
+    controller: &AgentController,
+    abort_at: &mut Option<tokio::time::Instant>,
+) {
+    let Some(pending) = gate.lag() else {
+        return;
+    };
+    for request_id in pending {
+        let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
+            request_id,
+            response: PermissionResponse::Forbidden,
+        });
+    }
+    *abort_at = Some(match controller.terminate().await {
+        Ok(()) => tokio::time::Instant::now() + LAG_STOP_GRACE,
+        Err(_) => tokio::time::Instant::now(),
+    });
+}
+
+/// Which of a subagent's permission prompts go to the parent's user, and
+/// which answers come back. Fails closed: once events were missed, no
+/// prompt is forwarded and no answer is passed on, ever.
+#[derive(Debug)]
+pub(crate) struct PromptGate {
+    forward: bool,
+    lagged: bool,
+    forwarded: HashSet<String>,
+}
+
+impl PromptGate {
+    /// `forward`: whether prompts go to the parent at all.
+    pub(crate) fn new(forward: bool) -> Self {
+        Self {
+            forward,
+            lagged: false,
+            forwarded: HashSet::new(),
+        }
+    }
+
+    /// Whether a prompt may be shown to the parent's user now.
+    pub(crate) fn may_forward(&self) -> bool {
+        self.forward && !self.lagged
+    }
+
+    /// Record a prompt shown to the parent's user.
+    pub(crate) fn forwarded(&mut self, request_id: &str) {
+        if self.may_forward() {
+            self.forwarded.insert(request_id.to_string());
+        }
+    }
+
+    /// Forget a prompt that could not be shown after all.
+    pub(crate) fn withdraw(&mut self, request_id: &str) {
+        self.forwarded.remove(request_id);
+    }
+
+    /// Whether answers from the parent are still read.
+    pub(crate) fn takes_answers(&self) -> bool {
+        self.may_forward()
+    }
+
+    /// Whether the answer to `request_id` goes to the subagent: only for a
+    /// prompt that was shown, once, and never after a lag.
+    pub(crate) fn answer(&mut self, request_id: &str) -> bool {
+        !self.lagged && self.forwarded.remove(request_id)
+    }
+
+    /// Events were missed. The first time, the prompts still waiting for an
+    /// answer (to be denied); `None` after that.
+    pub(crate) fn lag(&mut self) -> Option<Vec<String>> {
+        if self.lagged {
+            return None;
+        }
+        self.lagged = true;
+        let mut pending: Vec<String> = self.forwarded.drain().collect();
+        pending.sort();
+        Some(pending)
+    }
+
+    pub(crate) fn lagged(&self) -> bool {
+        self.lagged
+    }
+}
 
 /// Read what is left on the subagent's event channel once it ended. A lag
 /// here also means events were missed (a trailing model error or denial
@@ -772,9 +990,8 @@ async fn handle_event(
     event: AgentEvent,
     def: &SubagentDefinition,
     link: &ParentLink,
-    forward_prompts: bool,
+    gate: &mut PromptGate,
     child_internal: &broadcast::Sender<InternalAgentEvent>,
-    forwarded: &mut HashSet<String>,
     model_error: &mut Option<String>,
     denied: &mut bool,
     released: &mut bool,
@@ -803,10 +1020,10 @@ async fn handle_event(
         AgentEvent::PermissionRequired {
             request_id,
             mut request,
-        } if forward_prompts => {
+        } if gate.may_forward() => {
             let shown = link.public_event_tx.as_ref().is_some_and(|tx| {
                 request.operation = format!("subagent '{}': {}", def.name, request.operation);
-                forwarded.insert(request_id.clone());
+                gate.forwarded(&request_id);
                 tx.send(AgentEvent::PermissionRequired {
                     request_id: request_id.clone(),
                     request,
@@ -816,7 +1033,7 @@ async fn handle_event(
             if !shown {
                 // Nobody can see the prompt (no receiver left): deny it now
                 // instead of leaving the subagent waiting for an answer.
-                forwarded.remove(&request_id);
+                gate.withdraw(&request_id);
                 let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
                     request_id,
                     response: PermissionResponse::Forbidden,
@@ -881,8 +1098,5 @@ pub(crate) fn truncate_report_within(report: &str, max_chars: usize, max_bytes: 
         end = index + c.len_utf8();
         kept += 1;
     }
-    format!(
-        "{}\n\n[report truncated: {kept} of {total} characters shown]",
-        &report[..end]
-    )
+    format!("{}{}", &report[..end], truncation_note(kept, total))
 }

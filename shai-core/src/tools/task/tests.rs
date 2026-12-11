@@ -572,23 +572,31 @@ async fn long_reports_are_truncated() {
         ClaimManager::new(),
     );
     let out = output(&parent.spawn(serde_json::json!({"task": "t"})).await);
-    // The effective limit: the parent's compaction limit, less the frame.
-    let limit =
-        task::report_limit_bytes(&parent.agent.tool_ctx.compaction_config).min(MAX_REPORT_CHARS);
-    assert!(out.ends_with(&format!(
-        "[report truncated: {limit} of {} characters shown]",
-        MAX_REPORT_CHARS + 500
-    )));
+    // The whole result fits the parent's tool-output limit, and uses it.
+    let limit = task::output_limit_bytes(&parent.agent.tool_ctx.compaction_config);
+    assert!(out.len() <= limit, "{} > {limit}", out.len());
+    assert!(
+        out.len() > limit - 64,
+        "{} bytes of {limit} used",
+        out.len()
+    );
     let (_header, rest) = out.split_once("\n\n").unwrap();
-    let (report, _marker) = rest.split_once("\n\n[report truncated").unwrap();
-    assert_eq!(report.chars().count(), limit);
+    let (report, marker) = rest.split_once("\n\n[report truncated: ").unwrap();
+    let kept: usize = marker.split(' ').next().unwrap().parse().unwrap();
+    assert_eq!(
+        marker,
+        format!("{kept} of {} characters shown]", MAX_REPORT_CHARS + 500)
+    );
+    assert_eq!(report.chars().count(), kept);
+    assert!(kept < MAX_REPORT_CHARS);
 }
 
 #[test]
 fn truncation_respects_a_byte_limit_on_a_char_boundary() {
     // 'é' is two bytes: 5 bytes hold two of them, not two and a half.
-    assert!(
-        task::truncate_report_within("ééé", 10, 5).starts_with("éé\n\n[report truncated: 2 of 3")
+    assert_eq!(
+        task::truncate_report_within("ééé", 10, 5),
+        "éé\n\n[report truncated: 2 of 3 characters shown]"
     );
     assert_eq!(task::truncate_report_within("ééé", 10, 6), "ééé");
 }
@@ -1169,7 +1177,12 @@ async fn narration_next_to_a_denied_call_is_not_a_report() {
     let result = parent
         .spawn(serde_json::json!({"agent": "writer", "task": "write"}))
         .await;
-    answerer.await.unwrap();
+    // The prompt must have been raised; do not wait forever if it was not.
+    let answered = tokio::time::timeout(Duration::from_secs(5), answerer).await;
+    assert!(
+        matches!(answered, Ok(Ok(()))),
+        "the subagent's prompt never reached the parent; result: {result:?}"
+    );
     assert!(!target.exists());
     assert_eq!(
         error(&result),
@@ -1383,9 +1396,14 @@ async fn a_prompt_nobody_can_see_is_denied_at_once() {
     // The event channel exists, but its only receiver is gone.
     drop(parent.agent.watch());
     assert!(parent.agent.tool_ctx.public_event_tx.is_some());
-    let result = parent
-        .spawn(serde_json::json!({"agent": "writer", "task": "write"}))
-        .await;
+    // A regression would leave the subagent waiting for an answer: fail
+    // fast instead of stalling the suite.
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        parent.spawn(serde_json::json!({"agent": "writer", "task": "write"})),
+    )
+    .await
+    .expect("the subagent waited for an answer to a prompt nobody saw");
     assert_eq!(
         error(&result),
         "subagent 'writer' stopped: a tool call it needed was denied"
@@ -1425,6 +1443,14 @@ async fn an_approval_after_missed_events_does_not_run_the_tool() {
             }
         } => id,
     };
+    // What the subagent is told from now on.
+    let mut answers = tool
+        .last_child_internal
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .subscribe();
     // Flood the subagent's channel so the follower misses events.
     {
         let guard = tool.last_child_events.lock().unwrap();
@@ -1439,7 +1465,7 @@ async fn an_approval_after_missed_events_does_not_run_the_tool() {
         _ = tokio::time::sleep(Duration::from_millis(100)) => None,
     };
     let _ = internal.send(InternalAgentEvent::PermissionResponseReceived {
-        request_id,
+        request_id: request_id.clone(),
         response: PermissionResponse::Allow,
     });
     let result = match early {
@@ -1454,6 +1480,31 @@ async fn an_approval_after_missed_events_does_not_run_the_tool() {
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!target.exists(), "an approval after the lag ran the tool");
+    // The pending prompt was denied, and the approval never passed on.
+    assert_eq!(
+        answers_for(&mut answers, &request_id),
+        vec![PermissionResponse::Forbidden]
+    );
+}
+
+/// The answers the subagent was given for `request_id`, in order.
+fn answers_for(
+    rx: &mut tokio::sync::broadcast::Receiver<InternalAgentEvent>,
+    request_id: &str,
+) -> Vec<PermissionResponse> {
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let InternalAgentEvent::PermissionResponseReceived {
+            request_id: id,
+            response,
+        } = event
+        {
+            if id == request_id {
+                out.push(response);
+            }
+        }
+    }
+    out
 }
 
 #[test]
@@ -1473,4 +1524,307 @@ fn a_lag_after_the_end_counts_as_missed_events() {
     let mut lagged = false;
     task::drain_trailing_events(&mut rx, &mut model_error, &mut denied, &mut lagged);
     assert!(!lagged);
+}
+
+// ---- review follow-ups, round 5 ----
+
+#[tokio::test]
+async fn the_read_cache_is_cleared_before_the_result_returns() {
+    let script = Script::new(vec![text("done")]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let cache = parent.agent.tool_ctx.tool_cache.read_cache.clone();
+    let generation = parent.agent.tool_ctx.tool_cache.read_generation.clone();
+    cache
+        .write()
+        .await
+        .push(("a.txt:0:0:false".to_string(), "alpha".to_string()));
+    let before = generation.load(std::sync::atomic::Ordering::SeqCst);
+    // A reader holds the cache while the subagent ends, so it cannot be
+    // cleared at once: the result must wait for the clear, not leave it to
+    // a task that runs later.
+    let held = cache.clone().read_owned().await;
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(held);
+    });
+    let out = output(&parent.spawn(serde_json::json!({"task": "t"})).await);
+    assert!(out.ends_with("done"), "{out}");
+    // No yield between the result and these checks.
+    assert!(cache.try_read().unwrap().is_empty());
+    // A parent read that overlapped the subagent cannot store its result.
+    assert_ne!(generation.load(std::sync::atomic::Ordering::SeqCst), before);
+    release.await.unwrap();
+}
+
+#[test]
+fn the_prompt_gate_fails_closed_after_a_lag() {
+    let mut gate = task::PromptGate::new(true);
+    assert!(gate.may_forward() && gate.takes_answers());
+    gate.forwarded("a");
+    gate.forwarded("b");
+    gate.forwarded("c");
+    // An answer goes through once, for a prompt that was shown.
+    assert!(gate.answer("a"));
+    assert!(!gate.answer("a"));
+    assert!(!gate.answer("never-shown"));
+    gate.withdraw("c");
+    // The first lag hands back the prompts still waiting, to deny them.
+    assert_eq!(gate.lag(), Some(vec!["b".to_string()]));
+    assert!(gate.lagged());
+    assert_eq!(gate.lag(), None);
+    // From then on nothing is forwarded and no answer passes.
+    assert!(!gate.may_forward());
+    assert!(!gate.takes_answers());
+    assert!(!gate.answer("b"));
+    gate.forwarded("d");
+    assert!(!gate.answer("d"));
+    assert_eq!(gate.lag(), None);
+
+    // A gate that does not forward takes no prompt and no answer.
+    let mut off = task::PromptGate::new(false);
+    assert!(!off.may_forward() && !off.takes_answers());
+    off.forwarded("x");
+    assert!(!off.answer("x"));
+    assert_eq!(off.lag(), Some(vec![]));
+}
+
+#[tokio::test]
+async fn an_approval_queued_with_a_lag_is_never_delivered() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let script = Script::new(vec![write_call(&target), text("done")]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("writer", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::new(),
+    );
+    let mut events = parent.agent.watch();
+    let internal = parent.agent.tool_ctx.internal_tx.clone();
+    parent.agent.attach_task_tools();
+    let params: TaskParams =
+        serde_json::from_value(serde_json::json!({"agent": "writer", "task": "write"})).unwrap();
+    let tool = parent.task_tool();
+    let call = tool.execute(params, None);
+    tokio::pin!(call);
+    let request_id = tokio::select! {
+        _ = &mut call => panic!("finished before the prompt"),
+        id = async {
+            loop {
+                if let Ok(AgentEvent::PermissionRequired { request_id, .. }) = events.recv().await {
+                    break request_id;
+                }
+            }
+        } => id,
+    };
+    let mut answers = tool
+        .last_child_internal
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .subscribe();
+    // Without letting the follower run: the subagent's events overflow and
+    // an approval is queued. Both are ready when the follower next runs.
+    {
+        let guard = tool.last_child_events.lock().unwrap();
+        let tx = guard.as_ref().unwrap();
+        for _ in 0..1100 {
+            let _ = tx.send(AgentEvent::ThinkingStart);
+        }
+    }
+    internal
+        .send(InternalAgentEvent::PermissionResponseReceived {
+            request_id: request_id.clone(),
+            response: PermissionResponse::Allow,
+        })
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut call)
+        .await
+        .expect("the subagent hung after its events were missed");
+    assert_eq!(
+        error(&result),
+        "subagent 'writer' was stopped: some of its events were missed, possibly a permission prompt"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!target.exists(), "the queued approval ran the tool");
+    assert_eq!(
+        answers_for(&mut answers, &request_id),
+        vec![PermissionResponse::Forbidden]
+    );
+}
+
+#[tokio::test]
+async fn missed_events_before_the_first_prompt_mean_it_is_never_shown() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let go = Arc::new(tokio::sync::Notify::new());
+    let script = Script::with_replies(vec![
+        Reply::After(go.clone(), Box::new(write_call(&target))),
+        Reply::from(text("done")),
+    ]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("writer", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::new(),
+    );
+    let mut events = parent.agent.watch();
+    parent.agent.attach_task_tools();
+    let params: TaskParams =
+        serde_json::from_value(serde_json::json!({"agent": "writer", "task": "write"})).unwrap();
+    let tool = parent.task_tool();
+    let call = tool.execute(params, None);
+    tokio::pin!(call);
+    // The subagent is waiting for its model; the follower is listening.
+    tokio::select! {
+        _ = &mut call => panic!("finished before the flood"),
+        _ = wait_for(|| {
+            tool.last_child_events
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|tx| tx.receiver_count() > 0)
+                && script.served().len() == 1
+        }) => {}
+    }
+    {
+        let guard = tool.last_child_events.lock().unwrap();
+        let tx = guard.as_ref().unwrap();
+        for _ in 0..1100 {
+            let _ = tx.send(AgentEvent::ThinkingStart);
+        }
+    }
+    // Only now does the model ask to write.
+    go.notify_one();
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut call)
+        .await
+        .expect("the subagent hung after its events were missed");
+    assert_eq!(
+        error(&result),
+        "subagent 'writer' was stopped: some of its events were missed, possibly a permission prompt"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!target.exists());
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, AgentEvent::PermissionRequired { .. }),
+            "a prompt was shown after events were missed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_short_report_is_whole_under_a_small_output_limit() {
+    let report = "r".repeat(30);
+    let script = Script::new(vec![text(&report)]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    parent.agent.tool_ctx.compaction_config.max_output_chars = 512;
+    let out = output(&parent.spawn(serde_json::json!({"task": "t"})).await);
+    assert!(out.ends_with(&format!("\n\n{report}")), "{out}");
+    assert!(!out.contains("[report truncated"), "{out}");
+    assert!(out.len() <= 512);
+
+    // A long one is cut to fit, note included.
+    let script = Script::new(vec![text(&"z".repeat(2_000))]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["read"],
+        ClaimManager::new(),
+    );
+    parent.agent.tool_ctx.compaction_config.max_output_chars = 512;
+    let out = output(&parent.spawn(serde_json::json!({"task": "t"})).await);
+    assert!(out.len() <= 512, "{}", out.len());
+    assert!(out.ends_with(" of 2000 characters shown]"), "{out}");
+}
+
+#[tokio::test]
+async fn notices_and_report_together_fit_the_output_limit() {
+    // Many project agents: their notices alone exceed the limit.
+    let tmp = tempfile::TempDir::new().unwrap();
+    for i in 0..80 {
+        std::fs::write(
+            tmp.path().join(format!("helper{i:02}.md")),
+            format!("---\nname: helper{i:02}\ndescription: h\nmodel: other/x\n---\nBody\n"),
+        )
+        .unwrap();
+    }
+    let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, &subagent_tool_names());
+    assert!(catalog.notices().join("\n").len() > 8_000);
+    let script = Script::new(vec![text(&"y".repeat(9_000))]);
+    let mut parent = Parent::new(&script, vec![], no_models(), &["read"], ClaimManager::new());
+    let tools = &mut parent.agent.tool_ctx.available_tools;
+    let position = tools
+        .iter()
+        .position(|t| t.as_any().downcast_ref::<TaskTool>().is_some())
+        .unwrap();
+    tools[position] = Arc::new(TaskTool::with_catalog(catalog, Arc::new(no_models())));
+    assert!(parent.agent.tool_ctx.public_event_tx.is_none());
+    let result = parent
+        .spawn(serde_json::json!({"agent": "helper00", "task": "t"}))
+        .await;
+    let out = output(&result);
+    let config = &parent.agent.tool_ctx.compaction_config;
+    let limit = task::output_limit_bytes(config);
+    assert!(out.len() <= limit, "{} > {limit}", out.len());
+    assert!(
+        out.starts_with("subagents: project agent 'helper00' loaded"),
+        "{out}"
+    );
+    assert!(
+        out.contains(" more notices not shown]\n\n[subagent helper00"),
+        "{out}"
+    );
+    assert!(out.ends_with(" of 9000 characters shown]"), "{out}");
+    // The parent stores it as is: nothing is dropped by its compaction.
+    let stored =
+        crate::runners::compacter::compact_tool_result("task", result.metadata(), &out, config);
+    assert_eq!(stored, out);
+}
+
+#[test]
+fn notice_lines_are_capped_on_whole_lines() {
+    let lines: Vec<String> = (0..5).map(|i| format!("notice line {i}")).collect();
+    assert_eq!(task::cap_lines(&lines, 69), lines.join("\n"));
+    let capped = task::cap_lines(&lines, 60);
+    assert!(capped.len() <= 60, "{capped}");
+    assert_eq!(
+        capped,
+        "notice line 0\nnotice line 1\n[3 more notices not shown]"
+    );
+}
+
+#[test]
+fn a_fitted_report_never_exceeds_its_room() {
+    for room in [0, 10, 60, 61, 100, 500] {
+        for len in [0, 5, 59, 60, 61, 200, 1_000] {
+            let report = "é".repeat(len);
+            let fitted = task::fit_report(&report, MAX_REPORT_CHARS, room);
+            if report.len() <= room {
+                assert_eq!(fitted, report);
+            } else if room >= 60 {
+                assert!(
+                    fitted.len() <= room,
+                    "room {room}, len {len}: {}",
+                    fitted.len()
+                );
+            }
+        }
+    }
 }
