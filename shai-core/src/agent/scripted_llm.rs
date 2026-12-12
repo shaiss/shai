@@ -51,6 +51,8 @@ pub(crate) enum Reply {
     Hold,
     /// Like [`Reply::Hold`], and sets the flag when the request is dropped.
     HoldUntilDropped(Arc<std::sync::atomic::AtomicBool>),
+    /// The message, once the test signals the [`tokio::sync::Notify`].
+    After(Arc<tokio::sync::Notify>, Box<ChatMessage>),
 }
 
 impl From<ChatMessage> for Reply {
@@ -156,6 +158,10 @@ impl LlmProvider for ScriptedProvider {
             Some(Reply::HoldUntilDropped(dropped)) => {
                 let _signal = DropSignal(dropped);
                 std::future::pending().await
+            }
+            Some(Reply::After(go, message)) => {
+                go.notified().await;
+                *message
             }
             None => text("(script exhausted)"),
         };

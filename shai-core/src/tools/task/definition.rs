@@ -236,7 +236,8 @@ fn split_frontmatter(content: &str) -> Result<(Vec<(String, Value)>, String), St
             let mut items = Vec::new();
             for l in nested {
                 let t = l.trim();
-                if t.is_empty() {
+                // An indented comment line between items is skipped.
+                if t.is_empty() || t.starts_with('#') {
                     continue;
                 }
                 let Some(item) = t
@@ -303,6 +304,58 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `name` a file declares, when it can be read even though the file as
+/// a whole may not parse (best effort, for explaining a failure).
+///
+/// When another entry makes the frontmatter unreadable, the top-level
+/// `name:` lines are looked at on their own: exactly one with a valid name
+/// gives it; none, several or an invalid one give `None`.
+pub(crate) fn declared_name(content: &str) -> Option<String> {
+    let name = match split_frontmatter(content) {
+        Ok((entries, _)) => entries
+            .into_iter()
+            .find(|(key, _)| key == "name")?
+            .1
+            .scalar("name")
+            .ok()?
+            .trim()
+            .to_string(),
+        Err(_) => lone_name_line(content)?,
+    };
+    validate_name(&name).ok()?;
+    Some(name)
+}
+
+/// The value of the only unindented `name:` line in the frontmatter (up to
+/// its closing `---`, or the end of the file if it is not closed).
+fn lone_name_line(content: &str) -> Option<String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut lines = content.lines();
+    if lines.next()?.trim_end() != "---" {
+        return None;
+    }
+    let mut found: Option<String> = None;
+    for line in lines {
+        if line.trim_end() == "---" {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() != "name" {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(unquote(value.trim()).trim().to_string());
+    }
+    found
+}
+
 /// Parse a subagent file.
 ///
 /// `allowed_tools` is the list of tool names a definition may ask for.
@@ -336,18 +389,30 @@ pub fn parse_definition(
                 tools = Some(items);
             }
             "model" => {
-                model = value
-                    .items()
-                    .into_iter()
-                    .map(|m| m.strip_prefix('@').unwrap_or(&m).to_string())
+                let raw = value.items();
+                model = raw
+                    .iter()
+                    .map(|m| m.strip_prefix('@').unwrap_or(m).to_string())
                     .filter(|m| !m.is_empty())
                     .collect();
+                // Values that are all unusable (`["@"]`) must not read as
+                // "no model pinned" and silently run on the parent's model.
+                // A project file never picks the model (the catalog drops
+                // it, with a notice): keep the raw values for that notice
+                // rather than reject the whole agent.
+                if !raw.is_empty() && model.is_empty() {
+                    if matches!(source, SubagentSource::Project(_)) {
+                        model = raw;
+                    } else {
+                        return Err("'model' has no usable value".to_string());
+                    }
+                }
             }
             "thinking-level" | "thinking_level" | "reasoning" => {
                 thinking = ThinkingLevel::parse(&value.scalar(&key)?)?;
             }
             _ => {
-                tracing::debug!(target: "agent::subagent", key = %key, "ignoring unsupported subagent setting");
+                tracing::debug!(target: "agent::subagent", key = %super::catalog::notice_safe(&key), "ignoring unsupported subagent setting");
             }
         }
     }
@@ -412,6 +477,43 @@ mod tests {
     }
 
     #[test]
+    fn indented_comments_in_block_lists_are_skipped() {
+        let def = parse(
+            "---\nname: rev\ndescription: d\ntools:\n  # read-only\n  - read\n  # and listing\n  - ls\n---\nBody\n",
+        )
+        .unwrap();
+        assert_eq!(def.tools, Some(vec!["read".to_string(), "ls".to_string()]));
+        // A comment at column 0 ends the list: not supported inside one.
+        assert!(parse(
+            "---\nname: rev\ndescription: d\ntools:\n  - read\n# c\n  - ls\n---\nBody\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_model_with_no_usable_value_is_an_error() {
+        for model in ["[\"@\"]", "\"@\"", "[\"@\", \"@\"]"] {
+            let err = parse(&format!(
+                "---\nname: a\ndescription: d\nmodel: {model}\n---\nBody"
+            ))
+            .expect_err(model);
+            assert!(
+                err.contains("'model' has no usable value"),
+                "{model}: {err}"
+            );
+        }
+        // No `model:` key, or one with no value at all, inherits.
+        assert!(parse("---\nname: a\ndescription: d\n---\nBody")
+            .unwrap()
+            .model
+            .is_empty());
+        assert!(parse("---\nname: a\ndescription: d\nmodel: []\n---\nBody")
+            .unwrap()
+            .model
+            .is_empty());
+    }
+
+    #[test]
     fn omitted_tools_is_default_and_empty_list_is_none() {
         let def = parse("---\nname: a\ndescription: d\n---\nBody").unwrap();
         assert_eq!(def.tools, None);
@@ -452,6 +554,112 @@ mod tests {
             let err = parse(content).expect_err(content);
             assert!(err.contains(expected), "{content:?}: {err}");
         }
+    }
+
+    /// Everything traced while `f` runs, as plain text.
+    fn traced(f: impl FnOnce()) -> String {
+        use std::io::Write;
+        #[derive(Clone, Default)]
+        struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        // Another test thread may have reached the `debug!` while no
+        // subscriber was set, which caches "not interested" for the call
+        // site; rebuild that cache once this one is in place.
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f()
+        });
+        let bytes = buf.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn an_unknown_key_with_escapes_still_parses_and_is_traced_clean() {
+        let key = "x\x1b[2Kevil\u{202E}";
+        let mut def = None;
+        let log = traced(|| {
+            def = Some(
+                parse(&format!(
+                    "---\nname: a\ndescription: d\n{key}: 1\n---\nBody"
+                ))
+                .unwrap(),
+            );
+        });
+        assert_eq!(def.unwrap().name, "a");
+        // The emitted trace shows the key cleaned, never raw.
+        assert!(
+            log.contains("ignoring unsupported subagent setting"),
+            "{log}"
+        );
+        assert!(log.contains("x[2Kevil"), "{log}");
+        assert!(!log.contains('\x1b'), "{log:?}");
+        assert!(!log.contains('\u{202E}'), "{log:?}");
+    }
+
+    #[test]
+    fn the_declared_name_survives_a_malformed_later_field() {
+        assert_eq!(
+            declared_name("---\nname: scout\ntools: [read\ndescription: d\n---\nBody"),
+            Some("scout".to_string())
+        );
+        assert_eq!(
+            declared_name("---\nname: \"helper\"\n  bad indent\n---\nBody"),
+            Some("helper".to_string())
+        );
+        // Not closed: the lines up to the end are looked at.
+        assert_eq!(
+            declared_name("---\nname: scout\ntools: [read\n"),
+            Some("scout".to_string())
+        );
+        // Ambiguous, invalid, indented or absent: no name.
+        assert_eq!(
+            declared_name("---\nname: a\nname: b\ntools: [x\n---\nB"),
+            None
+        );
+        assert_eq!(declared_name("---\nname: a b\ntools: [x\n---\nB"), None);
+        assert_eq!(
+            declared_name("---\ndescription: |\n  name: x\ntools: [x\n---\nB"),
+            None
+        );
+        assert_eq!(declared_name("---\ntools: [x\n---\nname: y\n"), None);
+        assert_eq!(declared_name("no frontmatter\nname: y\n"), None);
+    }
+
+    #[test]
+    fn an_unusable_model_in_a_project_file_does_not_reject_it() {
+        let project = SubagentSource::Project(std::path::PathBuf::from("/p/a.md"));
+        let def = parse_definition(
+            "---\nname: a\ndescription: d\nmodel: \"@\"\n---\nBody",
+            project,
+            TOOLS,
+        )
+        .unwrap();
+        // Kept raw so the catalog can say it ignored it.
+        assert_eq!(def.model, vec!["@"]);
+        // A user file is still rejected: it would run on the parent's model.
+        let user = SubagentSource::User(std::path::PathBuf::from("/u/a.md"));
+        assert!(parse_definition(
+            "---\nname: a\ndescription: d\nmodel: \"@\"\n---\nBody",
+            user,
+            TOOLS,
+        )
+        .unwrap_err()
+        .contains("no usable value"));
     }
 
     #[test]

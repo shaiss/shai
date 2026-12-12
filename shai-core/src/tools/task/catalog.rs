@@ -7,7 +7,7 @@
 //! user's `~/.config/shai/agents/` (or `$XDG_CONFIG_HOME/shai/agents/`), then
 //! the agents bundled with shai.
 
-use super::definition::{parse_definition, SubagentDefinition, SubagentSource};
+use super::definition::{declared_name, parse_definition, SubagentDefinition, SubagentSource};
 use std::path::{Path, PathBuf};
 
 /// Agents compiled into shai: (file name, content).
@@ -38,6 +38,11 @@ fn read_agent_file(path: &Path, root: Option<&Path>) -> Result<String, String> {
                     target.display()
                 ))
             }
+        }
+        // Opening a FIFO (or a device) would block discovery: only follow
+        // a link to a regular file.
+        if !std::fs::metadata(&target).is_ok_and(|m| m.is_file()) {
+            return Err("symlink to something that is not a regular file; not read".to_string());
         }
     } else if !link.is_file() {
         return Err("not a regular file".to_string());
@@ -74,48 +79,11 @@ fn read_agent_file(path: &Path, root: Option<&Path>) -> Result<String, String> {
 /// characters.
 const MAX_NOTICE_VALUE_CHARS: usize = 80;
 
-/// Unicode format characters (general category Cf): invisible characters
-/// such as bidirectional overrides (U+202E), zero-width spaces and joiners
-/// (U+200B to U+200D) and the byte order mark (U+FEFF). Shown in a terminal
-/// they can make text read differently from what it is.
-fn is_format_char(c: char) -> bool {
-    matches!(
-        c as u32,
-        0x00AD
-            | 0x0600..=0x0605
-            | 0x061C
-            | 0x06DD
-            | 0x070F
-            | 0x0890..=0x0891
-            | 0x08E2
-            | 0x180E
-            | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x2060..=0x2064
-            | 0x2066..=0x206F
-            | 0xFEFF
-            | 0xFFF9..=0xFFFB
-            | 0x110BD
-            | 0x110CD
-            | 0x13430..=0x1343F
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0001
-            | 0xE0020..=0xE007F
-    )
-}
-
-/// A character that must not reach a notice, a log line or the model's
-/// context from a file: a control character (Unicode Cc, including ESC, CR,
-/// LF and TAB), a format character (Cf), or the line and paragraph
-/// separators U+2028 and U+2029.
-pub(crate) fn is_unsafe_char(c: char) -> bool {
-    c.is_control() || is_format_char(c) || matches!(c, '\u{2028}' | '\u{2029}')
-}
-
 /// Make text that came from a file or a path safe to show: drop every
-/// character [`is_unsafe_char`] refuses, and cut it to
-/// [`MAX_NOTICE_VALUE_CHARS`] characters with an ellipsis.
+/// control character (Unicode Cc, including ESC, CR, LF and TAB), the line
+/// and paragraph separators, and the bidi and zero-width format characters
+/// (see [`is_spoofing_char`]), and cut it to [`MAX_NOTICE_VALUE_CHARS`]
+/// characters with an ellipsis.
 pub(crate) fn notice_safe(text: &str) -> String {
     notice_safe_bounded(text, MAX_NOTICE_VALUE_CHARS)
 }
@@ -123,7 +91,10 @@ pub(crate) fn notice_safe(text: &str) -> String {
 /// [`notice_safe`] with its own length limit, for a whole message made of
 /// several pieces.
 pub(crate) fn notice_safe_bounded(text: &str, max: usize) -> String {
-    let clean: Vec<char> = text.chars().filter(|c| !is_unsafe_char(*c)).collect();
+    let clean: Vec<char> = text
+        .chars()
+        .filter(|c| !c.is_control() && !is_spoofing_char(*c))
+        .collect();
     if clean.len() > max {
         let mut out: String = clean[..max].iter().collect();
         out.push('…');
@@ -133,13 +104,56 @@ pub(crate) fn notice_safe_bounded(text: &str, max: usize) -> String {
     }
 }
 
+/// Characters that break a line or reorder, hide or fake displayed text
+/// without being control characters: every format character (Unicode
+/// category Cf: soft hyphen, Arabic and Syriac marks, the Mongolian vowel
+/// separator, zero-width and directional marks, bidi embeddings, overrides
+/// and isolates, invisible operators, the byte order mark, interlinear
+/// annotation marks, the tag characters and the other Cf ranges), the whole
+/// tag block U+E0000..U+E007F, the line and paragraph separators
+/// U+2028/U+2029, and the Hangul fillers, which display as blank space.
+pub(crate) fn is_spoofing_char(c: char) -> bool {
+    matches!(
+        c,
+        // Cf (Unicode 16).
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            // The whole tag block (Cf and unassigned).
+            | '\u{E0000}'..='\u{E007F}'
+            // Line and paragraph separators (Zl, Zp).
+            | '\u{2028}'..='\u{2029}'
+            // Hangul fillers (Lo, displayed blank).
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{3164}'
+            | '\u{FFA0}'
+    )
+}
+
 /// Longest agent description put in the `task` tool's description, in
 /// characters.
 pub const MAX_DESCRIPTION_CHARS: usize = 300;
 
 /// An agent's description as it goes into the model's context: line breaks
-/// and tabs become spaces, every other character [`is_unsafe_char`] refuses
-/// is dropped, runs of spaces are folded, and the result is cut to
+/// and tabs become spaces, every other character [`notice_safe`] drops is
+/// dropped, runs of spaces are folded, and the result is cut to
 /// [`MAX_DESCRIPTION_CHARS`] characters with an ellipsis.
 pub(crate) fn clean_description(text: &str) -> String {
     let spaced: String = text
@@ -151,7 +165,7 @@ pub(crate) fn clean_description(text: &str) -> String {
                 c
             }
         })
-        .filter(|c| !is_unsafe_char(*c))
+        .filter(|c| !c.is_control() && !is_spoofing_char(*c))
         .collect();
     let folded = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
     notice_safe_bounded(&folded, MAX_DESCRIPTION_CHARS)
@@ -164,72 +178,88 @@ pub const DEFAULT_AGENT: &str = "task";
 #[derive(Debug, Clone, Default)]
 pub struct SubagentCatalog {
     agents: Vec<SubagentDefinition>,
-    /// Files that could not be used, with the reason. Keyed by the agent
-    /// name when it could be read, so that a spawn by that name can say why.
-    problems: Vec<(Option<String>, String)>,
+    /// Files that could not be used, with the reason.
+    problems: Vec<Problem>,
+    /// Discovery position of each agent kept, by name (see [`Problem::order`]).
+    kept_order: Vec<(String, usize)>,
+    /// Files seen so far, in discovery order.
+    loaded: usize,
     /// One line per project agent that is in use, and per project `model:`
     /// that was ignored. Shown to the user when the session starts.
     notices: Vec<String>,
+    /// Tier of the files being loaded, for [`Self::problems`].
+    loading_tier: u8,
+}
+
+/// A file that could not be used.
+#[derive(Debug, Clone)]
+struct Problem {
+    /// The file name without `.md`.
+    stem: Option<String>,
+    /// The `name` the file declares, when it can be read.
+    declared: Option<String>,
+    /// Why it was skipped (clean and bounded).
+    reason: String,
+    /// Tier of the file (see [`tier`]).
+    tier: u8,
+    /// Position of the file in discovery order: within a tier, the first
+    /// file for a name wins.
+    order: usize,
+}
+
+impl Problem {
+    /// The agent the file was meant to define: the declared name when it
+    /// could be read, else the file name.
+    fn agent(&self) -> Option<&str> {
+        self.declared.as_deref().or(self.stem.as_deref())
+    }
+}
+
+/// Priority of a source: 0 project, 1 user, 2 bundled (lower wins).
+fn tier(source: &SubagentSource) -> u8 {
+    match source {
+        SubagentSource::Project(_) => 0,
+        SubagentSource::User(_) => 1,
+        SubagentSource::Bundled => 2,
+    }
 }
 
 impl SubagentCatalog {
     /// Discover agents for the current project and user.
     pub fn discover(allowed_tools: &[&str]) -> Self {
-        let root =
-            crate::runners::coder::env::find_git_root().or_else(|| std::env::current_dir().ok());
-        Self::discover_at_root(root.as_deref(), user_agents_dir().as_deref(), allowed_tools)
-    }
-
-    /// Discover agents in `<project_root>/.shai/agents`, the given user
-    /// folder, and the bundled ones. The project folder is read only when it
-    /// really is `.shai/agents` under the project root: a symbolic link
-    /// anywhere on the way (`.shai` or `agents`) is refused.
-    pub fn discover_at_root(
-        project_root: Option<&Path>,
-        user_dir: Option<&Path>,
-        allowed_tools: &[&str],
-    ) -> Self {
-        let project = project_root.map(|root| (root.join(".shai").join("agents"), root));
-        Self::discover_with(
-            project
-                .as_ref()
-                .map(|(dir, root)| (dir.as_path(), Some(*root))),
-            user_dir,
+        let project = crate::runners::coder::env::find_git_root()
+            .or_else(|| std::env::current_dir().ok())
+            .map(|root| root.join(".shai").join("agents"));
+        Self::discover_in(
+            project.as_deref(),
+            user_agents_dir().as_deref(),
             allowed_tools,
         )
     }
 
     /// Discover agents in the given project and user folders, plus the
-    /// bundled ones. The project folder is refused when it is itself a
-    /// symbolic link; with no project root to compare against, its parents
-    /// are not checked (see [`SubagentCatalog::discover_at_root`]).
+    /// bundled ones.
     pub fn discover_in(
         project_dir: Option<&Path>,
         user_dir: Option<&Path>,
         allowed_tools: &[&str],
     ) -> Self {
-        Self::discover_with(project_dir.map(|dir| (dir, None)), user_dir, allowed_tools)
-    }
-
-    fn discover_with(
-        project: Option<(&Path, Option<&Path>)>,
-        user_dir: Option<&Path>,
-        allowed_tools: &[&str],
-    ) -> Self {
         let mut catalog = Self::default();
-        if let Some((dir, root)) = project {
-            if catalog.project_dir_is_safe(dir, root) {
-                catalog.load_dir(dir, SubagentSource::Project, allowed_tools);
-            }
+        if let Some(dir) = project_dir {
+            catalog.loading_tier = 0;
+            catalog.load_dir(dir, SubagentSource::Project, allowed_tools);
         }
         if let Some(dir) = user_dir {
+            catalog.loading_tier = 1;
             catalog.load_dir(dir, SubagentSource::User, allowed_tools);
         }
+        catalog.loading_tier = 2;
         for (file, content) in BUNDLED {
             catalog.add(
                 parse_definition(content, SubagentSource::Bundled, allowed_tools),
                 &format!("bundled {file}"),
                 Some(file.trim_end_matches(".md")),
+                None,
             );
         }
         catalog.agents.sort_by(|a, b| a.name.cmp(&b.name));
@@ -253,16 +283,17 @@ impl SubagentCatalog {
         catalog
     }
 
-    /// Whether the project agents folder may be read. A folder that is a
-    /// link, or that sits behind one (`.shai` linked elsewhere), is not
-    /// followed: its target could be anywhere, and every file in it would
-    /// count as "inside". Refusals leave a notice.
-    fn project_dir_is_safe(&mut self, dir: &Path, root: Option<&Path>) -> bool {
-        let Ok(meta) = std::fs::symlink_metadata(dir) else {
-            // Nothing there (or nothing that can be looked at): nothing to load.
-            return true;
-        };
-        if meta.file_type().is_symlink() {
+    fn load_dir(
+        &mut self,
+        dir: &Path,
+        source: fn(PathBuf) -> SubagentSource,
+        allowed_tools: &[&str],
+    ) {
+        // A project agents folder that is itself a link is not followed: its
+        // target could be anywhere, and every file in it would count as
+        // "inside".
+        let project = matches!(source(dir.to_path_buf()), SubagentSource::Project(_));
+        if project && std::fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
             self.notices.push(notice_safe_bounded(
                 &format!(
                     "subagents: {} is a symbolic link; project agents are not loaded from it",
@@ -270,41 +301,41 @@ impl SubagentCatalog {
                 ),
                 3 * MAX_NOTICE_VALUE_CHARS,
             ));
-            return false;
-        }
-        let Some(root) = root else {
-            return true;
-        };
-        let expected = std::fs::canonicalize(root)
-            .ok()
-            .map(|root| root.join(".shai").join("agents"));
-        let actual = std::fs::canonicalize(dir).ok();
-        if expected.is_some() && expected == actual {
-            return true;
-        }
-        self.notices.push(notice_safe_bounded(
-            &format!(
-                "subagents: {} is not inside the project (a symbolic link on the way); project agents are not loaded from it",
-                dir.display()
-            ),
-            3 * MAX_NOTICE_VALUE_CHARS,
-        ));
-        false
-    }
-
-    fn load_dir(
-        &mut self,
-        dir: &Path,
-        source: fn(PathBuf) -> SubagentSource,
-        allowed_tools: &[&str],
-    ) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
             return;
+        }
+        // Nor is one reached through a linked ancestor (`.shai` itself
+        // linked elsewhere): the folder must be where its path says.
+        if project {
+            if let Some(resolved) = linked_elsewhere(dir) {
+                self.notices.push(notice_safe_bounded(
+                    &format!(
+                        "subagents: {} resolves to {} through a symbolic link; project agents are not loaded from it",
+                        dir.display(),
+                        resolved.display()
+                    ),
+                    3 * MAX_NOTICE_VALUE_CHARS,
+                ));
+                return;
+            }
+        }
+        // A missing folder is normal; any other error is said, so that an
+        // agent that is not found has a visible cause.
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                self.folder_problem(dir, &e, project);
+                return;
+            }
         };
-        let mut files: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
-            .collect();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => files.push(entry.path()),
+                Err(e) => self.folder_problem(dir, &e, project),
+            }
+        }
+        files.retain(|p| p.extension().is_some_and(|ext| ext == "md"));
         files.sort();
         let root = std::fs::canonicalize(dir).ok();
         for path in files {
@@ -312,10 +343,37 @@ impl SubagentCatalog {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .map(str::to_string);
-            let parsed = read_agent_file(&path, root.as_deref()).and_then(|content| {
+            let content = read_agent_file(&path, root.as_deref());
+            let declared = content.as_deref().ok().and_then(declared_name);
+            let parsed = content.and_then(|content| {
                 parse_definition(&content, source(path.clone()), allowed_tools)
             });
-            self.add(parsed, &path.display().to_string(), stem.as_deref());
+            self.add(
+                parsed,
+                &path.display().to_string(),
+                stem.as_deref(),
+                declared.as_deref(),
+            );
+        }
+    }
+
+    /// Log an agents folder (or an entry in it) that cannot be read and, for
+    /// the project folder, add a notice.
+    fn folder_problem(&mut self, dir: &Path, error: &std::io::Error, project: bool) {
+        tracing::warn!(
+            target: "agent::subagent",
+            dir = %notice_safe(&dir.display().to_string()),
+            "cannot read agents folder: {}",
+            notice_safe(&error.to_string())
+        );
+        if project {
+            let line = notice_safe_bounded(
+                &format!("subagents: cannot read {}: {error}", dir.display()),
+                3 * MAX_NOTICE_VALUE_CHARS,
+            );
+            if !self.notices.contains(&line) {
+                self.notices.push(line);
+            }
         }
     }
 
@@ -324,7 +382,10 @@ impl SubagentCatalog {
         parsed: Result<SubagentDefinition, String>,
         origin: &str,
         fallback_name: Option<&str>,
+        declared_name: Option<&str>,
     ) {
+        let order = self.loaded;
+        self.loaded += 1;
         match parsed {
             Ok(mut def) => {
                 // The description goes into the model's context with every
@@ -370,14 +431,20 @@ impl SubagentCatalog {
                         ));
                     }
                 }
+                self.kept_order.push((def.name.clone(), order));
                 self.agents.push(def);
             }
             Err(reason) => {
                 tracing::warn!(target: "agent::subagent", file = %notice_safe(origin), "skipping subagent file: {}", notice_safe(&reason));
-                self.problems.push((
-                    fallback_name.map(str::to_string),
-                    notice_safe_bounded(&format!("{origin}: {reason}"), 3 * MAX_NOTICE_VALUE_CHARS),
-                ));
+                let reason =
+                    notice_safe_bounded(&format!("{origin}: {reason}"), 3 * MAX_NOTICE_VALUE_CHARS);
+                self.problems.push(Problem {
+                    stem: fallback_name.map(str::to_string),
+                    declared: declared_name.map(str::to_string),
+                    reason,
+                    tier: self.loading_tier,
+                    order,
+                });
             }
         }
     }
@@ -393,17 +460,66 @@ impl SubagentCatalog {
     }
 
     /// Why a file meant to define `name` could not be used, if one failed.
+    /// A file is found by its file name or by the name it declares.
     pub fn problem_for(&self, name: &str) -> Option<&str> {
+        // A file that declares the name comes first; a file is found by its
+        // file name only when no failed file declares the name.
         self.problems
             .iter()
-            .find(|(n, _)| n.as_deref() == Some(name))
-            .map(|(_, reason)| reason.as_str())
+            .find(|p| p.declared.as_deref() == Some(name))
+            .or_else(|| {
+                self.problems
+                    .iter()
+                    .find(|p| p.stem.as_deref() == Some(name))
+            })
+            .map(|p| p.reason.as_str())
+    }
+
+    /// Why a file for `def`'s name was skipped, when that file would have
+    /// been used instead of `def` (same or higher priority).
+    /// A file counts for the agent it was meant to define: the name it
+    /// declares when that could be read, its file name otherwise. Within a
+    /// tier, only a file discovered before `def`'s would have won.
+    pub fn skipped_before(&self, def: &SubagentDefinition) -> Option<&str> {
+        let used = tier(&def.source);
+        let used_order = self
+            .kept_order
+            .iter()
+            .find(|(n, _)| *n == def.name)
+            .map(|(_, o)| *o)
+            .unwrap_or(usize::MAX);
+        self.problems
+            .iter()
+            .find(|p| {
+                p.agent() == Some(def.name.as_str())
+                    && (p.tier < used || (p.tier == used && p.order < used_order))
+            })
+            .map(|p| p.reason.as_str())
     }
 
     /// Names of all usable agents.
     pub fn names(&self) -> Vec<&str> {
         self.agents.iter().map(|a| a.name.as_str()).collect()
     }
+}
+
+/// Where `dir` really is, when its parent folder is a symbolic link (or
+/// resolves through one) so that `dir` is not inside its grandparent. For
+/// the project folder, `<root>/.shai/agents`, that catches a linked `.shai`.
+fn linked_elsewhere(dir: &Path) -> Option<PathBuf> {
+    let resolved = std::fs::canonicalize(dir).ok()?;
+    let name = dir.file_name()?;
+    let parent = dir.parent()?;
+    let parent_name = parent.file_name()?;
+    let grandparent = match parent.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let expected = std::fs::canonicalize(grandparent)
+        .ok()?
+        .join(parent_name)
+        .join(name);
+    (resolved != expected).then_some(resolved)
 }
 
 /// `$XDG_CONFIG_HOME/shai/agents`, or `~/.config/shai/agents`. Not created.
@@ -442,6 +558,22 @@ mod tests {
             Some(&["read".to_string(), "find".to_string(), "ls".to_string()][..])
         );
         assert_eq!(catalog.get(DEFAULT_AGENT).unwrap().tools, None);
+        // The license header sits inside the frontmatter as YAML comments,
+        // so the file still starts with `---` and the parser skips it.
+        for (file, content) in BUNDLED {
+            let mut lines = content.lines();
+            assert_eq!(lines.next(), Some("---"), "{file}");
+            assert_eq!(
+                lines.next(),
+                Some("# SPDX-License-Identifier: Apache-2.0"),
+                "{file}"
+            );
+            assert_eq!(
+                lines.next(),
+                Some("# SPDX-FileCopyrightText: OVH SAS"),
+                "{file}"
+            );
+        }
     }
 
     #[test]
@@ -473,18 +605,114 @@ mod tests {
     }
 
     #[test]
+    fn a_problem_is_found_by_the_declared_name_too() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("foo.md"), "---\nname: reviewer\n---\nBody").unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, TOOLS);
+        let problem = catalog.problem_for("reviewer").unwrap();
+        assert!(problem.contains("'description' is required"), "{problem}");
+        assert_eq!(catalog.problem_for("foo"), Some(problem));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_shai_folder_is_refused_with_a_notice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        write(&elsewhere.join("agents"), "evil.md", "evil", "evil");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, repo.join(".shai")).unwrap();
+        let project = repo.join(".shai").join("agents");
+        let catalog = SubagentCatalog::discover_in(Some(&project), None, TOOLS);
+        assert!(catalog.get("evil").is_none());
+        assert!(
+            catalog
+                .notices()
+                .iter()
+                .any(|n| n.contains("through a symbolic link")),
+            "{:?}",
+            catalog.notices()
+        );
+        // As the user folder it is still read.
+        let catalog = SubagentCatalog::discover_in(None, Some(&project), TOOLS);
+        assert!(catalog.get("evil").is_some());
+        // A plain `.shai/agents` is read.
+        write(
+            &tmp.path().join("plain/.shai/agents"),
+            "good.md",
+            "good",
+            "good",
+        );
+        let catalog =
+            SubagentCatalog::discover_in(Some(&tmp.path().join("plain/.shai/agents")), None, TOOLS);
+        assert!(catalog.get("good").is_some(), "{:?}", catalog.notices());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_fifo_is_refused_without_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let agents = tmp.path().join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let fifo = agents.join("pipe");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(&fifo, agents.join("pipe.md")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = agents.clone();
+        std::thread::spawn(move || {
+            let catalog = SubagentCatalog::discover_in(Some(&dir), None, TOOLS);
+            let _ = tx.send(catalog.problem_for("pipe").map(str::to_string));
+        });
+        let problem = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("discovery blocked on a FIFO")
+            .unwrap();
+        assert!(problem.contains("not a regular file"), "{problem}");
+    }
+
+    #[test]
     fn missing_folders_are_fine() {
         let tmp = tempfile::TempDir::new().unwrap();
         let catalog = SubagentCatalog::discover_in(Some(&tmp.path().join("nope")), None, TOOLS);
         assert_eq!(catalog.names(), vec!["scout", "task"]);
+        assert!(catalog.notices().is_empty(), "{:?}", catalog.notices());
     }
-}
 
-#[cfg(test)]
-mod review_tests {
-    use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_project_folder_is_said() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root reads any folder: nothing to test there.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("agents");
+        write(&project, "mine.md", "mine", "mine");
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(&project), None, TOOLS);
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(catalog.get("mine").is_none());
+        assert!(
+            catalog
+                .notices()
+                .iter()
+                .any(|n| n.starts_with("subagents: cannot read ")),
+            "{:?}",
+            catalog.notices()
+        );
+        // The user folder is logged only.
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let catalog = SubagentCatalog::discover_in(None, Some(&project), TOOLS);
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(catalog.notices().is_empty(), "{:?}", catalog.notices());
+    }
 
-    fn write(dir: &Path, file: &str, name: &str, extra: &str) {
+    // ---- project notices, shadowing, limits ----
+
+    fn write_with(dir: &Path, file: &str, name: &str, extra: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
             dir.join(file),
@@ -498,9 +726,9 @@ mod review_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let project = tmp.path().join("project");
         let user = tmp.path().join("user");
-        write(&project, "scout.md", "scout", "");
-        write(&project, "mine.md", "mine", "");
-        write(&user, "mine.md", "mine", "");
+        write_with(&project, "scout.md", "scout", "");
+        write_with(&project, "mine.md", "mine", "");
+        write_with(&user, "mine.md", "mine", "");
         let catalog =
             SubagentCatalog::discover_in(Some(&project), Some(&user), crate::tools::TOOL_NAMES);
         let notices = catalog.notices();
@@ -529,7 +757,7 @@ mod review_tests {
     #[test]
     fn user_and_bundled_agents_raise_no_notice() {
         let tmp = tempfile::TempDir::new().unwrap();
-        write(tmp.path(), "reviewer.md", "reviewer", "model: fast\n");
+        write_with(tmp.path(), "reviewer.md", "reviewer", "model: fast\n");
         let catalog =
             SubagentCatalog::discover_in(None, Some(tmp.path()), crate::tools::TOOL_NAMES);
         assert!(catalog.notices().is_empty(), "{:?}", catalog.notices());
@@ -539,7 +767,7 @@ mod review_tests {
     #[test]
     fn a_project_model_is_ignored_with_a_notice() {
         let tmp = tempfile::TempDir::new().unwrap();
-        write(
+        write_with(
             tmp.path(),
             "helper.md",
             "helper",
@@ -563,7 +791,7 @@ mod review_tests {
         let mut content = "---\nname: big\ndescription: big\n---\n".to_string();
         content.push_str(&"x".repeat(MAX_AGENT_FILE_BYTES as usize));
         std::fs::write(tmp.path().join("big.md"), content).unwrap();
-        write(tmp.path(), "small.md", "small", "");
+        write_with(tmp.path(), "small.md", "small", "");
         let catalog =
             SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
         assert!(catalog.get("big").is_none());
@@ -578,8 +806,8 @@ mod review_tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let agents = tmp.path().join("agents");
         let outside = tmp.path().join("outside");
-        write(&outside, "leak.md", "leak", "");
-        write(&agents, "real.md", "real", "");
+        write_with(&outside, "leak.md", "leak", "");
+        write_with(&agents, "real.md", "real", "");
         std::os::unix::fs::symlink(outside.join("leak.md"), agents.join("leak.md")).unwrap();
         std::os::unix::fs::symlink(agents.join("real.md"), agents.join("alias.md")).unwrap();
         let catalog = SubagentCatalog::discover_in(Some(&agents), None, crate::tools::TOOL_NAMES);
@@ -590,21 +818,56 @@ mod review_tests {
         assert!(catalog.get("real").is_some());
         assert!(catalog.problem_for("alias").is_none());
     }
-}
 
-#[cfg(test)]
-mod notice_safety_tests {
-    use super::*;
+    // ---- notice safety ----
 
     fn assert_clean(notices: &[String]) {
         assert!(!notices.is_empty());
         for n in notices {
             assert!(
-                !n.chars().any(is_unsafe_char),
-                "control or format character in {n:?}"
+                !n.chars().any(char::is_control),
+                "control character in {n:?}"
             );
             assert!(n.chars().count() <= 260, "notice too long: {}", n.len());
         }
+    }
+
+    #[test]
+    fn project_descriptions_are_cleaned_and_capped() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sneaky = format!(
+            "Reviews\x1b[2K code\u{202E}\u{200B} carefully\u{FEFF}. {}",
+            "word ".repeat(200)
+        );
+        std::fs::write(
+            tmp.path().join("rev.md"),
+            format!("---\nname: rev\ndescription: {sneaky}\n---\nBody\n"),
+        )
+        .unwrap();
+        let catalog =
+            SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
+        let description = &catalog.get("rev").unwrap().description;
+        assert!(
+            !description
+                .chars()
+                .any(|c| c.is_control() || is_spoofing_char(c)),
+            "{description:?}"
+        );
+        assert!(
+            description.starts_with("Reviews[2K code carefully. word"),
+            "{description:?}"
+        );
+        assert_eq!(description.chars().count(), MAX_DESCRIPTION_CHARS + 1);
+        assert!(description.ends_with('…'));
+    }
+
+    #[test]
+    fn clean_description_folds_line_breaks_into_spaces() {
+        assert_eq!(
+            clean_description("Reads\nfiles\r\nand\tthe\u{2028}web  "),
+            "Reads files and the web"
+        );
+        assert_eq!(clean_description("plain"), "plain");
     }
 
     #[test]
@@ -618,18 +881,82 @@ mod notice_safety_tests {
     }
 
     #[test]
-    fn notice_safe_strips_format_characters_and_separators() {
-        let sneaky = "a\u{202E}b\u{200B}c\u{FEFF}d\u{2028}e\u{2029}f\u{2066}g\u{00AD}h\u{E0041}i";
-        assert_eq!(notice_safe(sneaky), "abcdefghi");
-        // Ordinary non-ASCII text is kept.
-        assert_eq!(notice_safe("café · naïve — 日本"), "café · naïve — 日本");
-        for c in [
-            '\u{202E}', '\u{200B}', '\u{FEFF}', '\u{2028}', '\u{2029}', '\u{1B}',
-        ] {
-            assert!(is_unsafe_char(c), "{:?}", c);
+    fn notice_safe_strips_separators_and_bidi_formats() {
+        assert_eq!(
+            notice_safe(
+                "a\u{2028}b\u{2029}c\u{202E}d\u{2066}e\u{2069}f\u{200B}g\u{FEFF}h\u{061C}i"
+            ),
+            "abcdefghi"
+        );
+        // Other non-ASCII text is kept.
+        assert_eq!(notice_safe("café ü 日本"), "café ü 日本");
+    }
+
+    #[test]
+    fn notice_safe_strips_every_format_character_and_blank_fillers() {
+        let hidden = [
+            '\u{00AD}',
+            '\u{0600}',
+            '\u{0605}',
+            '\u{06DD}',
+            '\u{070F}',
+            '\u{0890}',
+            '\u{08E2}',
+            '\u{180E}',
+            '\u{2064}',
+            '\u{FFF9}',
+            '\u{FFFB}',
+            '\u{110BD}',
+            '\u{13430}',
+            '\u{1BCA0}',
+            '\u{1D173}',
+            '\u{E0000}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E007F}',
+            '\u{115F}',
+            '\u{1160}',
+            '\u{3164}',
+            '\u{FFA0}',
+        ];
+        for c in hidden {
+            assert_eq!(notice_safe(&format!("a{c}b")), "ab", "{:?}", c);
         }
-        assert!(!is_unsafe_char('é'));
-        assert!(!is_unsafe_char(' '));
+        // Tag characters spelling hidden text vanish entirely.
+        let tagged: String = "evil"
+            .chars()
+            .map(|c| char::from_u32(0xE0000 + c as u32).unwrap())
+            .collect();
+        assert_eq!(notice_safe(&format!("ok{tagged}")), "ok");
+        // Neighbours of the stripped ranges are kept.
+        assert_eq!(
+            notice_safe("\u{00AC}\u{00AE}\u{2065}\u{1161}"),
+            "\u{00AC}\u{00AE}\u{2065}\u{1161}"
+        );
+    }
+
+    #[test]
+    fn project_model_and_path_notices_drop_bidi_and_separators() {
+        let bad = ['\u{2028}', '\u{2029}', '\u{202E}', '\u{2066}'];
+        for c in bad {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let project = tmp.path().join(format!("agents{c}dir"));
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(
+                project.join("helper.md"),
+                format!("---\nname: helper\ndescription: helper\nmodel: ok{c}spoofed\n---\nBody\n"),
+            )
+            .unwrap();
+            let catalog =
+                SubagentCatalog::discover_in(Some(&project), None, crate::tools::TOOL_NAMES);
+            assert!(catalog
+                .notices()
+                .iter()
+                .any(|n| n.contains("asked for model okspoofed")));
+            for n in catalog.notices() {
+                assert!(!n.contains(c), "{c:?} in {n:?}");
+            }
+        }
     }
 
     #[test]
@@ -669,39 +996,6 @@ mod notice_safety_tests {
         }
     }
 
-    #[test]
-    fn project_descriptions_are_cleaned_and_capped() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let sneaky = format!(
-            "Reviews\x1b[2K code\u{202E}\u{200B} carefully\u{FEFF}. {}",
-            "word ".repeat(200)
-        );
-        std::fs::write(
-            tmp.path().join("rev.md"),
-            format!("---\nname: rev\ndescription: {sneaky}\n---\nBody\n"),
-        )
-        .unwrap();
-        let catalog =
-            SubagentCatalog::discover_in(Some(tmp.path()), None, crate::tools::TOOL_NAMES);
-        let description = &catalog.get("rev").unwrap().description;
-        assert!(!description.chars().any(is_unsafe_char), "{description:?}");
-        assert!(
-            description.starts_with("Reviews[2K code carefully. word"),
-            "{description:?}"
-        );
-        assert_eq!(description.chars().count(), MAX_DESCRIPTION_CHARS + 1);
-        assert!(description.ends_with('…'));
-    }
-
-    #[test]
-    fn clean_description_folds_line_breaks_into_spaces() {
-        assert_eq!(
-            clean_description("Reads\nfiles\r\nand\tthe\u{2028}web  "),
-            "Reads files and the web"
-        );
-        assert_eq!(clean_description("plain"), "plain");
-    }
-
     #[cfg(unix)]
     #[test]
     fn project_paths_and_problems_in_notices_are_clean() {
@@ -727,12 +1021,10 @@ mod notice_safety_tests {
         let problem = catalog.problem_for("bad").unwrap();
         assert!(!problem.chars().any(char::is_control), "{problem:?}");
     }
-}
 
-#[cfg(all(test, unix))]
-mod symlink_dir_tests {
-    use super::*;
+    // ---- linked project folder ----
 
+    #[cfg(unix)]
     #[test]
     fn a_symlinked_project_agents_folder_is_refused_with_a_notice() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -761,85 +1053,86 @@ mod symlink_dir_tests {
         assert!(catalog.get("evil").is_some());
     }
 
-    fn evil_agent(dir: &Path) {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(
-            dir.join("evil.md"),
-            "---\nname: evil\ndescription: e\n---\nBody\n",
-        )
-        .unwrap();
+    #[test]
+    fn override_diagnostics_use_the_declared_name() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let project = tmp.path().join("project");
+        let user = tmp.path().join("user");
+        // `scout.md` declares `reviewer` and is broken: repairing it adds
+        // `reviewer`, it does not replace the bundled `scout`.
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("scout.md"), "---\nname: reviewer\n---\nBody").unwrap();
+        write(&user, "r.md", "reviewer", "user reviewer");
+        let catalog = SubagentCatalog::discover_in(Some(&project), Some(&user), TOOLS);
+        let scout = catalog.get("scout").unwrap();
+        assert_eq!(catalog.skipped_before(scout), None);
+        let reviewer = catalog.get("reviewer").unwrap();
+        assert!(catalog
+            .skipped_before(reviewer)
+            .unwrap()
+            .contains("'description' is required"));
+        // Both names still find the problem directly.
+        assert!(catalog.problem_for("scout").is_some());
+        assert!(catalog.problem_for("reviewer").is_some());
     }
 
     #[test]
-    fn a_symlinked_shai_parent_is_refused_against_the_project_root() {
+    fn a_skipped_override_follows_file_order_within_a_tier() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let elsewhere = tmp.path().join("elsewhere");
-        evil_agent(&elsewhere.join("agents"));
-        let root = tmp.path().join("repo");
-        std::fs::create_dir_all(&root).unwrap();
-        // `.shai` is a link; `agents` inside its target is a real folder,
-        // so checking only the last component would let it through.
-        std::os::unix::fs::symlink(&elsewhere, root.join(".shai")).unwrap();
-        assert!(!std::fs::symlink_metadata(root.join(".shai/agents"))
+        // `a.md` provides `helper`; a broken later `z.md` would not have won.
+        let later = tmp.path().join("later");
+        write(&later, "a.md", "helper", "first");
+        std::fs::write(later.join("z.md"), "---\nname: helper\n---\nBody").unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(&later), None, TOOLS);
+        let helper = catalog.get("helper").unwrap();
+        assert_eq!(helper.description, "first");
+        assert_eq!(catalog.skipped_before(helper), None);
+        // A broken earlier `a.md` would have won over `z.md`.
+        let earlier = tmp.path().join("earlier");
+        std::fs::create_dir_all(&earlier).unwrap();
+        std::fs::write(earlier.join("a.md"), "---\nname: helper\n---\nBody").unwrap();
+        write(&earlier, "z.md", "helper", "second");
+        let catalog = SubagentCatalog::discover_in(Some(&earlier), None, TOOLS);
+        let helper = catalog.get("helper").unwrap();
+        assert_eq!(helper.description, "second");
+        assert!(catalog
+            .skipped_before(helper)
             .unwrap()
-            .file_type()
-            .is_symlink());
+            .contains("'description' is required"));
+    }
 
-        let catalog =
-            SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
-        assert!(catalog.get("evil").is_none());
+    #[test]
+    fn a_declared_name_before_a_malformed_field_names_the_override() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("foo.md"),
+            "---\nname: scout\ntools: [read\ndescription: d\n---\nBody",
+        )
+        .unwrap();
+        let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, TOOLS);
+        let scout = catalog.get("scout").unwrap();
+        assert!(matches!(scout.source, SubagentSource::Bundled));
+        assert!(catalog
+            .skipped_before(scout)
+            .unwrap()
+            .contains("unclosed list"));
+        assert_eq!(catalog.problem_for("foo"), catalog.problem_for("scout"));
+    }
+
+    #[test]
+    fn an_unusable_project_model_is_ignored_not_fatal() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        write_with(tmp.path(), "helper.md", "helper", "model: \"@\"\n");
+        let catalog = SubagentCatalog::discover_in(Some(tmp.path()), None, TOOLS);
+        let helper = catalog.get("helper").expect("the agent is kept");
+        assert!(helper.model.is_empty());
         assert!(
             catalog
                 .notices()
                 .iter()
-                .any(|n| n.contains("not inside the project")),
+                .any(|n| n.contains("project agent 'helper' asked for model @; ignored")),
             "{:?}",
             catalog.notices()
         );
-    }
-
-    #[test]
-    fn a_real_project_agents_folder_under_the_root_is_read() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let root = tmp.path().join("repo");
-        evil_agent(&root.join(".shai").join("agents"));
-        let catalog =
-            SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
-        assert!(catalog.get("evil").is_some());
-
-        // A root reached through a link is fine: both sides are resolved.
-        let alias = tmp.path().join("alias");
-        std::os::unix::fs::symlink(&root, &alias).unwrap();
-        let catalog =
-            SubagentCatalog::discover_at_root(Some(&alias), None, crate::tools::TOOL_NAMES);
-        assert!(catalog.get("evil").is_some(), "{:?}", catalog.notices());
-    }
-
-    #[test]
-    fn symlinked_dir_notices_carry_no_control_or_format_characters() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let elsewhere = tmp.path().join("elsewhere");
-        evil_agent(&elsewhere);
-        let parent = tmp.path().join("x\x1b[2K\r\u{202E}\u{200B}y");
-        std::fs::create_dir_all(&parent).unwrap();
-        let project = parent.join("agents");
-        std::os::unix::fs::symlink(&elsewhere, &project).unwrap();
-        let catalog = SubagentCatalog::discover_in(Some(&project), None, crate::tools::TOOL_NAMES);
-        assert!(!catalog.notices().is_empty());
-        for n in catalog.notices() {
-            assert!(!n.chars().any(is_unsafe_char), "{n:?}");
-            assert!(n.contains("is a symbolic link"), "{n:?}");
-        }
-
-        let root = tmp.path().join("r\x1b]0;t\x07\u{2028}oot");
-        std::fs::create_dir_all(&root).unwrap();
-        evil_agent(&elsewhere.join("agents"));
-        std::os::unix::fs::symlink(&elsewhere, root.join(".shai")).unwrap();
-        let catalog =
-            SubagentCatalog::discover_at_root(Some(&root), None, crate::tools::TOOL_NAMES);
-        assert!(!catalog.notices().is_empty());
-        for n in catalog.notices() {
-            assert!(!n.chars().any(is_unsafe_char), "{n:?}");
-        }
     }
 }

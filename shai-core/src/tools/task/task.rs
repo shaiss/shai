@@ -11,9 +11,11 @@
 //! Security invariants:
 //! * permissions are a snapshot of the parent's [`ClaimManager`] taken at
 //!   spawn time; the subagent holds no controller and cannot change them;
-//! * the subagent's tools are a subset of the parent's built-in tools (the
-//!   same instances, so the same limits), never `task` itself and never MCP
-//!   tools;
+//! * the subagent's tools are a subset of the parent's built-in tools,
+//!   never `task` itself and never MCP tools; `read`, `edit` and `write`
+//!   are its own instances over its own operation log, so it must read a
+//!   file itself before editing it and never drains the parent's pending
+//!   edits; the other tools are the parent's instances, with the same limits;
 //! * a prompt for a tool that needs approval goes to whoever answers the
 //!   parent's prompts, under the same request id, and nowhere else; when the
 //!   parent has no one to ask, the subagent is non-interactive too;
@@ -28,9 +30,10 @@ use super::catalog::{notice_safe, notice_safe_bounded, SubagentCatalog, DEFAULT_
 use super::definition::SubagentDefinition;
 use super::model::{choose_model, ChosenModel, ConfigModels, SubagentModels};
 use super::wait::{TaskCancelTool, TaskWaitTool};
+use crate::agent::agent::ToolCache;
 use crate::agent::{
     Agent, AgentBuilder, AgentController, AgentCore, AgentEvent, Brain, ClaimManager,
-    InternalAgentEvent, PublicAgentState,
+    InternalAgentEvent, PermissionResponse, PublicAgentState,
 };
 use crate::config::agent::{CompactionConfig, VerificationConfig};
 use crate::runners::coder::CoderBrain;
@@ -42,6 +45,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use shai_llm::{ToolCallMethod, ToolDescription};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -58,12 +62,28 @@ pub const TASK_CANCEL_TOOL_NAME: &str = "task_cancel";
 /// The tools that start or manage subagents. A subagent gets none of them.
 pub const TASK_TOOL_FAMILY: &[&str] = &[TASK_TOOL_NAME, TASK_WAIT_TOOL_NAME, TASK_CANCEL_TOOL_NAME];
 
-/// Longest report handed back to the parent, in characters.
+/// Longest report handed back to the parent, in characters. The parent's
+/// tool-output compaction can lower it (see [`report_limit_bytes`]).
 pub const MAX_REPORT_CHARS: usize = 12_000;
 
+/// Longest tool result, in bytes, that the parent's tool-output compaction
+/// keeps whole (it counts bytes and drops a line it cannot fit whole).
+pub(crate) fn output_limit_bytes(config: &CompactionConfig) -> usize {
+    if config.enabled {
+        config.max_output_chars
+    } else {
+        usize::MAX
+    }
+}
+
+/// Share of the output limit the catalog notices may take when they go in
+/// front of a result (one part in four).
+const NOTICES_SHARE: usize = 4;
+
 /// Tools that hold per-agent state and are created fresh for a subagent
-/// rather than shared with the parent.
-const PER_AGENT_TOOLS: &[&str] = &["todo_read", "todo_write"];
+/// rather than shared with the parent. The file tools hold the operation
+/// log (files read, edits waiting for verification).
+const PER_AGENT_TOOLS: &[&str] = &["todo_read", "todo_write", "read", "edit", "write"];
 
 /// Built-in tools a subagent may be given: every built-in except `task`,
 /// `task_wait` and `task_cancel`.
@@ -102,21 +122,30 @@ pub(crate) struct ParentLink {
     working_dir: Option<String>,
     compaction_config: CompactionConfig,
     verification_config: VerificationConfig,
-    fs_operation_log: Arc<FsOperationLog>,
     brain: Arc<RwLock<Box<dyn Brain>>>,
+    /// The parent's tool cache: its `read` results are invalidated after a
+    /// subagent call because the subagent may have changed the files.
+    tool_cache: ToolCache,
     /// The parent's built-in tools, minus every `task` tool.
     pub(crate) builtin_tools: Vec<Arc<dyn AnyTool>>,
-    method: ToolCallMethod,
+    pub(crate) method: ToolCallMethod,
     /// The agent has `task_wait`, so a background result can be collected.
-    can_wait: bool,
+    pub(crate) can_wait: bool,
 }
 
-/// Where a test can find the event sender of the last subagent started.
+/// Where a test can find the event sender, the internal sender and the
+/// controller of the last subagent started. Shared with background
+/// subagents, which outlive the call that started them.
 #[cfg(test)]
-pub(crate) type ChildEventsHook = Arc<Mutex<Option<broadcast::Sender<AgentEvent>>>>;
+#[derive(Clone, Default)]
+pub(crate) struct ChildHooks {
+    events: Arc<Mutex<Option<broadcast::Sender<AgentEvent>>>>,
+    internal: Arc<Mutex<Option<broadcast::Sender<InternalAgentEvent>>>>,
+    controller: Arc<Mutex<Option<AgentController>>>,
+}
 #[cfg(not(test))]
 #[derive(Clone, Default)]
-pub(crate) struct ChildEventsHook;
+pub(crate) struct ChildHooks;
 
 /// The `task` tool.
 pub struct TaskTool {
@@ -124,13 +153,19 @@ pub struct TaskTool {
     models: Arc<dyn SubagentModels>,
     parent: Mutex<Option<ParentLink>>,
     /// The catalog notices have been put in a tool result already.
-    notices_reported: std::sync::atomic::AtomicBool,
+    pub(crate) notices_reported: std::sync::atomic::AtomicBool,
     /// The running count and the background tasks of this session.
     subagents: Arc<Subagents>,
     /// The event sender of the last subagent started, so a test can flood
     /// its channel.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) last_child_events: ChildEventsHook,
+    #[cfg(test)]
+    pub(crate) last_child_events: Arc<Mutex<Option<broadcast::Sender<AgentEvent>>>>,
+    /// The internal sender of the last subagent started, so a test can see
+    /// the answers it is given.
+    #[cfg(test)]
+    pub(crate) last_child_internal: Arc<Mutex<Option<broadcast::Sender<InternalAgentEvent>>>>,
+    #[cfg(test)]
+    pub(crate) last_child_controller: Arc<Mutex<Option<AgentController>>>,
 }
 
 impl Default for TaskTool {
@@ -156,7 +191,12 @@ impl TaskTool {
             parent: Mutex::new(None),
             notices_reported: std::sync::atomic::AtomicBool::new(false),
             subagents: Arc::new(Subagents::default()),
+            #[cfg(test)]
             last_child_events: Default::default(),
+            #[cfg(test)]
+            last_child_internal: Default::default(),
+            #[cfg(test)]
+            last_child_controller: Default::default(),
         }
     }
 
@@ -175,6 +215,34 @@ impl TaskTool {
         self.subagents.set_max_running(max_running);
     }
 
+    /// The test hooks, to hand to a subagent run.
+    fn hooks(&self) -> ChildHooks {
+        #[cfg(test)]
+        {
+            ChildHooks {
+                events: self.last_child_events.clone(),
+                internal: self.last_child_internal.clone(),
+                controller: self.last_child_controller.clone(),
+            }
+        }
+        #[cfg(not(test))]
+        {
+            ChildHooks
+        }
+    }
+
+    /// Tool-call method for subagents started from now on.
+    fn set_method(&self, method: ToolCallMethod) {
+        if let Some(link) = self
+            .parent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            link.method = method;
+        }
+    }
+
     fn bind(&self, link: ParentLink) {
         *self.parent.lock().unwrap_or_else(|p| p.into_inner()) = Some(link);
     }
@@ -188,6 +256,16 @@ impl TaskTool {
 }
 
 impl AgentCore {
+    /// Pass a tool-call method switch on to every `task` tool of this agent.
+    /// Not a re-attach, which would announce the project agents again.
+    pub(crate) fn refresh_task_tool_method(&self) {
+        for tool in &self.tool_ctx.available_tools {
+            if let Some(task) = tool.as_any().downcast_ref::<TaskTool>() {
+                task.set_method(self.method);
+            }
+        }
+    }
+
     /// Lend every `task` tool of this agent what it needs to start
     /// subagents. Called when the agent starts, once its event channel is in
     /// place.
@@ -234,8 +312,8 @@ impl AgentCore {
             working_dir: self.tool_ctx.working_dir.clone(),
             compaction_config: self.tool_ctx.compaction_config.clone(),
             verification_config: self.tool_ctx.verification_config.clone(),
-            fs_operation_log: self.tool_ctx.fs_operation_log.clone(),
             brain: self.brain.clone(),
+            tool_cache: self.tool_ctx.tool_cache.clone(),
             builtin_tools,
             method: self.method,
             can_wait,
@@ -252,7 +330,9 @@ impl AgentCore {
             }
         }
     }
+}
 
+impl AgentCore {
     /// Cancel the background subagents still running, because the turn
     /// that started them ended or was stopped (`why`). Leaves a notice.
     pub(crate) async fn stop_background_subagents(&self, why: &str) {
@@ -283,6 +363,8 @@ impl AgentCore {
     }
 }
 
+// Written by hand, not with #[tool]: the description and the `agent` enum
+// come from the discovered catalog, which the macro cannot express.
 impl ToolDescription for TaskTool {
     fn name(&self) -> String {
         TASK_TOOL_NAME.to_string()
@@ -359,6 +441,191 @@ impl Tool for TaskTool {
                 "the task tool is not attached to a running agent".to_string(),
             );
         };
+        let (note, outcome, error_metadata) =
+            self.execute_attached(params, cancel_token, &link).await;
+        // The catalog notices ride on the first call that ends with a
+        // result, errors included.
+        let limit = output_limit_bytes(&link.compaction_config);
+        self.with_notices(&link, |notices| {
+            let (result, delivered) = finish(outcome.clone(), &note, notices, limit);
+            (with_error_metadata(result, &error_metadata), delivered)
+        })
+    }
+}
+
+/// What a subagent call came to, before anything is put around it.
+#[derive(Clone)]
+pub(crate) enum Outcome {
+    /// The call failed.
+    Error(String),
+    /// The subagent's report, with the line that names it.
+    Report {
+        header: String,
+        report: String,
+        metadata: HashMap<String, serde_json::Value>,
+    },
+}
+
+/// The fewest bytes of report worth keeping when what goes around it has
+/// to be dropped to make room.
+const MIN_REPORT_ROOM: usize = 80;
+
+/// The notices as a block to put in front of a result, within a quarter of
+/// the output limit (separator included); empty when none of them fit.
+fn notice_prefix(notices: &[String], limit: usize) -> String {
+    if notices.is_empty() {
+        return String::new();
+    }
+    let lines = if limit == usize::MAX {
+        notices.join("\n")
+    } else {
+        cap_lines(notices, (limit / NOTICES_SHARE).saturating_sub(2))
+    };
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!("{lines}\n\n")
+    }
+}
+
+/// Length of the "The tool failed with the following error: " that the
+/// parent puts in front of an error.
+fn display_prefix_len() -> usize {
+    ToolResult::error(String::new()).to_string().len()
+}
+
+/// How much of `limit` an error message can use: what is left once the
+/// parent has put its prefix in front. A limit that is not larger than the
+/// prefix leaves no room, and the error is then returned without the prefix
+/// (see the error arm of [`finish`]).
+fn error_room(limit: usize) -> usize {
+    if limit == usize::MAX {
+        return limit;
+    }
+    limit.saturating_sub(display_prefix_len())
+}
+
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn hard_cut(text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+/// The tool result for `outcome`, with the skipped-file `note` and the
+/// `notices` in front of it, never longer than `limit` bytes. When room is
+/// short the notices go first, then the note, then the header, so that the
+/// report keeps its text. The flag says whether the notices (if any) made
+/// it into the result.
+pub(crate) fn finish(
+    outcome: Outcome,
+    note: &str,
+    notices: &[String],
+    limit: usize,
+) -> (ToolResult, bool) {
+    let mut note = if note.is_empty() {
+        String::new()
+    } else {
+        format!("{note}\n\n")
+    };
+    let mut prefix = notice_prefix(notices, limit);
+    // Whether the prefix has a notice in it, not just the marker for the
+    // ones left out.
+    let carries_notice = |prefix: &str| {
+        notices.is_empty()
+            || notices
+                .first()
+                .is_some_and(|n| prefix.starts_with(n.as_str()))
+    };
+    match outcome {
+        Outcome::Error(error) => {
+            // The parent shows an error as "The tool failed with the
+            // following error: ..." and cuts that text to the limit, so the
+            // prefix it adds comes out of the room. Otherwise a one-line
+            // error that fits on its own can be cut away whole.
+            let room = error_room(limit);
+            // The error is what the caller needs, whole if it fits at all:
+            // what goes in front of it gives way first.
+            let want = error.len();
+            let over = |p: &str, n: &str| limit != usize::MAX && p.len() + n.len() + want > room;
+            if over(&prefix, &note) {
+                prefix.clear();
+            }
+            if over(&prefix, &note) {
+                note.clear();
+            }
+            let delivered = carries_notice(&prefix);
+            let text = hard_cut(format!("{prefix}{note}{error}"), room);
+            // When the limit is not larger than the prefix, no error text
+            // could follow it within the limit, and the formatted error
+            // would be one long line that compaction replaces with an
+            // omission marker. Return the start of the error as a plain
+            // result instead: it is within the limit, and it is error text.
+            if limit != usize::MAX && limit <= display_prefix_len() && !error.is_empty() {
+                return (ToolResult::success(hard_cut(error, limit)), false);
+            }
+            (ToolResult::error(text), delivered)
+        }
+        Outcome::Report {
+            header,
+            report,
+            metadata,
+        } => {
+            let mut header = header;
+            let want = MIN_REPORT_ROOM.min(report.len());
+            let over = |p: &str, n: &str, h: &str| {
+                limit != usize::MAX && p.len() + n.len() + h.len() + want > limit
+            };
+            if over(&prefix, &note, &header) {
+                prefix.clear();
+            }
+            if over(&prefix, &note, &header) {
+                note.clear();
+            }
+            if over(&prefix, &note, &header) {
+                header.clear();
+            }
+            let framing = prefix.len() + note.len() + header.len();
+            let body = fit_report(&report, MAX_REPORT_CHARS, limit.saturating_sub(framing));
+            let delivered = carries_notice(&prefix);
+            let out = hard_cut(format!("{prefix}{note}{header}{body}"), limit);
+            (ToolResult::success_with_metadata(out, metadata), delivered)
+        }
+    }
+}
+
+/// Which agent and model an error came from, so the parent can show them
+/// on a failed call too.
+type ErrorMetadata = Option<HashMap<String, serde_json::Value>>;
+
+/// `result` with `metadata` attached when it is an error without any.
+fn with_error_metadata(result: ToolResult, metadata: &ErrorMetadata) -> ToolResult {
+    match (result, metadata) {
+        (
+            ToolResult::Error {
+                error,
+                metadata: None,
+            },
+            Some(metadata),
+        ) => ToolResult::error_with_metadata(error, metadata.clone()),
+        (other, _) => other,
+    }
+}
+
+impl TaskTool {
+    /// Run the call. The string is the note about a skipped file, if one
+    /// applies; the map names the agent and model, once they are known.
+    async fn execute_attached(
+        &self,
+        params: TaskParams,
+        cancel_token: Option<CancellationToken>,
+        link: &ParentLink,
+    ) -> (String, Outcome, ErrorMetadata) {
         let name = params
             .agent
             .as_deref()
@@ -373,66 +640,92 @@ impl Tool for TaskTool {
             if let Some(problem) = self.catalog.problem_for(name) {
                 error.push_str(&format!(". A file for it could not be used: {problem}"));
             }
-            return ToolResult::error(error);
+            return (String::new(), Outcome::Error(error), None);
         };
         if params.task.trim().is_empty() {
-            return ToolResult::error("'task' must not be empty".to_string());
+            return (
+                String::new(),
+                Outcome::Error("'task' must not be empty".to_string()),
+                None,
+            );
         }
+        // A file that would have defined this agent was skipped: say why,
+        // since a lower-priority definition runs instead. The note goes on
+        // every result of the call, errors included.
+        let note = self
+            .catalog
+            .skipped_before(def)
+            .map(|problem| format!("[note: a file for '{name}' was skipped: {problem}]"))
+            .unwrap_or_default();
 
         if params.background && !link.can_wait {
-            return ToolResult::error(format!(
-                "this agent has no {TASK_WAIT_TOOL_NAME} tool, so a background result could not be collected; call {TASK_TOOL_NAME} without 'background'"
-            ));
+            return (
+                note,
+                Outcome::Error(format!(
+                    "this agent has no {TASK_WAIT_TOOL_NAME} tool, so a background result could not be collected; call {TASK_TOOL_NAME} without 'background'"
+                )),
+                None,
+            );
         }
 
         let parent_model = link.brain.read().await.current_model();
         let chosen = match choose_model(def, self.models.as_ref(), parent_model) {
             Ok(chosen) => chosen,
-            Err(error) => return ToolResult::error(error),
+            Err(error) => return (note, Outcome::Error(error), None),
         };
+        // Say which model it ran on, failed or not.
+        let error_metadata = Some(HashMap::from([
+            ("agent".to_string(), serde_json::json!(def.name)),
+            ("model".to_string(), serde_json::json!(chosen.label())),
+        ]));
+        // A place in the running count, held until the subagent ends.
         let slot = match self.subagents.try_acquire() {
             Ok(slot) => slot,
-            Err(full) => return ToolResult::error(full.to_string()),
+            Err(full) => return (note, Outcome::Error(full.to_string()), error_metadata),
         };
 
         if params.background {
-            let result =
-                self.start_background(def, chosen, link.clone(), first_message(&params), slot);
-            return self.with_notices(result, &link);
+            let outcome = self.start_background(
+                def,
+                chosen,
+                link.clone(),
+                first_message(&params),
+                slot,
+                note.clone(),
+            );
+            return (note, outcome, error_metadata);
         }
 
-        let label = chosen.label();
-        let result = run_subagent(
-            &self.last_child_events,
+        // Invalidated however the call ends: before it returns, or when it
+        // is dropped (cancelled).
+        let reset = ReadCacheReset::new(link);
+        let cancel = cancel_token.unwrap_or_default();
+        let outcome = run_subagent(
+            &self.hooks(),
             def,
             chosen,
-            &link,
+            link,
             first_message(&params),
-            cancel_token.unwrap_or_default(),
+            cancel.clone(),
             false,
         )
         .await;
         drop(slot);
-        // Say which model it ran on, failed or not.
-        let result = match result {
-            ToolResult::Error {
-                error,
-                metadata: None,
-            } => ToolResult::error_with_metadata(
-                error,
-                HashMap::from([
-                    ("agent".to_string(), serde_json::json!(def.name)),
-                    ("model".to_string(), serde_json::json!(label)),
-                ]),
-            ),
-            other => other,
-        };
-        self.with_notices(result, &link)
+        // Done before the result reaches the parent, so its next `read`
+        // cannot be served from before the subagent's edits.
+        reset.reset().await;
+        (
+            note,
+            cancelled_if_stopped(outcome, &cancel, def),
+            error_metadata,
+        )
     }
-}
 
-impl TaskTool {
-    /// Start the subagent in the background and say how to collect it.
+    /// Start the subagent in the background and say how to collect it. The
+    /// parent's read cache stays out of use until it ends, as for a
+    /// blocking call; its result, collected with `task_wait`, is fitted to
+    /// the output limit with the skipped-file `note` in front, like a
+    /// blocking result.
     fn start_background(
         &self,
         def: &SubagentDefinition,
@@ -440,19 +733,33 @@ impl TaskTool {
         link: ParentLink,
         goal: String,
         slot: super::background::Slot,
-    ) -> ToolResult {
+        note: String,
+    ) -> Outcome {
         let label = chosen.label();
         let def = def.clone();
-        let hook = self.last_child_events.clone();
+        let hooks = self.hooks();
         let events = link.public_event_tx.clone();
         let start_events = link.public_event_tx.clone();
         let agent = def.name.clone();
+        let error_metadata: ErrorMetadata = Some(HashMap::from([
+            ("agent".to_string(), serde_json::json!(def.name)),
+            ("model".to_string(), serde_json::json!(label)),
+        ]));
+        // Suspended now, before the parent can read again; lifted when the
+        // subagent ends, or by the drop if it never runs.
+        let reset = ReadCacheReset::new(&link);
         let info = self.subagents.spawn(
             &agent,
             &label,
             slot,
             move |cancel| async move {
-                run_subagent(&hook, &def, chosen, &link, goal, cancel, true).await
+                let outcome =
+                    run_subagent(&hooks, &def, chosen, &link, goal, cancel.clone(), true).await;
+                reset.reset().await;
+                let outcome = cancelled_if_stopped(outcome, &cancel, &def);
+                let limit = output_limit_bytes(&link.compaction_config);
+                let (result, _) = finish(outcome, &note, &[], limit);
+                with_error_metadata(result, &error_metadata)
             },
             move |info, result| {
                 let outcome = match result {
@@ -494,39 +801,90 @@ impl TaskTool {
         metadata.insert("agent".to_string(), serde_json::json!(info.agent));
         metadata.insert("model".to_string(), serde_json::json!(info.model));
         metadata.insert("background".to_string(), serde_json::json!(true));
-        ToolResult::success_with_metadata(
-            format!(
-                "[subagent {} · {} · background task {}]\n\nStarted in the background. Collect its report with {TASK_WAIT_TOOL_NAME} (ids: [\"{}\"]).",
-                info.agent, info.model, info.id, info.id
+        Outcome::Report {
+            header: format!(
+                "[subagent {} · {} · background task {}]\n\n",
+                info.agent, info.model, info.id
+            ),
+            report: format!(
+                "Started in the background. Collect its report with {TASK_WAIT_TOOL_NAME} (ids: [\"{}\"]).",
+                info.id
             ),
             metadata,
-        )
+        }
+    }
+
+    /// Format a result with the catalog notices in front of it, when there
+    /// is no event channel to show them on and nobody has had them yet.
+    /// `format` gets the notices and says whether they made it into the
+    /// result. They are claimed only when a result carries them, in one
+    /// atomic step; if another call claimed them first, the result is
+    /// formatted again without them. A call that ends without a result, or
+    /// whose result had no room for them, leaves them for the next one.
+    pub(crate) fn with_notices(
+        &self,
+        link: &ParentLink,
+        mut format: impl FnMut(&[String]) -> (ToolResult, bool),
+    ) -> ToolResult {
+        let candidates: &[String] =
+            if link.public_event_tx.is_some() || self.notices_reported.load(Ordering::SeqCst) {
+                &[]
+            } else {
+                self.catalog.notices()
+            };
+        let (result, delivered) = format(candidates);
+        if candidates.is_empty() || !delivered {
+            return result;
+        }
+        if self.notices_reported.swap(true, Ordering::SeqCst) {
+            return format(&[]).0;
+        }
+        result
     }
 }
 
-impl TaskTool {
-    /// Put the catalog notices in front of the first result, when there is
-    /// no event channel to show them on (the agent is driven without one).
-    fn with_notices(&self, result: ToolResult, link: &ParentLink) -> ToolResult {
-        use std::sync::atomic::Ordering;
-        if link.public_event_tx.is_some()
-            || self.catalog.notices().is_empty()
-            || self.notices_reported.swap(true, Ordering::SeqCst)
-        {
-            return result;
+/// The lines joined, within `max_bytes`: all of them if they fit, else as
+/// many whole lines as fit together with a closing "[N more notices not
+/// shown]" line, else whole lines without the marker. Empty if not even one
+/// line fits.
+pub(crate) fn cap_lines(lines: &[String], max_bytes: usize) -> String {
+    let n = lines.len();
+    let all = lines.join("\n");
+    if all.len() <= max_bytes {
+        return all;
+    }
+    for kept in (0..n).rev() {
+        let marker = format!("[{} more notices not shown]", n - kept);
+        let candidate = if kept == 0 {
+            marker
+        } else {
+            format!("{}\n{marker}", lines[..kept].join("\n"))
+        };
+        if candidate.len() <= max_bytes {
+            return candidate;
         }
-        let header = self.catalog.notices().join("\n");
-        match result {
-            ToolResult::Success { output, metadata } => ToolResult::Success {
-                output: format!("{header}\n\n{output}"),
-                metadata,
-            },
-            ToolResult::Error { error, metadata } => ToolResult::Error {
-                error: format!("{header}\n\n{error}"),
-                metadata,
-            },
-            other => other,
+    }
+    for kept in (1..n).rev() {
+        let head = lines[..kept].join("\n");
+        if head.len() <= max_bytes {
+            return head;
         }
+    }
+    String::new()
+}
+
+/// The reset can wait; a cancel that came in meanwhile still counts, since
+/// the caller has stopped waiting for a report.
+fn cancelled_if_stopped(
+    outcome: Outcome,
+    cancel: &CancellationToken,
+    def: &SubagentDefinition,
+) -> Outcome {
+    match outcome {
+        Outcome::Report { .. } if cancel.is_cancelled() => {
+            Outcome::Error(format!("subagent '{}' was cancelled", def.name))
+        }
+        other => other,
     }
 }
 
@@ -569,19 +927,21 @@ pub(crate) fn subagent_prompt_template(def: &SubagentDefinition, tools: &[String
     )
 }
 
-/// A subagent's tools: new instances of the per-agent ones, and the
-/// parent's own instances of the others.
-struct SubagentToolset {
-    fresh: Vec<Box<dyn AnyTool>>,
-    shared: Vec<Arc<dyn AnyTool>>,
+/// A subagent's tools: new instances of the per-agent ones (over the
+/// subagent's own operation log), and the parent's own instances of the
+/// others.
+pub(crate) struct SubagentToolset {
+    pub(crate) fresh: Vec<Box<dyn AnyTool>>,
+    pub(crate) shared: Vec<Arc<dyn AnyTool>>,
 }
 
 /// The tools a subagent gets: those it asks for (or the default set) that
 /// the parent has too.
-fn subagent_tools(
+pub(crate) fn subagent_tools(
     def: &SubagentDefinition,
     link: &ParentLink,
     todo_storage: &Arc<TodoStorage>,
+    fs_log: &Arc<FsOperationLog>,
 ) -> SubagentToolset {
     let wanted: Vec<&str> = match &def.tools {
         Some(tools) => tools.iter().map(String::as_str).collect(),
@@ -591,15 +951,22 @@ fn subagent_tools(
 
     let mut fresh: Vec<Box<dyn AnyTool>> = Vec::new();
     let mut shared: Vec<Arc<dyn AnyTool>> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     for name in wanted {
-        if name == TASK_TOOL_NAME || !parent_has.contains(name) {
+        let name = runtime_tool_name(name);
+        // Each tool once: a repeated name would offer the model two
+        // identical tools (and two identical schemas in structured output).
+        if !seen.insert(name) {
+            continue;
+        }
+        if TASK_TOOL_FAMILY.contains(&name) || !parent_has.contains(name) {
             tracing::debug!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), tool = %name, "tool not given: the parent agent does not have it");
             continue;
         }
         if PER_AGENT_TOOLS.contains(&name) {
             if let Some(tool) = create_tool(
                 name,
-                link.fs_operation_log.clone(),
+                fs_log.clone(),
                 todo_storage.clone(),
                 &link.compaction_config.find_exclude_patterns,
                 &Default::default(),
@@ -611,6 +978,50 @@ fn subagent_tools(
         }
     }
     SubagentToolset { fresh, shared }
+}
+
+/// The name a tool registers under, for a name a definition may ask for.
+/// They match except for `skills`, whose tool is called `skill`.
+fn runtime_tool_name(name: &str) -> &str {
+    match name {
+        "skills" => "skill",
+        other => other,
+    }
+}
+
+/// Keeps the parent's `read` cache out of use while a subagent runs, and
+/// invalidates it afterwards: a subagent may edit any file, so a cached
+/// read may hold contents from before its edits. The cache is suspended
+/// when this is created. [`Self::reset`] clears it and lifts the suspension
+/// before the call returns; if the call is dropped first (cancelled), the
+/// drop does the same as far as it can without awaiting, and no cached read
+/// is served until the clear has happened.
+struct ReadCacheReset {
+    cache: ToolCache,
+    done: bool,
+}
+
+impl ReadCacheReset {
+    fn new(link: &ParentLink) -> Self {
+        let cache = link.tool_cache.clone();
+        cache.suspend_reads();
+        Self { cache, done: false }
+    }
+
+    async fn reset(mut self) {
+        // Dropped while waiting for the clear: the drop path finishes it.
+        self.cache.invalidate_reads().await;
+        self.done = true;
+        self.cache.end_suspension();
+    }
+}
+
+impl Drop for ReadCacheReset {
+    fn drop(&mut self) {
+        if !self.done {
+            self.cache.resume_reads_now();
+        }
+    }
 }
 
 /// Terminates the subagent if the `task` call is dropped before it ends
@@ -638,14 +1049,14 @@ impl Drop for ChildGuard {
 }
 
 async fn run_subagent(
-    #[cfg_attr(not(test), allow(unused_variables))] hook: &ChildEventsHook,
+    #[cfg_attr(not(test), allow(unused_variables))] hooks: &ChildHooks,
     def: &SubagentDefinition,
     chosen: ChosenModel,
     link: &ParentLink,
     goal: String,
     cancel: CancellationToken,
     background: bool,
-) -> ToolResult {
+) -> Outcome {
     let label = chosen.label();
 
     // Permissions: what the parent has right now, never more. Without an
@@ -658,7 +1069,10 @@ async fn run_subagent(
     let forward_prompts = !claims.is_non_interactive() && !claims.is_sudo();
 
     let todo_storage = Arc::new(TodoStorage::new());
-    let toolset = subagent_tools(def, link, &todo_storage);
+    // The subagent's own log: its edits are verified in its own loop, and
+    // it cannot drain the parent's pending edits or use the parent's reads.
+    let child_log = Arc::new(FsOperationLog::new());
+    let toolset = subagent_tools(def, link, &todo_storage, &child_log);
     let tool_names: Vec<String> = toolset
         .fresh
         .iter()
@@ -687,20 +1101,28 @@ async fn run_subagent(
         .set_todo_storage(todo_storage);
     builder.compaction_config = link.compaction_config.clone();
     builder.verification_config = link.verification_config.clone();
-    builder.fs_operation_log = link.fs_operation_log.clone();
+    builder.fs_operation_log = child_log;
     if let Some(dir) = &link.working_dir {
         builder = builder.working_dir(dir.clone());
     }
     let mut child = builder.build();
     child.method = link.method;
+    // A headless refusal ends the subagent's turn, as a denial does: it does
+    // not go on to another model request.
+    child.tool_ctx.stop_on_headless_denial = true;
 
     let mut events = child.watch();
     let controller = child.controller();
     #[cfg(test)]
     if let Some(tx) = child.tool_ctx.public_event_tx.clone() {
-        *hook.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        *hooks.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
     }
     let child_internal = child.tool_ctx.internal_tx.clone();
+    #[cfg(test)]
+    {
+        *hooks.internal.lock().unwrap_or_else(|p| p.into_inner()) = Some(child_internal.clone());
+        *hooks.controller.lock().unwrap_or_else(|p| p.into_inner()) = Some(controller.clone());
+    }
     let mut parent_internal = link.internal_tx.subscribe();
     let mut guard = ChildGuard {
         controller: Some(controller.clone()),
@@ -710,42 +1132,83 @@ async fn run_subagent(
     let run = tokio::spawn(async move { child.run().await });
     tokio::pin!(run);
 
-    let mut forwarded: HashSet<String> = HashSet::new();
+    let mut gate = PromptGate::new(forward_prompts);
     let mut model_error: Option<String> = None;
     let mut denied = false;
+    let mut headless_refused = false;
     let mut released = false;
     let mut cancelled = false;
-    let mut lagged = false;
     let mut events_open = true;
+    // When to abort the subagent's task if it has not ended after a lag.
+    let mut abort_at: Option<tokio::time::Instant> = None;
 
     let outcome = loop {
+        // In this order: the end, the abort timer and the parent's cancel
+        // come before the subagent's events, so a subagent that never stops
+        // emitting cannot hold them off; and events come before the
+        // parent's answers, because a lag must be seen before any answer
+        // is passed on.
         tokio::select! {
+            biased;
             joined = &mut run => break joined,
+            _ = tokio::time::sleep_until(abort_at.unwrap_or_else(tokio::time::Instant::now)), if abort_at.is_some() => {
+                // `terminate` failed or the subagent did not stop in time.
+                abort_at = None;
+                run.abort();
+            },
+            _ = cancel.cancelled(), if !cancelled => {
+                cancelled = true;
+                // Close the prompt gate first: a prompt the subagent had
+                // already queued is denied, not shown to the parent's user
+                // while the subagent winds down.
+                stop_after_lag(&mut gate, &child_internal, &controller, &mut abort_at).await;
+            },
             event = events.recv(), if events_open => match event {
                 Ok(event) => handle_event(
                     event,
                     def,
                     link,
-                    forward_prompts,
-                    &mut forwarded,
+                    &mut gate,
+                    &child_internal,
                     &mut model_error,
                     &mut denied,
+                    &mut headless_refused,
                     &mut released,
                     &controller,
                 ).await,
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
-                    // Events were dropped, possibly a permission prompt. The
-                    // subagent would then wait for an answer nobody was
-                    // shown: stop it now instead.
                     tracing::warn!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), missed, "subagent events missed; stopping it");
-                    lagged = true;
-                    let _ = controller.terminate().await;
+                    stop_after_lag(&mut gate, &child_internal, &controller, &mut abort_at).await;
                 }
                 Err(broadcast::error::RecvError::Closed) => events_open = false,
             },
-            answer = parent_internal.recv(), if forward_prompts => {
+            answer = parent_internal.recv(), if gate.takes_answers() => {
                 if let Ok(InternalAgentEvent::PermissionResponseReceived { request_id, response }) = answer {
-                    if forwarded.remove(&request_id) {
+                    // Read every event the subagent has sent so far before
+                    // passing an answer on: if some were missed, the answer
+                    // must not reach it.
+                    loop {
+                        match events.try_recv() {
+                            Ok(event) => handle_event(
+                                event,
+                                def,
+                                link,
+                                &mut gate,
+                                &child_internal,
+                                &mut model_error,
+                                &mut denied,
+                                &mut headless_refused,
+                                &mut released,
+                                &controller,
+                            ).await,
+                            Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                                tracing::warn!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), missed, "subagent events missed; stopping it");
+                                stop_after_lag(&mut gate, &child_internal, &controller, &mut abort_at).await;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if gate.answer(&request_id) {
                         let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
                             request_id,
                             response,
@@ -753,65 +1216,59 @@ async fn run_subagent(
                     }
                 }
             },
-            _ = cancel.cancelled(), if !cancelled => {
-                cancelled = true;
-                let _ = controller.terminate().await;
-            }
         }
     };
     guard.disarm();
+    // Cancelled while the subagent was ending: the join was seen first.
+    cancelled |= cancel.is_cancelled();
 
     // Events emitted right before the end (a model error, for one).
-    while let Ok(event) = events.try_recv() {
-        match event {
-            AgentEvent::BrainResult {
-                thought: Err(error),
-                ..
-            } => {
-                model_error.get_or_insert(error.to_string());
-            }
-            AgentEvent::ToolCallCompleted { result, .. } if result.is_denied() => denied = true,
-            _ => {}
-        }
-    }
+    let mut lagged = gate.lagged();
+    drain_trailing_events(
+        &mut events,
+        &mut model_error,
+        &mut denied,
+        &mut headless_refused,
+        &mut lagged,
+    );
 
     tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), cancelled, failed = model_error.is_some(), "subagent finished");
 
     if cancelled {
-        return ToolResult::error(format!("subagent '{}' was cancelled", def.name));
+        return Outcome::Error(format!("subagent '{}' was cancelled", def.name));
     }
     if lagged {
-        return ToolResult::error(format!(
+        return Outcome::Error(format!(
             "subagent '{}' was stopped: some of its events were missed, possibly a permission prompt",
             def.name
         ));
     }
+    // A denied tool call ends the subagent's turn, as it does the
+    // parent's, and there is nobody to tell it what to do instead. Text it
+    // wrote next to the denied call is narration, not a report. A call
+    // refused because the session is non-interactive counts the same: the
+    // subagent is stopped, and the call returns an error, not a report of
+    // work that was refused.
+    if denied && model_error.is_none() {
+        return Outcome::Error(denied_message(&def.name, headless_refused));
+    }
     let result = match outcome {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
-            return ToolResult::error(format!("subagent '{}' failed: {error}", def.name))
+            return Outcome::Error(format!("subagent '{}' failed: {error}", def.name))
         }
         Err(join_error) => {
-            return ToolResult::error(format!("subagent '{}' failed: {join_error}", def.name))
+            return Outcome::Error(format!("subagent '{}' failed: {join_error}", def.name))
         }
     };
     if let Some(error) = model_error {
-        return ToolResult::error(format!(
+        return Outcome::Error(format!(
             "subagent '{}' stopped on a model error: {error}",
             def.name
         ));
     }
     let Some(report) = last_report(&result.trace) else {
-        // A denied tool call ends the subagent's turn, as it does the
-        // parent's, and there is nobody to tell it what to do instead.
-        return ToolResult::error(if denied {
-            format!(
-                "subagent '{}' stopped: a tool call it needed was denied",
-                def.name
-            )
-        } else {
-            format!("subagent '{}' finished without a report", def.name)
-        });
+        return Outcome::Error(format!("subagent '{}' finished without a report", def.name));
     };
 
     let mut metadata = HashMap::new();
@@ -821,27 +1278,210 @@ async fn run_subagent(
         "model_source".to_string(),
         serde_json::json!(chosen.source.to_string()),
     );
-    ToolResult::success_with_metadata(
-        format!(
-            "[subagent {} · {} ({})]\n\n{}",
-            def.name,
-            label,
-            chosen.source,
-            truncate_report(&report, MAX_REPORT_CHARS)
-        ),
+    // Sized by `finish`, once what goes around it is known.
+    let header = format!(
+        "[subagent {} · {} ({})]\n\n",
+        def.name, label, chosen.source
+    );
+    Outcome::Report {
+        header,
+        report,
         metadata,
-    )
+    }
+}
+
+/// The error for a subagent stopped by a denied tool call.
+pub(crate) fn denied_message(agent: &str, headless: bool) -> String {
+    let hint = if headless {
+        " (this session is non-interactive; pass --yes to allow it)"
+    } else {
+        ""
+    };
+    format!("subagent '{agent}' stopped: a tool call it needed was denied{hint}")
+}
+
+/// Note put after a report that is cut where the full note does not fit.
+const SHORT_TRUNCATION_NOTE: &str = "\n\n[truncated]";
+
+/// `report` whole if it fits `max_chars` characters and `room` bytes,
+/// otherwise cut so that the cut text and its note never exceed `room`:
+/// the full note when it leaves room for text, a short one when only that
+/// fits, none when not even the short one does.
+pub(crate) fn fit_report(report: &str, max_chars: usize, room: usize) -> String {
+    let total = report.chars().count();
+    if total <= max_chars && report.len() <= room {
+        return report.to_string();
+    }
+    // Longest the full note can be: it never shows more than `total`.
+    let full = truncation_note(total, total).len();
+    if room > full {
+        return truncate_report_within(report, max_chars, room - full);
+    }
+    if room > SHORT_TRUNCATION_NOTE.len() {
+        let (head, _) = cut_report(report, max_chars, room - SHORT_TRUNCATION_NOTE.len());
+        return format!("{head}{SHORT_TRUNCATION_NOTE}");
+    }
+    cut_report(report, max_chars, room).0.to_string()
+}
+
+/// The longest start of `report` within `max_chars` characters and
+/// `max_bytes` bytes (cut on a character boundary), and its length in
+/// characters.
+fn cut_report(report: &str, max_chars: usize, max_bytes: usize) -> (&str, usize) {
+    let mut end = 0;
+    let mut kept = 0;
+    for (index, c) in report.char_indices() {
+        if kept == max_chars || index + c.len_utf8() > max_bytes {
+            break;
+        }
+        end = index + c.len_utf8();
+        kept += 1;
+    }
+    (&report[..end], kept)
+}
+
+fn truncation_note(kept: usize, total: usize) -> String {
+    format!("\n\n[report truncated: {kept} of {total} characters shown]")
+}
+
+/// How long a subagent gets to stop after a lag before its task is aborted.
+const LAG_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Close the prompt gate and stop the subagent: used when events were
+/// dropped and when the parent cancels.
+///
+/// Events were dropped, possibly a permission prompt. The subagent would
+/// then wait for an answer nobody was shown: stop it now instead. Prompts
+/// already shown are denied, so a later approval cannot run a tool after
+/// events were missed, and no prompt or answer is passed on again.
+async fn stop_after_lag(
+    gate: &mut PromptGate,
+    child_internal: &broadcast::Sender<InternalAgentEvent>,
+    controller: &AgentController,
+    abort_at: &mut Option<tokio::time::Instant>,
+) {
+    let Some(pending) = gate.lag() else {
+        return;
+    };
+    for request_id in pending {
+        let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
+            request_id,
+            response: PermissionResponse::Forbidden,
+        });
+    }
+    *abort_at = Some(match controller.terminate().await {
+        Ok(()) => tokio::time::Instant::now() + LAG_STOP_GRACE,
+        Err(_) => tokio::time::Instant::now(),
+    });
+}
+
+/// Which of a subagent's permission prompts go to the parent's user, and
+/// which answers come back. Fails closed: once events were missed, no
+/// prompt is forwarded and no answer is passed on, ever.
+#[derive(Debug)]
+pub(crate) struct PromptGate {
+    forward: bool,
+    lagged: bool,
+    forwarded: HashSet<String>,
+}
+
+impl PromptGate {
+    /// `forward`: whether prompts go to the parent at all.
+    pub(crate) fn new(forward: bool) -> Self {
+        Self {
+            forward,
+            lagged: false,
+            forwarded: HashSet::new(),
+        }
+    }
+
+    /// Whether a prompt may be shown to the parent's user now.
+    pub(crate) fn may_forward(&self) -> bool {
+        self.forward && !self.lagged
+    }
+
+    /// Record a prompt shown to the parent's user.
+    pub(crate) fn forwarded(&mut self, request_id: &str) {
+        if self.may_forward() {
+            self.forwarded.insert(request_id.to_string());
+        }
+    }
+
+    /// Forget a prompt that could not be shown after all.
+    pub(crate) fn withdraw(&mut self, request_id: &str) {
+        self.forwarded.remove(request_id);
+    }
+
+    /// Whether answers from the parent are still read.
+    pub(crate) fn takes_answers(&self) -> bool {
+        self.may_forward()
+    }
+
+    /// Whether the answer to `request_id` goes to the subagent: only for a
+    /// prompt that was shown, once, and never after a lag.
+    pub(crate) fn answer(&mut self, request_id: &str) -> bool {
+        !self.lagged && self.forwarded.remove(request_id)
+    }
+
+    /// Events were missed. The first time, the prompts still waiting for an
+    /// answer (to be denied); `None` after that.
+    pub(crate) fn lag(&mut self) -> Option<Vec<String>> {
+        if self.lagged {
+            return None;
+        }
+        self.lagged = true;
+        let mut pending: Vec<String> = self.forwarded.drain().collect();
+        pending.sort();
+        Some(pending)
+    }
+
+    pub(crate) fn lagged(&self) -> bool {
+        self.lagged
+    }
+}
+
+/// Read what is left on the subagent's event channel once it ended. A lag
+/// here also means events were missed (a trailing model error or denial
+/// among them, perhaps), as it does while the subagent runs.
+pub(crate) fn drain_trailing_events(
+    events: &mut broadcast::Receiver<AgentEvent>,
+    model_error: &mut Option<String>,
+    denied: &mut bool,
+    headless_refused: &mut bool,
+    lagged: &mut bool,
+) {
+    loop {
+        match events.try_recv() {
+            Ok(AgentEvent::BrainResult {
+                thought: Err(error),
+                ..
+            }) => {
+                model_error.get_or_insert(error.to_string());
+            }
+            Ok(AgentEvent::ToolCallCompleted { result, .. }) if result.is_denied() => {
+                *denied = true
+            }
+            Ok(AgentEvent::ToolCallCompleted { result, .. }) if result.is_headless_denial() => {
+                *denied = true;
+                *headless_refused = true;
+            }
+            Ok(_) => {}
+            Err(broadcast::error::TryRecvError::Lagged(_)) => *lagged = true,
+            Err(_) => break,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_event(
+pub(crate) async fn handle_event(
     event: AgentEvent,
     def: &SubagentDefinition,
     link: &ParentLink,
-    forward_prompts: bool,
-    forwarded: &mut HashSet<String>,
+    gate: &mut PromptGate,
+    child_internal: &broadcast::Sender<InternalAgentEvent>,
     model_error: &mut Option<String>,
     denied: &mut bool,
+    headless_refused: &mut bool,
     released: &mut bool,
     controller: &AgentController,
 ) {
@@ -865,40 +1505,86 @@ async fn handle_event(
         AgentEvent::ToolCallCompleted { result, .. } if result.is_denied() => {
             *denied = true;
         }
+        AgentEvent::ToolCallCompleted { result, .. } if result.is_headless_denial() => {
+            // Refused for lack of anyone to ask: as good as denied. Stop
+            // the subagent now rather than let it carry on without the
+            // tool and report success.
+            *denied = true;
+            *headless_refused = true;
+            let _ = controller.terminate().await;
+        }
         AgentEvent::PermissionRequired {
             request_id,
             mut request,
-        } if forward_prompts => {
-            if let Some(tx) = &link.public_event_tx {
+        } if gate.may_forward() => {
+            let shown = link.public_event_tx.as_ref().is_some_and(|tx| {
                 request.operation = format!("subagent '{}': {}", def.name, request.operation);
-                forwarded.insert(request_id.clone());
-                let _ = tx.send(AgentEvent::PermissionRequired {
-                    request_id,
+                gate.forwarded(&request_id);
+                tx.send(AgentEvent::PermissionRequired {
+                    request_id: request_id.clone(),
                     request,
+                })
+                .is_ok()
+            });
+            if !shown {
+                // Nobody can see the prompt (no receiver left): deny it now
+                // instead of leaving the subagent waiting for an answer.
+                gate.withdraw(&request_id);
+                let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
+                    request_id,
+                    response: PermissionResponse::Forbidden,
                 });
             }
+        }
+        AgentEvent::PermissionRequired { request_id, .. } => {
+            // Not forwarded (events were missed): deny rather than wait.
+            let _ = child_internal.send(InternalAgentEvent::PermissionResponseReceived {
+                request_id,
+                response: PermissionResponse::Forbidden,
+            });
         }
         _ => {}
     }
 }
 
-/// Text of the last assistant message that has some.
-fn last_report(trace: &[ChatMessage]) -> Option<String> {
-    trace.iter().rev().find_map(|message| match message {
-        ChatMessage::Assistant {
-            content: Some(ChatMessageContent::Text(text)),
+/// The subagent's final reply: the text of the last assistant message with
+/// some, unless an assistant message after it (or the message itself) still
+/// asks for tool calls, which makes its text narration, not a report.
+pub(crate) fn last_report(trace: &[ChatMessage]) -> Option<String> {
+    for message in trace.iter().rev() {
+        let ChatMessage::Assistant {
+            content,
+            tool_calls,
             ..
-        } if !text.trim().is_empty() => Some(text.trim().to_string()),
-        _ => None,
-    })
+        } = message
+        else {
+            continue;
+        };
+        if tool_calls.as_ref().is_some_and(|calls| !calls.is_empty()) {
+            return None;
+        }
+        if let Some(ChatMessageContent::Text(text)) = content {
+            if !text.trim().is_empty() {
+                return Some(text.trim().to_string());
+            }
+        }
+    }
+    None
 }
 
 /// At most `max` characters of `report`, with a note when cut.
+#[cfg(test)]
 pub(crate) fn truncate_report(report: &str, max: usize) -> String {
+    truncate_report_within(report, max, usize::MAX)
+}
+
+/// At most `max_chars` characters and `max_bytes` bytes of `report` (cut on
+/// a character boundary), with a note when cut.
+pub(crate) fn truncate_report_within(report: &str, max_chars: usize, max_bytes: usize) -> String {
     let total = report.chars().count();
-    if total <= max {
+    if total <= max_chars && report.len() <= max_bytes {
         return report.to_string();
     }
-    let kept: String = report.chars().take(max).collect();
-    format!("{kept}\n\n[report truncated: {max} of {total} characters shown]")
+    let (head, kept) = cut_report(report, max_chars, max_bytes);
+    format!("{head}{}", truncation_note(kept, total))
 }
