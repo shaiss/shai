@@ -25,7 +25,7 @@
 //! * at most [`Subagents::max_running`] subagents of a session run at once;
 //!   over that a spawn is refused, and subagents never start subagents.
 
-use super::background::{Subagents, TaskInfo};
+use super::background::{EndStatus, Ended, Subagents, TaskInfo};
 use super::catalog::{notice_safe, notice_safe_bounded, SubagentCatalog, DEFAULT_AGENT};
 use super::definition::SubagentDefinition;
 use super::model::{choose_model, route_model, ChosenModel, ConfigModels, Routed, SubagentModels};
@@ -469,6 +469,10 @@ pub(crate) enum Outcome {
     },
 }
 
+/// The smallest tool-output limit a background launch accepts: room for
+/// any task id (`bg-` and up to 20 digits) at the start of the result.
+const MIN_LAUNCH_ROOM: usize = 24;
+
 /// The fewest bytes of report worth keeping when what goes around it has
 /// to be dropped to make room.
 const MIN_REPORT_ROOM: usize = 80;
@@ -708,6 +712,19 @@ impl TaskTool {
         };
 
         if params.background {
+            // The launch result must carry the task id, or the task could
+            // never be collected: refuse it rather than start it unnamed.
+            let limit = output_limit_bytes(&link.compaction_config);
+            if limit < MIN_LAUNCH_ROOM {
+                return (
+                    note,
+                    Outcome::Error(format!(
+                        "the tool-output limit ({limit} bytes) is too small to return a background task id; run '{}' without background",
+                        def.name
+                    )),
+                    None,
+                );
+            }
             let outcome = self.start_background(
                 def,
                 chosen,
@@ -766,6 +783,7 @@ impl TaskTool {
         cancel: &CancellationToken,
     ) -> Outcome {
         let label = chosen.label();
+        let launch_limit = output_limit_bytes(&link.compaction_config);
         let def = def.clone();
         let hooks = self.hooks();
         let events = link.public_event_tx.clone();
@@ -813,6 +831,13 @@ impl TaskTool {
                 .await;
                 reset.reset().await;
                 let outcome = cancelled_if_stopped(outcome, &cancel, &def);
+                // How it ended, decided here and kept apart from the text:
+                // cut to a small limit, an error can come back as plain text.
+                let status = match &outcome {
+                    _ if cancel.is_cancelled() => EndStatus::Cancelled,
+                    Outcome::Error(_) => EndStatus::Failed,
+                    Outcome::Report { .. } => EndStatus::Finished,
+                };
                 let limit = output_limit_bytes(&link.compaction_config);
                 let room = if limit == usize::MAX {
                     limit
@@ -820,17 +845,20 @@ impl TaskTool {
                     limit.saturating_sub(super::wait::WAIT_LINE_RESERVE)
                 };
                 let (result, _) = finish(outcome, &note, &[], room);
-                with_error_metadata(result, &error_metadata)
+                Ended {
+                    result: with_error_metadata(result, &error_metadata),
+                    status,
+                }
             },
-            move |info, result| {
-                let (outcome, hint) = match result {
-                    ToolResult::Success { .. } => ("finished", true),
-                    // A cancelled task is gone: there is nothing to collect.
-                    ToolResult::Error { error, .. } if error.ends_with("was cancelled") => {
-                        ("was cancelled", false)
-                    }
-                    ToolResult::Error { .. } => ("failed", true),
-                    ToolResult::Denied => ("was denied", true),
+            move |info, ended, retained| {
+                // Collection is offered only for a result that was kept: a
+                // cancel that removed the task first won, whatever the
+                // subagent did meanwhile.
+                let (outcome, hint) = match ended.status {
+                    _ if !retained => ("was cancelled", false),
+                    EndStatus::Cancelled => ("was cancelled", false),
+                    EndStatus::Finished => ("finished", true),
+                    EndStatus::Failed => ("failed", true),
                 };
                 tracing::info!(target: "agent::subagent", task = %info.id, agent = %notice_safe(&info.agent), outcome = %outcome, "background subagent ended");
                 if let Some(tx) = &events {
@@ -860,15 +888,31 @@ impl TaskTool {
         metadata.insert("agent".to_string(), serde_json::json!(info.agent));
         metadata.insert("model".to_string(), serde_json::json!(info.model));
         metadata.insert("background".to_string(), serde_json::json!(true));
+        let header = format!(
+            "[subagent {} · {} · background task {}]\n\n",
+            info.agent, info.model, info.id
+        );
+        let report = format!(
+            "{} started in the background. Collect its report with {TASK_WAIT_TOOL_NAME} (ids: [\"{}\"]).",
+            info.id, info.id
+        );
+        if launch_limit == usize::MAX || header.len() + report.len() <= launch_limit {
+            return Outcome::Report {
+                header,
+                report,
+                metadata,
+            };
+        }
+        // Short of room, the id must still get through whole: a shorter
+        // line with the id first, never one cut with a truncation marker.
+        let short = format!("{} started; collect it with {TASK_WAIT_TOOL_NAME}", info.id);
         Outcome::Report {
-            header: format!(
-                "[subagent {} · {} · background task {}]\n\n",
-                info.agent, info.model, info.id
-            ),
-            report: format!(
-                "Started in the background. Collect its report with {TASK_WAIT_TOOL_NAME} (ids: [\"{}\"]).",
-                info.id
-            ),
+            header: String::new(),
+            report: if short.len() <= launch_limit {
+                short
+            } else {
+                info.id.clone()
+            },
             metadata,
         }
     }

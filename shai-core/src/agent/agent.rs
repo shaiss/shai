@@ -861,7 +861,10 @@ impl AgentCore {
     }
 
     /// Handle an event
-    async fn handle_event(&mut self, event: InternalAgentEvent) -> Result<(), AgentError> {
+    pub(crate) async fn handle_event(
+        &mut self,
+        event: InternalAgentEvent,
+    ) -> Result<(), AgentError> {
         debug!(target: "agent::internal_event", event = ?event);
         match self.state {
             InternalAgentState::Starting => self.state_starting_handle_event(event).await,

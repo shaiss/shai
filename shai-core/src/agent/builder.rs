@@ -246,9 +246,9 @@ impl AgentBuilder {
 
     /// Add tool instances that are already shared with another agent.
     ///
-    /// A `TaskTool` is bound to the one agent that runs it, so it cannot be
-    /// shared: one passed here is ignored with a warning when the agent is
-    /// built.
+    /// A `TaskTool`, `TaskWaitTool` or `TaskCancelTool` is bound to the one
+    /// agent that runs it, so it cannot be shared: one passed here is
+    /// ignored with a warning when the agent is built.
     pub fn shared_tools(mut self, tools: Vec<Arc<dyn AnyTool>>) -> Self {
         self.shared_tools = tools;
         self
@@ -308,23 +308,26 @@ impl AgentBuilder {
             self.working_dir,
             todo_storage,
         );
-        // A TaskTool holds a link to the agent that runs it; sharing one
-        // would let a later agent rebind it under the first one.
+        // A TaskTool holds a link to the agent that runs it, and its
+        // companions are bound to that agent's background tasks; sharing one
+        // would let a later agent rebind it under the first one, or act on
+        // the first one's tasks. Each agent gets its own.
         agent
             .tool_ctx
             .available_tools
             .extend(self.shared_tools.into_iter().filter(|t| {
-                let task = t
-                    .as_any()
-                    .downcast_ref::<crate::tools::TaskTool>()
-                    .is_some();
-                if task {
+                let any = t.as_any();
+                let bound = any.downcast_ref::<crate::tools::TaskTool>().is_some()
+                    || any.downcast_ref::<crate::tools::TaskWaitTool>().is_some()
+                    || any.downcast_ref::<crate::tools::TaskCancelTool>().is_some();
+                if bound {
                     tracing::warn!(
                         target: "agent::subagent",
-                        "a TaskTool cannot be shared between agents; ignored"
+                        tool = %t.name(),
+                        "a task tool cannot be shared between agents; ignored"
                     );
                 }
-                !task
+                !bound
             }));
         agent.redaction_secrets = self.redaction_secrets;
         agent

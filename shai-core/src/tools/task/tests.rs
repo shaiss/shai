@@ -1971,6 +1971,8 @@ fn the_whole_result_never_exceeds_the_limit_however_small() {
                     other => panic!("limit {limit}: unexpected {other:?}"),
                 };
                 assert!(text.len() <= limit, "limit {limit}");
+                // And what reaches the model, prefix included.
+                assert!(result.to_string().len() <= limit, "limit {limit}: {result}");
             }
         }
     }
@@ -2488,6 +2490,8 @@ fn an_error_keeps_its_reason_when_room_is_short() {
             other => panic!("limit {limit}: unexpected {other:?}"),
         };
         assert!(out.len() <= limit, "limit {limit}: {out:?}");
+        // And what reaches the model, prefix included.
+        assert!(result.to_string().len() <= limit, "limit {limit}: {result}");
         // The reason is there whenever it could be: nothing in front of it
         // may push it out.
         let room = if limit > display_prefix {
@@ -2864,6 +2868,10 @@ async fn the_prompt_lists_exactly_the_subagents_tools() {
         prompt.contains("report \"I don't have tool X\""),
         "{prompt}"
     );
+    // What it is offered matches what it is told.
+    let mut offered = served[0].tools.clone();
+    offered.sort();
+    assert_eq!(offered, vec!["ls", "read"]);
     let bare = system_prompt(&served[1]);
     assert!(bare.contains("You have no tools at all."), "{bare}");
     assert!(served[1].tools.is_empty());
@@ -3697,15 +3705,27 @@ async fn a_task_wait_result_fits_the_limit_and_keeps_what_does_not_fit() {
     let out = output(&waited);
     assert!(out.len() <= 500, "{} bytes: {out}", out.len());
     let meta = waited.metadata().unwrap();
-    let shown = meta["finished"].as_array().unwrap().len();
-    let held: Vec<String> = meta["held_back"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect();
-    assert!(shown >= 1 && !held.is_empty(), "{meta:?}");
-    assert_eq!(shown + held.len(), 3);
+    let ids_in = |key: &str| -> Vec<String> {
+        meta[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    };
+    let finished = ids_in("finished");
+    let held = ids_in("held_back");
+    assert!(!finished.is_empty() && !held.is_empty(), "{meta:?}");
+    // Every task exactly once, in one list or the other.
+    let mut all: Vec<String> = finished.iter().chain(&held).cloned().collect();
+    all.sort();
+    let mut want = ids.clone();
+    want.sort();
+    assert_eq!(all, want, "{meta:?}");
+    assert_eq!(out.matches(&report).count(), finished.len(), "{out}");
+    for id in &finished {
+        assert!(out.contains(&format!("[task {id} · finished]\n")), "{out}");
+    }
     for id in &held {
         assert!(
             out.contains(&format!("[task {id} · finished, not shown")),
@@ -4029,4 +4049,248 @@ async fn an_ignored_project_model_still_gets_a_suggestion_and_is_never_asked_for
     assert_eq!(script.served_by(), vec!["router", "fast"]);
     let (system, _) = system_and_user(&script.served()[0]);
     assert!(!system.contains("pinned"), "{system}");
+}
+
+// ---- review round 3 ----
+
+/// The end notices of the session's background tasks, until one contains
+/// `want` (or 2 s pass).
+async fn notices_until(
+    events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+    want: &str,
+) -> Vec<String> {
+    let mut notices = Vec::new();
+    for _ in 0..200 {
+        notices.extend(notices_of(events));
+        if notices.iter().any(|n| n.contains(want)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    notices
+}
+
+#[tokio::test]
+async fn a_failure_stays_a_failure_at_a_small_limit() {
+    // 80 bytes: the background result has 32, less than the error prefix,
+    // so its text comes back as plain text. It is still a failure.
+    let child = Script::with_replies(vec![Reply::Fail("bad request")]);
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("slow", "model: slow\n", "s")],
+        models_on(&[("slow", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.tool_ctx.compaction_config.max_output_chars = 80;
+    let mut events = parent.agent.watch();
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "slow", "task": "t", "background": true}))
+            .await,
+    );
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+    let notices = notices_until(&mut events, "bg-1 (slow) ").await;
+    assert!(
+        notices.iter().any(
+            |n| n == "subagents: background task bg-1 (slow) failed; collect it with task_wait"
+        ),
+        "{notices:?}"
+    );
+    let out = output(&parent.wait(serde_json::json!({"ids": ["bg-1"]})).await);
+    assert!(out.starts_with("[task bg-1 · failed]"), "{out}");
+    assert!(out.len() <= 80, "{out}");
+}
+
+#[tokio::test]
+async fn a_cancel_is_a_cancel_at_a_small_limit() {
+    // 100 bytes: the cancel error is cut, and must not read as a failure
+    // with a report to collect.
+    let held = Arc::new(AtomicBool::new(false));
+    let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("a-slow-agent-with-a-long-name", "model: slow\n", "s")],
+        models_on(&[("slow", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.tool_ctx.compaction_config.max_output_chars = 100;
+    let mut events = parent.agent.watch();
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "a-slow-agent-with-a-long-name", "task": "t", "background": true}))
+            .await,
+    );
+    wait_for(|| !child.served().is_empty()).await;
+    output(&parent.cancel(serde_json::json!({"ids": ["bg-1"]})).await);
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+    let notices = notices_until(&mut events, "bg-1 (a-slow-agent-with-a-long-name) ").await;
+    assert!(
+        notices.iter().any(|n| n
+            == "subagents: background task bg-1 (a-slow-agent-with-a-long-name) was cancelled"),
+        "{notices:?}"
+    );
+    assert!(
+        !notices.iter().any(|n| n.contains("collect it")),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_background_launch_always_returns_its_id_or_does_not_start() {
+    let child = Script::new(vec![text("done")]);
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("w", "model: child\n", "w")],
+        models_on(&[("child", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    for limit in [24, 30, 48, 60] {
+        parent.agent.tool_ctx.compaction_config.max_output_chars = limit;
+        let result = parent
+            .spawn(serde_json::json!({"agent": "w", "task": "t", "background": true}))
+            .await;
+        let out = output(&result);
+        let id = task_id(&result);
+        assert!(out.len() <= limit, "{limit}: {out}");
+        assert!(
+            out.starts_with(&id),
+            "{limit}: the id must reach the model: {out:?}"
+        );
+        wait_for(|| parent.task_tool().subagents().running() == 0).await;
+        parent.task_tool().subagents().cancel_all();
+    }
+    // Too small for any id: refused, nothing started.
+    parent.agent.tool_ctx.compaction_config.max_output_chars = 23;
+    let served = child.served().len();
+    let result = parent
+        .spawn(serde_json::json!({"agent": "w", "task": "t", "background": true}))
+        .await;
+    assert!(
+        result.metadata().and_then(|m| m.get("task_id")).is_none(),
+        "{result:?}"
+    );
+    assert!(!result.to_string().contains("bg-"), "{result}");
+    assert!(parent.task_tool().subagents().pending().is_empty());
+    assert_eq!(parent.task_tool().subagents().running(), 0);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(child.served().len(), served);
+}
+
+#[test]
+fn short_reports_are_not_held_back_by_room_kept_for_their_notes() {
+    use super::background::{TaskInfo, Waited};
+    let info = |n: u32| TaskInfo {
+        id: format!("bg-{n}"),
+        agent: "a".into(),
+        model: "m".into(),
+    };
+    // Two short reports at 180 bytes: their "not shown" lines alone would
+    // take more than that, but the reports themselves fit easily.
+    let items = vec![
+        Waited::Finished(info(1), ToolResult::success("one".to_string()).into()),
+        Waited::Finished(info(2), ToolResult::success("two".to_string()).into()),
+    ];
+    let mut restored = Vec::new();
+    let result = super::wait::render_wait(items, false, 600, 180, |info, _| restored.push(info));
+    let out = output(&result);
+    assert_eq!(
+        out,
+        "[task bg-1 · finished]\none\n\n[task bg-2 · finished]\ntwo"
+    );
+    assert!(restored.is_empty());
+    assert_eq!(
+        result.metadata().unwrap()["held_back"],
+        serde_json::json!([])
+    );
+
+    // A long report next to short ones: the short ones go in, the long
+    // one is held back, and the whole stays within the limit.
+    let items = vec![
+        Waited::Finished(info(1), ToolResult::success("x".repeat(400)).into()),
+        Waited::Finished(info(2), ToolResult::success("two".to_string()).into()),
+        Waited::Finished(info(3), ToolResult::success("three".to_string()).into()),
+    ];
+    let mut restored = Vec::new();
+    let result = super::wait::render_wait(items, false, 600, 250, |info, _| restored.push(info.id));
+    let out = output(&result);
+    assert!(out.len() <= 250, "{} bytes: {out}", out.len());
+    assert_eq!(restored, vec!["bg-1"]);
+    assert!(out.contains("[task bg-2 · finished]\ntwo"), "{out}");
+    assert!(out.ends_with("[task bg-3 · finished]\nthree"), "{out}");
+}
+
+#[test]
+fn shared_task_companions_are_refused_too() {
+    let shared: Vec<Arc<dyn AnyTool>> = vec![
+        Arc::new(TaskWaitTool::new()),
+        Arc::new(TaskCancelTool::new()),
+        Arc::from(builtin("ls")),
+    ];
+    let script = Script::new(vec![]);
+    let agent = AgentBuilder::with_brain(Box::new(CoderBrain::new(
+        script.client("parent"),
+        "parent-model".to_string(),
+    )))
+    .tools(vec![builtin("read")])
+    .shared_tools(shared)
+    .build();
+    let names: Vec<String> = agent
+        .tool_ctx
+        .available_tools
+        .iter()
+        .map(|t| t.name())
+        .collect();
+    assert_eq!(names, vec!["read", "ls"]);
+}
+
+#[tokio::test]
+async fn stopping_the_task_closes_the_turn_before_sweeping_it() {
+    let held = Arc::new(AtomicBool::new(false));
+    let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("slow", "model: slow\n", "s")],
+        models_on(&[("slow", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    let turn = CancellationToken::new();
+    parent
+        .agent
+        .set_state(InternalAgentState::Processing {
+            task_name: "tools".to_string(),
+            tools_exec_at: chrono::Utc::now(),
+            cancellation_token: turn.clone(),
+        })
+        .await;
+    let params: TaskParams = serde_json::from_value(
+        serde_json::json!({"agent": "slow", "task": "t", "background": true}),
+    )
+    .unwrap();
+    output(
+        &parent
+            .task_tool()
+            .execute(params.clone(), Some(turn.child_token()))
+            .await,
+    );
+    wait_for(|| !child.served().is_empty()).await;
+    parent
+        .agent
+        .handle_event(InternalAgentEvent::CancelTask)
+        .await
+        .unwrap();
+    assert!(turn.is_cancelled());
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+    assert!(parent.task_tool().subagents().pending().is_empty());
+    // A launch of that turn after the stop is refused.
+    let late = parent
+        .task_tool()
+        .execute(params, Some(turn.child_token()))
+        .await;
+    assert!(error(&late).ends_with("was cancelled"), "{late:?}");
+    assert!(parent.task_tool().subagents().pending().is_empty());
 }
