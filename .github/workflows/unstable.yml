@@ -38,9 +38,14 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   disabled:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Disabled
         run: echo "unstable.yml is disabled on shaiss/shai"
