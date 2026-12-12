@@ -2655,6 +2655,25 @@ fn dropped_duplicate_entries_are_scrubbed_too() {
 }
 
 #[test]
+fn scrubbing_left_out_entries_writes_nothing_down() {
+    // The check of the entries left out by duplicate keys hands out no
+    // placeholder: the next secret of the request gets the next number.
+    let scrubber = scrubber_with(&[]);
+    for secret in ["EarlierValue42", "DemoValue42"] {
+        scrubber.remember(secret);
+    }
+    let mut sent = request(vec![
+        assistant_call(r#"{"k":"\u0044emoValue42","k":"x"}"#),
+        tool_result("EarlierValue42"),
+    ]);
+    let given = scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    assert!(!body.contains("emoValue42"), "{body}");
+    assert!(body.contains(r#""content":"__SHAI_SECRET_1__""#), "{body}");
+    assert_eq!(given.0, placeholder_set(&[1]), "{given:?}");
+}
+
+#[test]
 fn a_placeholder_of_an_earlier_message_stays_allowed_when_a_dropped_entry_holds_it_twice() {
     // The entry that is dropped holds EarlierValue42 (placeholder 1, also
     // written by the earlier message) and a quote of that name, so it is
