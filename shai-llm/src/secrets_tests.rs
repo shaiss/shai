@@ -2759,6 +2759,18 @@ fn left_out_entries_are_checked_as_decoded_strings() {
             "{arguments}: {body}"
         );
     }
+    // The same with a known value that holds a quote.
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember("Quote\"Value42");
+    let arguments = r#"{"k":"\u0051uote\u0022Value42","k":"x"}"#;
+    let mut sent = request(vec![assistant_call(arguments)]);
+    scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    assert!(!body.contains("Value42"), "{arguments}: {body}");
+    assert!(
+        body.contains(r#""arguments":"{\"k\":\"x\"}""#),
+        "{arguments}: {body}"
+    );
 }
 
 #[test]
