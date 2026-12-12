@@ -399,6 +399,8 @@ const AGENT_SCHEMA_FIELDS: &[&str] = &[
     "commands",
     "default_timeout_secs",
     "max_timeout_secs",
+    "task",
+    "max_running",
     "config",
     "enabled_tools",
     "excluded_tools",
@@ -577,21 +579,6 @@ impl Default for AgentTools {
             bash: BashToolConfig::default(),
             task: TaskToolConfig::default(),
         }
-    }
-}
-
-#[cfg(test)]
-mod task_tool_config_tests {
-    use super::*;
-
-    #[test]
-    fn max_running_defaults_to_four_and_reads_from_the_config() {
-        let tools: AgentTools = serde_json::from_str(r#"{"builtin": ["*"]}"#).unwrap();
-        assert_eq!(tools.task.max_running, 4);
-        let tools: AgentTools =
-            serde_json::from_str(r#"{"builtin": ["*"], "task": {"max_running": 2}}"#).unwrap();
-        assert_eq!(tools.task.max_running, 2);
-        assert_eq!(AgentTools::default().task, TaskToolConfig::default());
     }
 }
 
@@ -2054,5 +2041,34 @@ mod builtin_tool_name_validation_tests {
             !message.contains("bogus"),
             "must not echo file value: {message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_running_defaults_to_four_and_reads_from_the_config() {
+        let tools: AgentTools = serde_json::from_str(r#"{"builtin": ["*"]}"#).unwrap();
+        assert_eq!(tools.task.max_running, 4);
+        let tools: AgentTools =
+            serde_json::from_str(r#"{"builtin": ["*"], "task": {"max_running": 2}}"#).unwrap();
+        assert_eq!(tools.task.max_running, 2);
+        assert_eq!(AgentTools::default().task, TaskToolConfig::default());
+    }
+
+    #[test]
+    fn a_wrong_task_setting_is_named_by_its_path() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"name":"a","description":"d","llm_provider":{"provider":"openai","env_vars":{},"model":"m","tool_method":"FunctionCall"},"tools":{"builtin":["*"],"task":{"max_running":"sk-test-FAKE-0000"}}}"#,
+        )
+        .unwrap();
+        let err = deserialize_agent_shape(&value, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tools.task.max_running"), "{err}");
+        assert!(!err.contains("<entry>"), "{err}");
+        assert!(!err.contains("sk-test-FAKE-0000"), "{err}");
     }
 }
