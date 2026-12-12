@@ -938,6 +938,7 @@ mod tests {
         let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
         let dir = tempfile::TempDir::new().unwrap();
         let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
         let config_dir = dir.path().join("shai");
