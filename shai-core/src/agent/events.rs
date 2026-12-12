@@ -37,6 +37,14 @@ pub enum InternalAgentEvent {
     },
     /// All tools completed execution
     ToolsCompleted { any_denied: bool },
+    /// Post-edit verification of `edited_files` ran to its end: its
+    /// diagnostics, if any. `run_id` tells the agent whether this is the run
+    /// it waits for. A cancelled run reports nothing
+    VerificationCompleted {
+        run_id: u64,
+        edited_files: Vec<String>,
+        diagnostics: Option<String>,
+    },
     /// An advisor review finished: a note, nothing to say, or why it failed
     AdvisorCompleted {
         review_id: u64,

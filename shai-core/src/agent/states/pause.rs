@@ -12,6 +12,12 @@ impl AgentCore {
                 // agent stopped waiting for it; it is dropped.
                 Ok(())
             }
+            InternalAgentEvent::VerificationCompleted { edited_files, .. } => {
+                // A verification result can arrive late too: its files
+                // are due again.
+                self.drop_verification_result(edited_files).await;
+                Ok(())
+            }
             _ => {
                 // Paused state: All other events are illegal until user send something
                 // ignore all events but log error
