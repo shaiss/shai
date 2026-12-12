@@ -4008,8 +4008,8 @@ async fn a_router_with_no_other_role_to_name_is_not_asked() {
 }
 
 #[tokio::test]
-async fn an_ignored_project_model_still_gets_a_suggestion_and_is_never_asked_for() {
-    let script = Script::new(vec![text("fast"), text("done")]);
+async fn a_project_agent_is_never_routed() {
+    let script = Script::new(vec![text("done")]);
     let mut entries = routed_models(&script).0;
     entries.insert("other/pinned", (script.client("pinned"), "pinned"));
     let tmp = tempfile::TempDir::new().unwrap();
@@ -4043,12 +4043,10 @@ async fn an_ignored_project_model_still_gets_a_suggestion_and_is_never_asked_for
             .spawn(serde_json::json!({"agent": "helper", "task": "t"}))
             .await,
     );
-    assert!(out.contains("(router)]"), "{out}");
-    // The router ran and `fast` served; the file's own pin was never used,
-    // and is not among the names the router was offered.
-    assert_eq!(script.served_by(), vec!["router", "fast"]);
-    let (system, _) = system_and_user(&script.served()[0]);
-    assert!(!system.contains("pinned"), "{system}");
+    // Neither the router nor the file's own pin: the session's model, as
+    // the catalog's notice says.
+    assert!(out.contains("(parent model)]"), "{out}");
+    assert_eq!(script.served_by(), vec!["parent"]);
 }
 
 // ---- review round 3 ----

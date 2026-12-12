@@ -310,7 +310,8 @@ pub enum Routed {
     Cancelled,
 }
 
-/// Ask the router for `def`'s model. Only for an agent that pins none.
+/// Ask the router for `def`'s model. Only for an agent that pins none and
+/// is not a project agent.
 /// Whatever goes wrong, short of a cancel, means no suggestion.
 pub async fn route_model(
     def: &SubagentDefinition,
@@ -329,7 +330,12 @@ pub(crate) async fn route_model_within(
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> Routed {
-    if !def.model.is_empty() {
+    // A pinned model wins. A project agent is never routed: its file
+    // comes with the repository, which does not get to choose where the
+    // conversation is sent (its `model:` is ignored for the same reason),
+    // and the router would be sent its task.
+    if !def.model.is_empty() || matches!(def.source, super::definition::SubagentSource::Project(_))
+    {
         return Routed::NoSuggestion;
     }
     let Some((llm, model)) = models.router() else {
@@ -379,7 +385,7 @@ pub(crate) async fn route_model_within(
         }
     };
     let Some(choice) = parse_router_answer(&answer, &candidates) else {
-        tracing::debug!(target: "agent::subagent", agent = %agent, answer = %super::catalog::notice_safe(&answer), "router answer is not a configured role");
+        tracing::debug!(target: "agent::subagent", agent = %agent, answer = %super::catalog::notice_safe_bounded(&answer, 3 * 80), "router answer is not a configured role");
         return Routed::NoSuggestion;
     };
     match models.resolve(&choice) {
