@@ -933,6 +933,30 @@ mod tests {
     }
 
     #[test]
+    fn a_named_agents_mcp_settings_under_lower_case_names_are_hidden() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Mc4Jv7Rn".repeat(2));
+        let url = format!("https://mcp.example.test/v1?api_key={token}");
+        // A token that starts with a slash is only remembered because of
+        // its name: the rule for the environment leaves such values out.
+        let access = "/Zq8Lw3Kp5RtVn".to_string();
+        remember_agent_secrets(
+            "openai",
+            &[
+                ("mcp_server_url".to_string(), url.clone()),
+                ("mcp_access_token".to_string(), access.clone()),
+            ],
+        );
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(scrubber.is_enabled(), "scrubbing is off");
+        let scrubbed = scrubber.scrub_text(&format!("use {url} and {access} now"));
+        assert!(!scrubbed.contains("example.test"), "{scrubbed}");
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
+        assert!(!scrubbed.contains(&access), "{scrubbed}");
+    }
+
+    #[test]
     fn a_named_agents_base_url_with_a_fragment_is_hidden_whole() {
         let _guard = ENV_TEST_LOCK.blocking_lock();
         let token = format!("tok{}", "Ds5Lx2Xv".repeat(2));
