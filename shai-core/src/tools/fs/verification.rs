@@ -502,21 +502,24 @@ mod tests {
     #[tokio::test]
     async fn test_cancelled_run_starts_no_command() {
         let dir = tempfile::TempDir::new().unwrap();
-        let file = dir.path().join("a.py");
-
-        let config = config_with(&[("python", &["touch", "started"])]);
+        let files = [dir.path().join("a.py").to_string_lossy().to_string()];
+        let working_dir = Some(dir.path().to_string_lossy().to_string());
+        // A command that cannot be started is passed over. A run that tries
+        // to start this one is therefore clean, and only a run that does not
+        // try is cancelled.
+        let missing = dir.path().join("no-such-check");
+        let config = config_with(&[("python", &[&*missing.to_string_lossy()])]);
         let cancel = CancellationToken::new();
-        cancel.cancel();
-        let outcome = run_verification(
-            &[file.to_string_lossy().to_string()],
-            &Some(dir.path().to_string_lossy().to_string()),
-            &config,
-            &cancel,
-        )
-        .await;
+        assert_eq!(
+            run_verification(&files, &working_dir, &config, &cancel).await,
+            VerificationOutcome::Clean
+        );
 
-        assert_eq!(outcome, VerificationOutcome::Cancelled);
-        assert!(!dir.path().join("started").exists());
+        cancel.cancel();
+        assert_eq!(
+            run_verification(&files, &working_dir, &config, &cancel).await,
+            VerificationOutcome::Cancelled
+        );
     }
 
     /// Checks that run until something stops them.
@@ -530,18 +533,22 @@ mod tests {
         use std::time::Instant;
         use tokio::task::JoinHandle;
 
-        /// A check that never ends by itself: it records its PID and the PID
+        /// A check that outlasts every test: it records its PID and the PID
         /// of a child, then waits for that child.
-        const SLOW_CHECK: &str = "echo $$ > check.pid; sleep 600 & echo $! > child.pid; wait";
+        const SLOW_CHECK: &str = "echo $$ > check.pid; sleep 60 & echo $! > child.pid; wait";
         /// The same, deaf to SIGTERM: only SIGKILL ends it.
         const SLOW_CHECK_IGNORING_TERM: &str =
-            "trap '' TERM; echo $$ > check.pid; sleep 600 & echo $! > child.pid; wait";
+            "trap '' TERM; echo $$ > check.pid; sleep 60 & echo $! > child.pid; wait";
         const PID_FILES: [&str; 2] = ["check.pid", "child.pid"];
 
-        /// What `timeout_secs` allows the slow checks: far more than a test waits.
-        const CHECK_TIMEOUT_SECS: u64 = 600;
+        /// What `timeout_secs` allows the slow checks: more than they take,
+        /// and far more than a test waits.
+        const CHECK_TIMEOUT_SECS: u64 = 90;
         /// How long a cancelled run may take to return.
         const PROMPT: Duration = Duration::from_secs(5);
+        /// How long a run that nothing cancels may take: its check is quick,
+        /// or it times out after two seconds.
+        const UNHURRIED: Duration = Duration::from_secs(30);
 
         fn shell_check(script: &str, timeout_secs: u64) -> VerificationConfig {
             let mut config = config_with(&[("python", &["sh", "-c", script])]);
@@ -566,6 +573,18 @@ mod tests {
             )
         }
 
+        /// The outcome of `run`, which has to be over within `limit`: a run
+        /// that goes on fails its test at once, not when its check ends.
+        async fn outcome_within(
+            limit: Duration,
+            run: JoinHandle<VerificationOutcome>,
+        ) -> VerificationOutcome {
+            tokio::time::timeout(limit, run)
+                .await
+                .unwrap_or_else(|_| panic!("the run was not over after {limit:?}"))
+                .unwrap()
+        }
+
         #[tokio::test]
         async fn test_cancel_stops_a_running_check_and_kills_its_group() {
             let dir = tempfile::TempDir::new().unwrap();
@@ -575,13 +594,11 @@ mod tests {
             let pids = recorded_pids(dir.path(), &PID_FILES).await;
             let _cleanup = KillRecorded(pids.clone());
 
-            let cancelled_at = Instant::now();
             cancel.cancel();
-            let outcome = run.await.unwrap();
-            let waited = cancelled_at.elapsed();
-
-            assert_eq!(outcome, VerificationOutcome::Cancelled);
-            assert!(waited < PROMPT, "cancel took {waited:?}");
+            assert_eq!(
+                outcome_within(PROMPT, run).await,
+                VerificationOutcome::Cancelled
+            );
             assert_all_dead(&pids).await;
         }
 
@@ -599,13 +616,61 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert!(process_is_alive(pids[1]), "sleep did not ignore SIGTERM");
 
-            let cancelled_at = Instant::now();
             cancel.cancel();
-            let outcome = run.await.unwrap();
-            let waited = cancelled_at.elapsed();
+            assert_eq!(
+                outcome_within(PROMPT, run).await,
+                VerificationOutcome::Cancelled
+            );
+            assert_all_dead(&pids).await;
+        }
 
+        #[tokio::test]
+        async fn test_cancelled_check_gets_sigterm_and_a_grace_period() {
+            // The check must get SIGTERM and time to act on it, not an
+            // immediate SIGKILL: its TERM trap, which takes 25 ms, writes
+            // the marker.
+            //
+            // The run goes on only when this test polls it. One poll after
+            // the cancel takes it into the grace period, and the SIGKILL
+            // that ends the grace period waits for the next poll: the result
+            // does not depend on the check being scheduled within the grace
+            // period.
+            let dir = tempfile::TempDir::new().unwrap();
+            let cancel = CancellationToken::new();
+            let config = shell_check(
+                "trap 'sleep 0.025; echo done > term.marker' TERM; \
+                 echo $$ > check.pid; sleep 60 & echo $! > child.pid; wait",
+                CHECK_TIMEOUT_SECS,
+            );
+            let working_dir = Some(dir.path().to_string_lossy().to_string());
+            let files = [dir.path().join("a.py").to_string_lossy().to_string()];
+            let mut run = Box::pin(run_verification(&files, &working_dir, &config, &cancel));
+            let pids = tokio::select! {
+                outcome = &mut run => panic!("the check should still be running: {outcome:?}"),
+                pids = recorded_pids(dir.path(), &PID_FILES) => pids,
+            };
+            let _cleanup = KillRecorded(pids.clone());
+
+            cancel.cancel();
+            tokio::select! {
+                biased;
+                outcome = &mut run => panic!("the check got no grace period: {outcome:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            let marker = dir.path().join("term.marker");
+            let deadline = Instant::now() + PROMPT;
+            while !marker.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the check did not run its TERM trap"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let outcome = tokio::time::timeout(PROMPT, run)
+                .await
+                .expect("the run did not end after its grace period");
             assert_eq!(outcome, VerificationOutcome::Cancelled);
-            assert!(waited < PROMPT, "cancel took {waited:?}");
             assert_all_dead(&pids).await;
         }
 
@@ -618,7 +683,7 @@ mod tests {
                 &[
                     "sh",
                     "-c",
-                    "echo \"$1\" >> checked.log; echo $$ > check.pid; exec sleep 600",
+                    "echo \"$1\" >> checked.log; echo $$ > check.pid; exec sleep 60",
                     "sh",
                     "{files}",
                 ],
@@ -634,7 +699,10 @@ mod tests {
             let _cleanup = KillRecorded(pids.clone());
 
             cancel.cancel();
-            assert_eq!(run.await.unwrap(), VerificationOutcome::Cancelled);
+            assert_eq!(
+                outcome_within(PROMPT, run).await,
+                VerificationOutcome::Cancelled
+            );
 
             // The run is over: only the file whose check was running when
             // the cancel came has ever been given to a check.
@@ -665,7 +733,8 @@ mod tests {
             let pids = recorded_pids(dir.path(), &PID_FILES).await;
             let _cleanup = KillRecorded(pids.clone());
 
-            let VerificationOutcome::Diagnostics(text) = run.await.unwrap() else {
+            let VerificationOutcome::Diagnostics(text) = outcome_within(UNHURRIED, run).await
+            else {
                 panic!("a timeout is a diagnostic");
             };
             assert!(text.contains("timed out after 2s"), "{}", text);
@@ -677,12 +746,13 @@ mod tests {
             let dir = tempfile::TempDir::new().unwrap();
             // The check itself exits at once; the child it leaves behind
             // keeps its output open, so the run waits until the timeout.
-            let config = shell_check("sleep 600 & echo $! > child.pid", 2);
+            let config = shell_check("sleep 60 & echo $! > child.pid", 2);
             let run = spawn_run(dir.path(), &["a.py"], config, CancellationToken::new());
             let pids = recorded_pids(dir.path(), &["child.pid"]).await;
             let _cleanup = KillRecorded(pids.clone());
 
-            let VerificationOutcome::Diagnostics(text) = run.await.unwrap() else {
+            let VerificationOutcome::Diagnostics(text) = outcome_within(UNHURRIED, run).await
+            else {
                 panic!("a timeout is a diagnostic");
             };
             assert!(text.contains("timed out after 2s"), "{}", text);
@@ -696,7 +766,7 @@ mod tests {
             // The check itself exits at once; the child it leaves behind
             // keeps its output open, so the run goes on waiting.
             let config = shell_check(
-                "echo $$ > check.pid; sleep 600 & echo $! > child.pid",
+                "echo $$ > check.pid; sleep 60 & echo $! > child.pid",
                 CHECK_TIMEOUT_SECS,
             );
             let run = spawn_run(dir.path(), &["a.py"], config, cancel.clone());
@@ -715,7 +785,10 @@ mod tests {
             assert_eq!(unsafe { libc::kill(pids[0], 0) }, 0, "check was reaped");
 
             cancel.cancel();
-            assert_eq!(run.await.unwrap(), VerificationOutcome::Cancelled);
+            assert_eq!(
+                outcome_within(PROMPT, run).await,
+                VerificationOutcome::Cancelled
+            );
             assert_all_dead(&pids).await;
         }
 
@@ -725,14 +798,17 @@ mod tests {
             // What the check leaves running has let go of its output: the
             // check is over as soon as it exits, as before.
             let config = shell_check(
-                "sleep 600 > /dev/null 2>&1 & echo $! > background.pid",
+                "sleep 60 > /dev/null 2>&1 & echo $! > background.pid",
                 CHECK_TIMEOUT_SECS,
             );
             let run = spawn_run(dir.path(), &["a.py"], config, CancellationToken::new());
             let pids = recorded_pids(dir.path(), &["background.pid"]).await;
             let _cleanup = KillRecorded(pids.clone());
 
-            assert_eq!(run.await.unwrap(), VerificationOutcome::Clean);
+            assert_eq!(
+                outcome_within(UNHURRIED, run).await,
+                VerificationOutcome::Clean
+            );
             // Long enough for a kill of the group to have landed.
             tokio::time::sleep(Duration::from_millis(300)).await;
             assert!(process_is_alive(pids[0]), "the background process died");

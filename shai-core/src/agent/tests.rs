@@ -471,41 +471,85 @@ async fn test_agent_with_real_tools() {
 #[cfg(unix)]
 mod verification {
     use super::*;
-    use crate::agent::{AgentCore, InternalAgentEvent, InternalAgentState};
+    use crate::advisor::{Advisor, AdvisorLimits};
+    use crate::agent::scripted_llm::{call, text, Script};
+    use crate::agent::{
+        AgentCore, AgentEvent, AgentResult, InternalAgentEvent, InternalAgentState,
+    };
     use crate::config::agent::VerificationConfig;
+    use crate::config::config::ShaiConfig;
+    use crate::config::roles::BoundModel;
+    use crate::runners::coder::CoderBrain;
     use crate::tools::test_proc::{assert_all_dead, recorded_pids, KillRecorded};
     use crate::tools::{FsOperationLog, FsOperationType};
     use std::collections::HashMap;
     use std::path::Path;
+    use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
-    /// A check that never ends by itself: it records the file it is given,
+    /// A check that outlasts every test: it records the file it is given,
     /// its PID and the PID of a child, then waits for that child.
     const SLOW_CHECK: [&str; 5] = [
         "sh",
         "-c",
-        "echo \"$1\" >> checked.log; echo $$ > check.pid; sleep 600 & echo $! > child.pid; wait",
+        "echo \"$1\" >> checked.log; echo $$ > check.pid; sleep 60 & echo $! > child.pid; wait",
         "sh",
         "{files}",
     ];
     const PID_FILES: [&str; 2] = ["check.pid", "child.pid"];
 
-    /// What `timeout_secs` allows a check: far more than a test waits.
-    const CHECK_TIMEOUT_SECS: u64 = 600;
+    /// What `timeout_secs` allows a check: more than the slow one takes, and
+    /// far more than a test waits.
+    const CHECK_TIMEOUT_SECS: u64 = 90;
     /// How long a stopped agent may take to answer and to end.
     const PROMPT: Duration = Duration::from_secs(5);
+    /// How long an agent that nothing stops may take over its steps.
+    const UNHURRIED: Duration = Duration::from_secs(60);
 
     /// An agent whose only step runs a short tool, after which `files` (in
     /// `dir`, logged as edited) are due for verification with `check`.
     async fn agent_with_edits(dir: &Path, files: &[&str], check: &[&str]) -> AgentCore {
-        let sleeping_tool: Box<dyn AnyTool> = Box::new(SleepingTool::new(10));
-        let mut agent = AgentBuilder::with_brain(Box::new(SleepingThinker::new()))
+        let agent = AgentBuilder::with_brain(Box::new(SleepingThinker::new()))
             .id("test-verification-agent")
             .goal("Test goal to start running")
-            .tools(vec![sleeping_tool])
+            .tools(vec![Box::new(SleepingTool::new(10))])
             .working_dir(dir.to_string_lossy())
             .sudo()
             .build();
+        with_edits(agent, dir, files, check).await
+    }
+
+    /// The same, run by the coder's brain on the replies of `script`: it can
+    /// take more than one step, and it takes the notes of an advisor.
+    async fn scripted_agent_with_edits(
+        dir: &Path,
+        files: &[&str],
+        check: &[&str],
+        script: &Script,
+    ) -> AgentCore {
+        let brain = CoderBrain::new(script.client("main"), "main-model".to_string());
+        let agent = AgentBuilder::with_brain(Box::new(brain))
+            .goal("Test goal to start running")
+            .tools(vec![Box::new(SleepingTool::new(10))])
+            .working_dir(dir.to_string_lossy())
+            .sudo()
+            .build();
+        with_edits(agent, dir, files, check).await
+    }
+
+    /// A reply of the script that makes a step of the short tool.
+    fn step() -> ChatMessage {
+        call("sleeping_tool", serde_json::json!({ "duration_ms": 10 }))
+    }
+
+    /// Makes `files` (in `dir`, logged as edited) due for verification with
+    /// `check` once the first tools of `agent` are done.
+    async fn with_edits(
+        mut agent: AgentCore,
+        dir: &Path,
+        files: &[&str],
+        check: &[&str],
+    ) -> AgentCore {
         agent.tool_ctx.verification_config = VerificationConfig {
             enabled: true,
             timeout_secs: CHECK_TIMEOUT_SECS,
@@ -529,6 +573,24 @@ mod verification {
             .iter()
             .map(|file| dir.join(file).to_string_lossy().to_string())
             .collect()
+    }
+
+    /// Runs to its end an agent that nothing stops. A run that hangs fails
+    /// its test instead.
+    async fn run_to_end(agent: &mut AgentCore) -> AgentResult {
+        tokio::time::timeout(UNHURRIED, agent.run())
+            .await
+            .expect("the agent run should finish")
+            .expect("the agent run should succeed")
+    }
+
+    /// The result of an agent that was told to end.
+    async fn ended(handle: JoinHandle<Result<AgentResult, AgentError>>) -> AgentResult {
+        tokio::time::timeout(PROMPT, handle)
+            .await
+            .expect("the agent must not wait for the check")
+            .unwrap()
+            .expect("the agent ends without an error")
     }
 
     /// What verification has told the model in `trace`.
@@ -570,14 +632,17 @@ mod verification {
     #[tokio::test]
     async fn terminate_during_a_slow_check_ends_the_agent_promptly() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut agent = agent_with_edits(dir.path(), &["a.py", "b.py"], &SLOW_CHECK).await;
+        let mut agent = agent_with_edits(dir.path(), &["a.py"], &SLOW_CHECK).await;
         let controller = agent.controller();
         let handle = tokio::spawn(async move { agent.run().await });
 
-        // The first file is being checked.
+        // The file is being checked.
         let pids = recorded_pids(dir.path(), &PID_FILES).await;
         let _cleanup = KillRecorded(pids.clone());
-        let state = controller.get_state().await.unwrap();
+        let state = controller
+            .get_state()
+            .await
+            .expect("the agent answers while a check runs");
         assert!(
             matches!(&state, PublicAgentState::Processing { task_name, .. } if task_name == "verification"),
             "{state:?}"
@@ -587,19 +652,12 @@ mod verification {
             .terminate()
             .await
             .expect("terminate is answered while a check runs");
-        let result = tokio::time::timeout(PROMPT, handle)
-            .await
-            .expect("the agent must not wait for the check")
-            .unwrap()
-            .expect("a terminated agent ends without an error");
+        let result = ended(handle).await;
 
         assert!(!result.success);
         // Neither a pass nor a fail: the model is told nothing.
         assert_eq!(reports(&result.trace), Vec::<&str>::new());
         assert_all_dead(&pids).await;
-        // Long enough for another check to have started, had the run gone on.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert_eq!(checked(dir.path()), edited(dir.path(), &["a.py"]));
     }
 
     #[tokio::test]
@@ -616,7 +674,10 @@ mod verification {
             .stop_current_task()
             .await
             .expect("stop is answered while a check runs");
-        let state = controller.get_state().await.unwrap();
+        let state = controller
+            .get_state()
+            .await
+            .expect("a stopped agent answers");
         assert!(matches!(state, PublicAgentState::Paused), "{state:?}");
         assert_all_dead(&pids).await;
 
@@ -629,8 +690,68 @@ mod verification {
         assert_eq!(checked(dir.path()), edited(dir.path(), &["a.py"]));
 
         controller.drop().await.unwrap();
-        let result = handle.await.unwrap().unwrap();
+        let result = ended(handle).await;
         assert_eq!(reports(&result.trace), Vec::<&str>::new());
+    }
+
+    /// A stop only postpones the checks it interrupts: their files are
+    /// verified once the tools of a later step are done.
+    #[tokio::test]
+    async fn the_files_of_a_stopped_verification_are_verified_after_a_later_step() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Slow for as long as the file `slow` is there.
+        let check = [
+            "sh",
+            "-c",
+            "[ -e slow ] || { echo \"checked $1\"; exit; }; echo $$ > check.pid; exec sleep 60",
+            "sh",
+            "{files}",
+        ];
+        std::fs::write(dir.path().join("slow"), "").unwrap();
+        let script = Script::new(vec![step(), step(), text("done")]);
+        let files = ["a.py", "b.py"];
+        let mut agent = scripted_agent_with_edits(dir.path(), &files, &check, &script).await;
+        let edit_log = agent.tool_ctx.fs_operation_log.clone();
+        let mut controller = agent.controller();
+        let handle = tokio::spawn(async move { agent.run().await });
+        let pids = recorded_pids(dir.path(), &["check.pid"]).await;
+        let _cleanup = KillRecorded(pids.clone());
+
+        controller
+            .stop_current_task()
+            .await
+            .expect("stop is answered while a check runs");
+        // The stopped verification hands its files back once its check is
+        // killed. They are taken here to wait for that, and put back.
+        let due = requeued(&edit_log).await;
+        assert_eq!(due, edited(dir.path(), &files));
+        edit_log.requeue_edited_files(due).await;
+
+        // The user goes on, and the agent takes another step.
+        std::fs::remove_file(dir.path().join("slow")).unwrap();
+        controller
+            .send_user_input("go on".to_string())
+            .await
+            .expect("a stopped agent takes the user's input");
+        controller
+            .wait_turn(Some(UNHURRIED.as_millis() as u64))
+            .await
+            .expect("the agent finishes its turn");
+        controller.drop().await.unwrap();
+        let result = ended(handle).await;
+
+        let [a, b] = &edited(dir.path(), &files)[..] else {
+            unreachable!("two files");
+        };
+        assert_eq!(
+            reports(&result.trace),
+            vec![format!(
+                "Post-edit verification reported diagnostics:\n\n\
+                 === Verification (python: {a}) ===\nchecked {a}\n\n\
+                 === Verification (python: {b}) ===\nchecked {b}"
+            )]
+        );
+        assert_eq!(script.remaining(), 0);
     }
 
     #[tokio::test]
@@ -653,7 +774,7 @@ mod verification {
         let check = ["sh", "-c", "echo broken; exit 3"];
         let mut agent = agent_with_edits(dir.path(), &["a.py"], &check).await;
 
-        let result = agent.run().await.unwrap();
+        let result = run_to_end(&mut agent).await;
 
         assert!(result.success);
         assert_eq!(
@@ -679,7 +800,7 @@ mod verification {
         let mut agent = agent_with_edits(dir.path(), &["a.py"], &["true"]).await;
         let edit_log = agent.tool_ctx.fs_operation_log.clone();
 
-        let result = agent.run().await.unwrap();
+        let result = run_to_end(&mut agent).await;
 
         assert!(result.success);
         assert_eq!(reports(&result.trace), Vec::<&str>::new());
@@ -693,13 +814,66 @@ mod verification {
         agent.tool_ctx.verification_config.enabled = false;
         let edit_log = agent.tool_ctx.fs_operation_log.clone();
 
-        let result = agent.run().await.unwrap();
+        let result = run_to_end(&mut agent).await;
 
         assert!(result.success);
         assert_eq!(reports(&result.trace), Vec::<&str>::new());
         assert!(!dir.path().join("checked").exists());
         // The edits are still taken off the log, as before.
         assert!(edit_log.drain_edited_files().await.is_empty());
+    }
+
+    /// The checks are a phase of their own, between the tools of a step and
+    /// the advisor's review of that step: whatever they report, the review
+    /// still follows.
+    #[tokio::test]
+    async fn the_advisor_reviews_a_step_once_its_edits_are_verified() {
+        let passing: &[&str] = &["true"];
+        let failing: &[&str] = &["sh", "-c", "echo broken; exit 3"];
+        for (check, reported) in [(passing, 0), (failing, 1)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let script = Script::new(vec![step(), text("done")]);
+            let reviews = Script::new(vec![text("NONE")]);
+            let advisor = Advisor::with_environment(
+                BoundModel::new(reviews.client("advisor"), "advisor-model"),
+                dir.path(),
+                AdvisorLimits {
+                    max_calls: 1,
+                    cooldown_turns: 0,
+                },
+                &ShaiConfig::default(),
+                Vec::new(),
+            )
+            .expect("advisor");
+            let mut agent = scripted_agent_with_edits(dir.path(), &["a.py"], check, &script).await;
+            agent
+                .set_advisor(advisor)
+                .expect("the coder's brain takes advisor notes");
+            let mut events = agent.watch();
+
+            let result = run_to_end(&mut agent).await;
+
+            assert!(result.success);
+            assert_eq!(reports(&result.trace).len(), reported, "{check:?}");
+            // What the agent waited for once it had decided on its step.
+            let mut waited_for = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                if let AgentEvent::StatusChanged {
+                    new_status: PublicAgentState::Processing { task_name, .. },
+                    ..
+                } = event
+                {
+                    waited_for.push(task_name);
+                }
+            }
+            waited_for.retain(|task_name| task_name != "next_step");
+            assert_eq!(
+                waited_for,
+                ["tools", "verification", "advisor"],
+                "{check:?}"
+            );
+            assert_eq!(reviews.served().len(), 1, "{check:?}");
+        }
     }
 
     /// A check can end just as the agent is told to stop: its result is then
