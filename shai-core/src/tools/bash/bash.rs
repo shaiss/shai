@@ -50,20 +50,20 @@ const DROP_KILL_GRACE: Duration = Duration::from_millis(100);
 ///   process group within that window, the SIGKILL could hit the new group.
 ///   This is a theoretical risk: reuse within 100 ms is extremely unlikely.
 #[cfg(unix)]
-struct ProcessGroupGuard {
+pub(crate) struct ProcessGroupGuard {
     pgid: Option<i32>,
 }
 
 #[cfg(unix)]
 impl ProcessGroupGuard {
-    fn new(pid: Option<u32>) -> Self {
+    pub(crate) fn new(pid: Option<u32>) -> Self {
         Self {
             pgid: pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 0),
         }
     }
 
     /// The command finished (or was already killed explicitly): do nothing on drop.
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.pgid = None;
     }
 }
@@ -138,7 +138,7 @@ impl BashTool {
         &self.config
     }
 
-    async fn kill_process_group(child: &mut tokio::process::Child) {
+    pub(crate) async fn kill_process_group(child: &mut tokio::process::Child) {
         #[cfg(unix)]
         {
             if let Some(pid) = child.id() {

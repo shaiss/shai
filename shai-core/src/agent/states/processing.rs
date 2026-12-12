@@ -1,7 +1,13 @@
 use super::InternalAgentState;
 use crate::agent::{AgentCore, AgentError, InternalAgentEvent};
-use crate::tools::fs::verification::run_verification;
+use crate::tools::fs::verification::{run_verification, VerificationOutcome};
+use chrono::Utc;
 use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+
+/// Name of the processing phase spent on post-edit verification.
+pub(crate) const VERIFICATION_TASK: &str = "verification";
 
 impl AgentCore {
     pub async fn state_processing_handle_event(
@@ -12,42 +18,115 @@ impl AgentCore {
             InternalAgentEvent::CancelTask => self.cancel_task().await,
             InternalAgentEvent::BrainResult { result } => self.process_next_step(result).await,
             InternalAgentEvent::ToolsCompleted { any_denied } => {
-                if !any_denied {
-                    let edited_files = self.tool_ctx.fs_operation_log.drain_edited_files().await;
-                    if !edited_files.is_empty() {
-                        if let Some(diagnostics) = run_verification(
-                            &edited_files,
-                            &self.tool_ctx.working_dir,
-                            &self.tool_ctx.verification_config,
-                        )
-                        .await
-                        {
-                            // Inject as a System message: a Tool message would need a
-                            // matching assistant tool_call id, which providers validate
-                            self.tool_ctx.trace.write().await.push(ChatMessage::System {
-                                content: ChatMessageContent::Text(format!(
-                                    "Post-edit verification reported diagnostics:\n\n{}",
-                                    diagnostics
-                                )),
-                                name: None,
-                            });
-                        }
-                    }
-                }
                 if any_denied {
                     self.set_state(InternalAgentState::Paused).await;
-                } else if !self.start_advisor_review().await {
-                    // No review is due: go straight to the next step.
-                    // Otherwise the agent waits for the advisor in a
-                    // `Processing` phase of its own.
-                    self.set_state(InternalAgentState::Running).await;
+                } else if !self.start_verification().await {
+                    // Nothing to verify: the step is over. Otherwise the
+                    // agent waits for the checks in a `Processing` phase of
+                    // their own.
+                    self.finish_step().await;
                 }
                 Ok(())
+            }
+            InternalAgentEvent::VerificationCompleted { diagnostics } => {
+                self.finish_verification(diagnostics).await
             }
             InternalAgentEvent::AdvisorCompleted { review_id, outcome } => {
                 self.finish_advisor_review(review_id, outcome).await
             }
             _ => Ok(()),
+        }
+    }
+
+    /// After a step's tools, verify the files they edited if that is enabled.
+    ///
+    /// Returns true when checks were started. They run in a task of their
+    /// own and the agent spends a `Processing` phase waiting for them, as it
+    /// does for its tools: the loop keeps serving commands meanwhile, so a
+    /// stop cancels the checks instead of waiting for them. The phase ends in
+    /// [`AgentCore::finish_verification`].
+    async fn start_verification(&mut self) -> bool {
+        let edited_files = self.tool_ctx.fs_operation_log.drain_edited_files().await;
+        let config = self.tool_ctx.verification_config.clone();
+        if !config.enabled || edited_files.is_empty() {
+            return false;
+        }
+
+        let working_dir = self.tool_ctx.working_dir.clone();
+        let fs_operation_log = self.tool_ctx.fs_operation_log.clone();
+        let results = self.tool_ctx.internal_tx.clone();
+        let cancellation_token = CancellationToken::new();
+        let cancelled = cancellation_token.clone();
+        tokio::spawn(async move {
+            let run = run_verification(&edited_files, &working_dir, &config, &cancelled);
+            let outcome = tokio::select! {
+                outcome = run => outcome,
+                // The agent is gone without a cancel (its task was aborted):
+                // dropping the run kills the check in progress.
+                _ = results.closed() => return,
+            };
+            let stopped = cancelled.is_cancelled();
+            let diagnostics = match outcome {
+                VerificationOutcome::Clean if !stopped => None,
+                VerificationOutcome::Diagnostics(diagnostics) if !stopped => Some(diagnostics),
+                // Cancelled, or over just as the agent was told to stop:
+                // neither a pass nor a fail. The files are still to be
+                // verified, once a later step's tools are done.
+                _ => {
+                    debug!(target: "agent::verification", "verification cancelled");
+                    fs_operation_log.requeue_edited_files(edited_files).await;
+                    return;
+                }
+            };
+            let _ = results.send(InternalAgentEvent::VerificationCompleted { diagnostics });
+        });
+
+        self.set_state(InternalAgentState::Processing {
+            task_name: VERIFICATION_TASK.to_string(),
+            tools_exec_at: Utc::now(),
+            cancellation_token,
+        })
+        .await;
+        true
+    }
+
+    /// Take the diagnostics of the checks and let the agent continue.
+    async fn finish_verification(&mut self, diagnostics: Option<String>) -> Result<(), AgentError> {
+        // A result the agent stopped waiting for (it was told to stop, or
+        // the user spoke) is dropped: it must not move the agent out of
+        // whatever it is doing now.
+        let waiting = matches!(
+            &self.state,
+            InternalAgentState::Processing { task_name, cancellation_token, .. }
+                if task_name == VERIFICATION_TASK && !cancellation_token.is_cancelled()
+        );
+        if !waiting {
+            debug!(target: "agent::verification", "dropping a late verification result");
+            return Ok(());
+        }
+
+        if let Some(diagnostics) = diagnostics {
+            // Inject as a System message: a Tool message would need a
+            // matching assistant tool_call id, which providers validate
+            self.tool_ctx.trace.write().await.push(ChatMessage::System {
+                content: ChatMessageContent::Text(format!(
+                    "Post-edit verification reported diagnostics:\n\n{}",
+                    diagnostics
+                )),
+                name: None,
+            });
+        }
+        self.finish_step().await;
+        Ok(())
+    }
+
+    /// The step's tools are done and what they edited has been verified.
+    async fn finish_step(&mut self) {
+        if !self.start_advisor_review().await {
+            // No review is due: go straight to the next step.
+            // Otherwise the agent waits for the advisor in a
+            // `Processing` phase of its own.
+            self.set_state(InternalAgentState::Running).await;
         }
     }
 

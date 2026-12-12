@@ -1,8 +1,14 @@
 use crate::config::agent::VerificationConfig;
+#[cfg(unix)]
+use crate::tools::bash::bash::ProcessGroupGuard;
+use crate::tools::bash::BashTool;
 use crate::tools::env_scrub::secret_env_names;
 use std::path::Path;
+use std::process::Output;
 use std::time::Duration;
-use tokio::process::Command;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 /// Placeholder in configured commands, replaced with each edited file.
@@ -35,17 +41,95 @@ fn language_for_file(path: &str) -> Option<&'static str> {
         .and_then(language_for_extension)
 }
 
+/// How a verification run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationOutcome {
+    /// Nothing to report: every check passed, or there was nothing to check.
+    Clean,
+    /// Combined output of the checks that printed something, exited with a
+    /// nonzero status or timed out.
+    Diagnostics(String),
+    /// The run was cancelled before it finished. Neither a pass nor a fail:
+    /// the check in progress was killed and the remaining ones were not
+    /// started, so nothing is known about the edited files.
+    Cancelled,
+}
+
+/// A check, or the run it is part of, was stopped by a cancel.
+struct Cancelled;
+
+/// A spawned check, with what it takes to stop everything it started.
+struct Check {
+    /// Kills the check's process group if the check is dropped while it is
+    /// still waited for. Declared first so it drops first.
+    #[cfg(unix)]
+    group_guard: ProcessGroupGuard,
+    child: Child,
+}
+
+impl Check {
+    /// Kills a check nobody waits for any longer, the way a cancelled bash
+    /// call is killed: on unix its whole process group gets SIGTERM, then
+    /// SIGKILL after a short grace period.
+    async fn kill(&mut self) {
+        // Once the check itself has been reaped only the guard still knows
+        // its group: it stays armed for what the check may have left running.
+        #[cfg(unix)]
+        let group_signalled = self.child.id().is_some();
+        BashTool::kill_process_group(&mut self.child).await;
+        #[cfg(unix)]
+        if group_signalled {
+            self.group_guard.disarm();
+        }
+    }
+}
+
+/// `Child::wait_with_output` on a borrowed child, so that the caller can
+/// still kill the process when it stops waiting.
+async fn wait_with_output(child: &mut Child) -> std::io::Result<Output> {
+    async fn read_to_end<A: AsyncRead + Unpin>(io: &mut Option<A>) -> std::io::Result<Vec<u8>> {
+        let mut vec = Vec::new();
+        if let Some(io) = io.as_mut() {
+            io.read_to_end(&mut vec).await?;
+        }
+        Ok(vec)
+    }
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let (status, stdout, stderr) = tokio::try_join!(
+        child.wait(),
+        read_to_end(&mut stdout_pipe),
+        read_to_end(&mut stderr_pipe),
+    )?;
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Run a single verification command and return diagnostic text if any.
 ///
 /// A nonzero exit status is always reported, even when the command produced
 /// no output. Spawn failures (binary not found, permission errors) are logged
 /// as warnings and treated as "no diagnostics".
+///
+/// The command is not started once `cancel` has fired. If `cancel` fires, or
+/// the timeout passes, while it runs, the command is killed with everything
+/// it started.
 async fn run_command(
     args: &[String],
     label: &str,
     working_dir: &Option<String>,
     timeout_secs: u64,
-) -> Option<String> {
+    cancel: &CancellationToken,
+) -> Result<Option<String>, Cancelled> {
+    if cancel.is_cancelled() {
+        return Err(Cancelled);
+    }
+
     let mut cmd = Command::new(&args[0]);
     cmd.args(&args[1..]);
     // Checks run code the model just wrote (build scripts, tests): no keys.
@@ -59,9 +143,48 @@ async fn run_command(
 
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
+    // The check gets a process group of its own below, and a background
+    // group that reads the terminal is stopped: give it no input at all.
+    cmd.stdin(std::process::Stdio::null());
 
-    match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+    // Same cleanup as the bash tool. On unix the check leads its own process
+    // group, so that killing it reaches everything it started; elsewhere
+    // killing the check when its handle is dropped is the only cleanup.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(not(unix))]
+    cmd.kill_on_drop(true);
+
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            warn!("Verification command '{}' failed: {}", args.join(" "), e);
+            return Ok(None);
+        }
+    };
+    let mut check = Check {
+        #[cfg(unix)]
+        group_guard: ProcessGroupGuard::new(child.id()),
+        child,
+    };
+
+    let finished = tokio::select! {
+        finished = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            wait_with_output(&mut check.child),
+        ) => finished,
+        _ = cancel.cancelled() => {
+            check.kill().await;
+            return Err(Cancelled);
+        }
+    };
+
+    Ok(match finished {
         Ok(Ok(output)) => {
+            // Normal exit: leave any intentionally backgrounded children alone.
+            #[cfg(unix)]
+            check.group_guard.disarm();
+
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             let combined = format!("{}{}", stdout, stderr);
@@ -89,6 +212,7 @@ async fn run_command(
             None
         }
         Err(_) => {
+            check.kill().await;
             warn!(
                 "Verification command '{}' timed out after {}s",
                 args.join(" "),
@@ -99,7 +223,7 @@ async fn run_command(
                 label, timeout_secs
             ))
         }
-    }
+    })
 }
 
 /// Runs configured verification commands for the languages present among `edited_files`.
@@ -110,15 +234,36 @@ async fn run_command(
 /// the rest). Commands without the placeholder run once, unchanged — suited to
 /// project-scoped verifiers like `cargo check` or `go build ./...`.
 ///
-/// Returns `None` when there are no diagnostics (clean) or `Some(String)` with the
-/// combined output when a verifier produced output or a nonzero exit status.
+/// Returns [`VerificationOutcome::Clean`] when there are no diagnostics, or
+/// [`VerificationOutcome::Diagnostics`] with the combined output when a verifier
+/// produced output or a nonzero exit status.
+///
+/// When `cancel` fires the run stops promptly: the command in progress is killed
+/// with everything it started, no further command is started, and the result is
+/// [`VerificationOutcome::Cancelled`] whatever the commands had reported so far.
 pub async fn run_verification(
     edited_files: &[String],
     working_dir: &Option<String>,
     config: &VerificationConfig,
-) -> Option<String> {
+    cancel: &CancellationToken,
+) -> VerificationOutcome {
+    match run_checks(edited_files, working_dir, config, cancel).await {
+        Ok(None) => VerificationOutcome::Clean,
+        Ok(Some(diagnostics)) => VerificationOutcome::Diagnostics(diagnostics),
+        Err(Cancelled) => VerificationOutcome::Cancelled,
+    }
+}
+
+/// The commands of [`run_verification`], one after the other, until one of
+/// them is stopped by `cancel`.
+async fn run_checks(
+    edited_files: &[String],
+    working_dir: &Option<String>,
+    config: &VerificationConfig,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, Cancelled> {
     if !config.enabled || edited_files.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // Collect unique languages from file extensions
@@ -130,7 +275,7 @@ pub async fn run_verification(
     }
 
     if languages.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut diagnostics = Vec::new();
@@ -162,7 +307,7 @@ pub async fn run_verification(
                     .collect();
                 let label = format!("{}: {}", lang, file);
                 if let Some(diag) =
-                    run_command(&args, &label, working_dir, config.timeout_secs).await
+                    run_command(&args, &label, working_dir, config.timeout_secs, cancel).await?
                 {
                     diagnostics.push(diag);
                 }
@@ -176,16 +321,16 @@ pub async fn run_verification(
                 ));
             }
         } else if let Some(diag) =
-            run_command(command, lang, working_dir, config.timeout_secs).await
+            run_command(command, lang, working_dir, config.timeout_secs, cancel).await?
         {
             diagnostics.push(diag);
         }
     }
 
     if diagnostics.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(diagnostics.join("\n\n"))
+        Ok(Some(diagnostics.join("\n\n")))
     }
 }
 
@@ -209,6 +354,20 @@ mod tests {
         }
     }
 
+    /// A run that nothing cancels, and the diagnostics it ends with.
+    async fn verify(
+        edited_files: &[String],
+        working_dir: &Option<String>,
+        config: &VerificationConfig,
+    ) -> Option<String> {
+        let never = CancellationToken::new();
+        match run_verification(edited_files, working_dir, config, &never).await {
+            VerificationOutcome::Clean => None,
+            VerificationOutcome::Diagnostics(text) => Some(text),
+            VerificationOutcome::Cancelled => panic!("nothing cancelled this run"),
+        }
+    }
+
     #[tokio::test]
     async fn test_nonzero_exit_reported_without_output() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -216,7 +375,7 @@ mod tests {
         std::fs::write(&file, "x = 1\n").unwrap();
 
         let config = config_with(&[("python", &["false"])]);
-        let result = run_verification(
+        let result = verify(
             &[file.to_string_lossy().to_string()],
             &Some(dir.path().to_string_lossy().to_string()),
             &config,
@@ -234,7 +393,7 @@ mod tests {
         std::fs::write(&file, "x = 1\n").unwrap();
 
         let config = config_with(&[("python", &["true"])]);
-        let result = run_verification(
+        let result = verify(
             &[file.to_string_lossy().to_string()],
             &Some(dir.path().to_string_lossy().to_string()),
             &config,
@@ -253,7 +412,7 @@ mod tests {
         std::fs::write(&b, "beta_content\n").unwrap();
 
         let config = config_with(&[("python", &["cat", "{files}"])]);
-        let result = run_verification(
+        let result = verify(
             &[
                 a.to_string_lossy().to_string(),
                 b.to_string_lossy().to_string(),
@@ -278,7 +437,7 @@ mod tests {
 
         // Only python has a command; the ruby file must not leak into it
         let config = config_with(&[("python", &["cat", "{files}"])]);
-        let result = run_verification(
+        let result = verify(
             &[
                 py.to_string_lossy().to_string(),
                 rb.to_string_lossy().to_string(),
@@ -300,7 +459,7 @@ mod tests {
         std::fs::write(&file, "some_content\n").unwrap();
 
         let config = config_with(&[("python", &["echo", "hello"])]);
-        let result = run_verification(
+        let result = verify(
             &[file.to_string_lossy().to_string()],
             &Some(dir.path().to_string_lossy().to_string()),
             &config,
@@ -316,12 +475,12 @@ mod tests {
     async fn test_disabled_or_no_files_returns_none() {
         let mut config = config_with(&[("python", &["false"])]);
         config.enabled = false;
-        assert!(run_verification(&["a.py".to_string()], &None, &config)
+        assert!(verify(&["a.py".to_string()], &None, &config)
             .await
             .is_none());
 
         let config = config_with(&[("python", &["false"])]);
-        assert!(run_verification(&[], &None, &config).await.is_none());
+        assert!(verify(&[], &None, &config).await.is_none());
     }
 
     #[tokio::test]
@@ -329,10 +488,220 @@ mod tests {
         const SECRET: &str = "SHAI_TEST_VERIFY_FOO_API_KEY";
         std::env::set_var(SECRET, "sk-should-not-leak");
         let args = vec!["env".to_string()];
-        let out = run_command(&args, "env", &None, 10).await;
+        let out = run_command(&args, "env", &None, 10, &CancellationToken::new()).await;
         std::env::remove_var(SECRET);
-        let out = out.expect("env prints its environment");
+        let out = out.ok().flatten().expect("env prints its environment");
         assert!(!out.contains(SECRET), "secret var leaked: {out}");
         assert!(out.lines().any(|l| l.starts_with("PATH=")), "{out}");
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_run_starts_no_command() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("a.py");
+
+        let config = config_with(&[("python", &["touch", "started"])]);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = run_verification(
+            &[file.to_string_lossy().to_string()],
+            &Some(dir.path().to_string_lossy().to_string()),
+            &config,
+            &cancel,
+        )
+        .await;
+
+        assert_eq!(outcome, VerificationOutcome::Cancelled);
+        assert!(!dir.path().join("started").exists());
+    }
+
+    /// Checks that run until something stops them.
+    #[cfg(unix)]
+    mod stopped {
+        use super::*;
+        use crate::tools::test_proc::{
+            assert_all_dead, process_is_alive, recorded_pids, KillRecorded,
+        };
+        use std::path::Path;
+        use std::time::Instant;
+        use tokio::task::JoinHandle;
+
+        /// A check that never ends by itself: it records its PID and the PID
+        /// of a child, then waits for that child.
+        const SLOW_CHECK: &str = "echo $$ > check.pid; sleep 600 & echo $! > child.pid; wait";
+        /// The same, deaf to SIGTERM: only SIGKILL ends it.
+        const SLOW_CHECK_IGNORING_TERM: &str =
+            "trap '' TERM; echo $$ > check.pid; sleep 600 & echo $! > child.pid; wait";
+        const PID_FILES: [&str; 2] = ["check.pid", "child.pid"];
+
+        /// What `timeout_secs` allows the slow checks: far more than a test waits.
+        const CHECK_TIMEOUT_SECS: u64 = 600;
+        /// How long a cancelled run may take to return.
+        const PROMPT: Duration = Duration::from_secs(5);
+
+        fn shell_check(script: &str, timeout_secs: u64) -> VerificationConfig {
+            let mut config = config_with(&[("python", &["sh", "-c", script])]);
+            config.timeout_secs = timeout_secs;
+            config
+        }
+
+        /// Verifies `files` in `dir`, where the checks leave their PID files.
+        fn spawn_run(
+            dir: &Path,
+            files: &[&str],
+            config: VerificationConfig,
+            cancel: CancellationToken,
+        ) -> JoinHandle<VerificationOutcome> {
+            let working_dir = Some(dir.to_string_lossy().to_string());
+            let files: Vec<String> = files
+                .iter()
+                .map(|f| dir.join(f).to_string_lossy().to_string())
+                .collect();
+            tokio::spawn(
+                async move { run_verification(&files, &working_dir, &config, &cancel).await },
+            )
+        }
+
+        #[tokio::test]
+        async fn test_cancel_stops_a_running_check_and_kills_its_group() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let cancel = CancellationToken::new();
+            let config = shell_check(SLOW_CHECK, CHECK_TIMEOUT_SECS);
+            let run = spawn_run(dir.path(), &["a.py"], config, cancel.clone());
+            let pids = recorded_pids(dir.path(), &PID_FILES).await;
+            let _cleanup = KillRecorded(pids.clone());
+
+            let cancelled_at = Instant::now();
+            cancel.cancel();
+            let outcome = run.await.unwrap();
+            let waited = cancelled_at.elapsed();
+
+            assert_eq!(outcome, VerificationOutcome::Cancelled);
+            assert!(waited < PROMPT, "cancel took {waited:?}");
+            assert_all_dead(&pids).await;
+        }
+
+        #[tokio::test]
+        async fn test_cancel_kills_a_check_that_ignores_sigterm() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let cancel = CancellationToken::new();
+            let config = shell_check(SLOW_CHECK_IGNORING_TERM, CHECK_TIMEOUT_SECS);
+            let run = spawn_run(dir.path(), &["a.py"], config, cancel.clone());
+            let pids = recorded_pids(dir.path(), &PID_FILES).await;
+            let _cleanup = KillRecorded(pids.clone());
+            // Sanity: the check really ignores SIGTERM, so that its death
+            // proves the SIGKILL fallback ran.
+            unsafe { libc::kill(pids[1], libc::SIGTERM) };
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(process_is_alive(pids[1]), "sleep did not ignore SIGTERM");
+
+            let cancelled_at = Instant::now();
+            cancel.cancel();
+            let outcome = run.await.unwrap();
+            let waited = cancelled_at.elapsed();
+
+            assert_eq!(outcome, VerificationOutcome::Cancelled);
+            assert!(waited < PROMPT, "cancel took {waited:?}");
+            assert_all_dead(&pids).await;
+        }
+
+        #[tokio::test]
+        async fn test_cancel_skips_the_remaining_files() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let cancel = CancellationToken::new();
+            let mut config = config_with(&[(
+                "python",
+                &[
+                    "sh",
+                    "-c",
+                    "echo \"$1\" >> checked.log; echo $$ > check.pid; exec sleep 600",
+                    "sh",
+                    "{files}",
+                ],
+            )]);
+            config.timeout_secs = CHECK_TIMEOUT_SECS;
+            let run = spawn_run(
+                dir.path(),
+                &["a.py", "b.py", "c.py"],
+                config,
+                cancel.clone(),
+            );
+            let pids = recorded_pids(dir.path(), &["check.pid"]).await;
+            let _cleanup = KillRecorded(pids.clone());
+
+            cancel.cancel();
+            assert_eq!(run.await.unwrap(), VerificationOutcome::Cancelled);
+
+            // The run is over: only the file whose check was running when
+            // the cancel came has ever been given to a check.
+            let checked = std::fs::read_to_string(dir.path().join("checked.log")).unwrap();
+            let first = dir.path().join("a.py").to_string_lossy().to_string();
+            assert_eq!(checked.lines().collect::<Vec<_>>(), vec![first.as_str()]);
+            assert_all_dead(&pids).await;
+        }
+
+        #[tokio::test]
+        async fn test_dropped_run_kills_its_check() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let config = shell_check(SLOW_CHECK, CHECK_TIMEOUT_SECS);
+            let run = spawn_run(dir.path(), &["a.py"], config, CancellationToken::new());
+            let pids = recorded_pids(dir.path(), &PID_FILES).await;
+            let _cleanup = KillRecorded(pids.clone());
+
+            run.abort();
+            assert!(run.await.unwrap_err().is_cancelled());
+            assert_all_dead(&pids).await;
+        }
+
+        #[tokio::test]
+        async fn test_timed_out_check_is_reported_and_killed() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let config = shell_check(SLOW_CHECK, 2);
+            let run = spawn_run(dir.path(), &["a.py"], config, CancellationToken::new());
+            let pids = recorded_pids(dir.path(), &PID_FILES).await;
+            let _cleanup = KillRecorded(pids.clone());
+
+            let VerificationOutcome::Diagnostics(text) = run.await.unwrap() else {
+                panic!("a timeout is a diagnostic");
+            };
+            assert!(text.contains("timed out after 2s"), "{}", text);
+            assert_all_dead(&pids).await;
+        }
+
+        #[tokio::test]
+        async fn test_timed_out_check_takes_what_holds_its_output_with_it() {
+            let dir = tempfile::TempDir::new().unwrap();
+            // The check itself exits at once; the child it leaves behind
+            // keeps its output open, so the run waits until the timeout.
+            let config = shell_check("sleep 600 & echo $! > child.pid", 2);
+            let run = spawn_run(dir.path(), &["a.py"], config, CancellationToken::new());
+            let pids = recorded_pids(dir.path(), &["child.pid"]).await;
+            let _cleanup = KillRecorded(pids.clone());
+
+            let VerificationOutcome::Diagnostics(text) = run.await.unwrap() else {
+                panic!("a timeout is a diagnostic");
+            };
+            assert!(text.contains("timed out after 2s"), "{}", text);
+            assert_all_dead(&pids).await;
+        }
+
+        #[tokio::test]
+        async fn test_finished_check_leaves_its_background_process_alone() {
+            let dir = tempfile::TempDir::new().unwrap();
+            // What the check leaves running has let go of its output: the
+            // check is over as soon as it exits, as before.
+            let config = shell_check(
+                "sleep 600 > /dev/null 2>&1 & echo $! > background.pid",
+                CHECK_TIMEOUT_SECS,
+            );
+            let run = spawn_run(dir.path(), &["a.py"], config, CancellationToken::new());
+            let pids = recorded_pids(dir.path(), &["background.pid"]).await;
+            let _cleanup = KillRecorded(pids.clone());
+
+            assert_eq!(run.await.unwrap(), VerificationOutcome::Clean);
+            // Long enough for a kill of the group to have landed.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(process_is_alive(pids[0]), "the background process died");
+        }
     }
 }

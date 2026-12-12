@@ -104,6 +104,8 @@ Post-edit verification runs a command after each tool batch that edited files, a
 
 Commands are keyed by language, detected from the edited files' extensions. A command containing the `{files}` placeholder runs once per edited file of that language (recommended for file-scoped checkers like `bash -n` or `ruby -c`, which only check their first file argument). Commands without the placeholder run once as-is, suited to project-scoped verifiers like `cargo check`. A nonzero exit status is always reported as diagnostics, even without output. Missing verifier binaries are skipped with a warning.
 
+Verification can be interrupted: stopping the agent or its current task while a command runs kills that command, skips the remaining ones and reports no diagnostics. The edited files stay due and are verified after a later tool batch. A command that exceeds `timeout_secs` is killed and reported as timed out. On unix a command is killed with everything it started (its process group gets `SIGTERM`, then `SIGKILL` after a short grace period), as for the `bash` tool. Commands get no standard input.
+
 The stdlib-friendly defaults are: `cargo check` (rust), `go build ./...` (go), a syntax-only `compile()` check (python, no `__pycache__` artifacts), `tsc --noEmit {files}` (typescript), `node --check` (javascript), `perl -c`, `ruby -c`, `bash -n`, `php -l` and `luac -p`.
 
 Note: with file arguments, `tsc` ignores `tsconfig.json`. For a project-scoped TypeScript check that honors your tsconfig, override the default:

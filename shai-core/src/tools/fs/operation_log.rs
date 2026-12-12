@@ -88,6 +88,13 @@ impl FsOperationLog {
         std::mem::take(&mut *edited)
     }
 
+    /// Put back files taken with `drain_edited_files` whose verification did
+    /// not run to its end, ahead of the files edited since.
+    pub async fn requeue_edited_files(&self, files: Vec<String>) {
+        let mut edited = self.edited_files.write().await;
+        edited.splice(0..0, files);
+    }
+
     /// Get all operations for a specific file
     pub async fn get_file_operations(&self, file_path: &str) -> Vec<FsOperation> {
         let operations = self.operations.read().await;
@@ -245,6 +252,22 @@ mod tests {
         assert_eq!(summary.write_count, 1);
         assert_eq!(summary.multiedit_count, 1);
         assert_eq!(summary.unique_files_read, 1);
+    }
+
+    #[tokio::test]
+    async fn test_requeued_files_come_before_later_edits() {
+        let log = FsOperationLog::new();
+        log.log_operation(FsOperationType::Edit, "a.rs".to_string())
+            .await;
+        log.log_operation(FsOperationType::Edit, "b.rs".to_string())
+            .await;
+        let taken = log.drain_edited_files().await;
+        log.log_operation(FsOperationType::Edit, "c.rs".to_string())
+            .await;
+
+        log.requeue_edited_files(taken).await;
+        assert_eq!(log.drain_edited_files().await, ["a.rs", "b.rs", "c.rs"]);
+        assert!(log.drain_edited_files().await.is_empty());
     }
 
     #[tokio::test]
