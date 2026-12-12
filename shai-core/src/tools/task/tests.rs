@@ -29,6 +29,23 @@ impl SubagentModels for FakeModels {
             .map(|(llm, model)| (llm.clone(), model.to_string()))
             .ok_or_else(|| format!("role {selector:?} is not configured"))
     }
+
+    // An entry under the router's role name is the router.
+    fn router(&self) -> Option<(Arc<LlmClient>, String)> {
+        self.resolve(super::model::ROUTER_ROLE).ok()
+    }
+
+    // The role names (entries without a `/`), less the router's own.
+    fn candidates(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .0
+            .keys()
+            .filter(|k| !k.contains('/') && **k != super::model::ROUTER_ROLE)
+            .map(|k| k.to_string())
+            .collect();
+        names.sort();
+        names
+    }
 }
 
 fn def(name: &str, extra: &str, body: &str) -> SubagentDefinition {
@@ -3704,4 +3721,219 @@ async fn a_task_wait_result_fits_the_limit_and_keeps_what_does_not_fit() {
         assert!(out.ends_with(&report), "{out}");
     }
     assert!(parent.task_tool().subagents().pending().is_empty());
+}
+
+// ---- s3: the router suggests a model for an agent that pins none ----
+
+/// A router on the scripted client "router" and a `fast` role on "fast".
+fn routed_models(script: &Script) -> FakeModels {
+    FakeModels(HashMap::from([
+        (
+            super::model::ROUTER_ROLE,
+            (script.client("router"), "router-model"),
+        ),
+        ("fast", (script.client("fast"), "fast-model")),
+        ("openai/gpt-direct", (script.client("direct"), "gpt-direct")),
+    ]))
+}
+
+fn system_and_user(served: &Served) -> (String, String) {
+    let text_of = |m: &ChatMessage| match m {
+        ChatMessage::System {
+            content: ChatMessageContent::Text(t),
+            ..
+        }
+        | ChatMessage::User {
+            content: ChatMessageContent::Text(t),
+            ..
+        } => t.clone(),
+        other => panic!("unexpected message {other:?}"),
+    };
+    (text_of(&served.messages[0]), text_of(&served.messages[1]))
+}
+
+#[tokio::test]
+async fn the_router_picks_the_model_of_an_agent_that_pins_none() {
+    let script = Script::new(vec![text("fast"), text("done")]);
+    let parent = Parent::new(
+        &script,
+        vec![def("scout", "", "Scout.")],
+        routed_models(&script),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let out = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "scout", "task": "look\naround"}))
+            .await,
+    );
+    assert!(
+        out.starts_with("[subagent scout · fast/fast-model (router)]"),
+        "{out}"
+    );
+    assert_eq!(script.served_by(), vec!["router", "fast"]);
+    let served = script.served();
+    assert_eq!(served[0].model, "router-model");
+    assert!(served[0].tools.is_empty(), "the router gets no tools");
+    let (system, user) = system_and_user(&served[0]);
+    // Role names only: never the router itself or a provider reference.
+    assert!(system.ends_with("nothing else: fast."), "{system}");
+    assert_eq!(
+        user,
+        "Agent: scout\nDescription: scout agent\nTask: look around"
+    );
+    assert_eq!(served[1].model, "fast-model");
+}
+
+#[tokio::test]
+async fn a_pinned_model_is_used_without_asking_the_router() {
+    let script = Script::new(vec![text("done")]);
+    let parent = Parent::new(
+        &script,
+        vec![def("scout", "model: openai/gpt-direct\n", "Scout.")],
+        routed_models(&script),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let out = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "scout", "task": "t"}))
+            .await,
+    );
+    assert!(out.ends_with("done"), "{out}");
+    assert_eq!(script.served_by(), vec!["direct"]);
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_a_configured_role_falls_back_to_the_parent() {
+    for answer in [
+        "use fast please",
+        "subagent-router",
+        "openai/gpt-direct",
+        "Fast",
+        "",
+    ] {
+        let script = Script::new(vec![text(answer), text("done")]);
+        let parent = Parent::new(
+            &script,
+            vec![def("scout", "", "Scout.")],
+            routed_models(&script),
+            &["read"],
+            ClaimManager::new(),
+        );
+        let out = output(
+            &parent
+                .spawn(serde_json::json!({"agent": "scout", "task": "t"}))
+                .await,
+        );
+        assert!(out.contains("(parent model)]"), "{answer:?}: {out}");
+        assert_eq!(script.served_by(), vec!["router", "parent"], "{answer:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_failing_router_falls_back_to_the_parent() {
+    let script = Script::with_replies(vec![
+        Reply::Fail("router down"),
+        Reply::Message(text("done")),
+    ]);
+    let parent = Parent::new(
+        &script,
+        vec![def("scout", "", "Scout.")],
+        routed_models(&script),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let out = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "scout", "task": "t"}))
+            .await,
+    );
+    assert!(out.ends_with("done"), "{out}");
+    assert_eq!(script.served_by(), vec!["router", "parent"]);
+}
+
+#[tokio::test]
+async fn a_slow_router_is_given_up_on() {
+    use super::model::{route_model_within, Routed};
+    let script = Script::with_replies(vec![Reply::Hold]);
+    let models = routed_models(&script);
+    let started = std::time::Instant::now();
+    let routed = tokio::time::timeout(
+        Duration::from_secs(5),
+        route_model_within(
+            &def("scout", "", "Scout."),
+            "t",
+            &models,
+            &CancellationToken::new(),
+            Duration::from_millis(100),
+        ),
+    )
+    .await
+    .expect("the router's time must run out");
+    assert!(matches!(routed, Routed::NoSuggestion), "{routed:?}");
+    assert!(started.elapsed() >= Duration::from_millis(100));
+    assert_eq!(script.served_by(), vec!["router"]);
+    assert_eq!(super::model::ROUTER_TIMEOUT, Duration::from_secs(10));
+}
+
+#[tokio::test]
+async fn stopping_the_call_while_the_router_thinks_stops_it() {
+    let script = Script::with_replies(vec![Reply::Hold, Reply::Message(text("never"))]);
+    let parent = Parent::new(
+        &script,
+        vec![def("scout", "", "Scout.")],
+        routed_models(&script),
+        &["read"],
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    let params: TaskParams =
+        serde_json::from_value(serde_json::json!({"agent": "scout", "task": "t"})).unwrap();
+    let cancel = CancellationToken::new();
+    let stopper = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stopper.cancel();
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        parent.task_tool().execute(params, Some(cancel)),
+    )
+    .await
+    .expect("the cancel must stop the router");
+    assert_eq!(error(&result), "subagent 'scout' was cancelled");
+    assert_eq!(script.served_by(), vec!["router"]);
+}
+
+#[test]
+fn the_router_task_is_cut_and_its_answer_must_name_one_role() {
+    use super::model::{parse_router_answer, router_request};
+    let candidates = vec!["fast".to_string(), "slow".to_string()];
+    for (answer, want) in [
+        ("fast", Some("fast")),
+        ("  `slow`. ", Some("slow")),
+        ("\"fast\"\n", Some("fast")),
+        ("fast, slow", None),
+        ("FAST", None),
+        ("fastest", None),
+    ] {
+        assert_eq!(
+            parse_router_answer(answer, &candidates).as_deref(),
+            want,
+            "{answer:?}"
+        );
+    }
+    let long = "x".repeat(2000);
+    let messages = router_request(&def("scout", "", "Scout."), &long, &candidates);
+    let ChatMessage::User {
+        content: ChatMessageContent::Text(user),
+        ..
+    } = &messages[1]
+    else {
+        panic!("{messages:?}")
+    };
+    let task = user.split("Task: ").nth(1).unwrap();
+    assert_eq!(task.chars().count(), 500);
+    assert!(task.ends_with('…'));
 }
