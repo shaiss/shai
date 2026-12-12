@@ -1178,19 +1178,26 @@ impl State {
 
     fn scrub_shapes(&mut self, mut text: String) -> String {
         for shape in SHAPES.iter() {
-            if !shape.regex.is_match(&text) {
+            // Shapes are looked for in the text as it was written, with the
+            // values this pass already replaced put back, so that a token
+            // that holds a known value is still found whole.
+            let view = self.written_view(&text);
+            let seen = view
+                .as_ref()
+                .map_or(text.as_str(), |(seen, _)| seen.as_str());
+            if !shape.regex.is_match(seen) {
                 continue;
             }
             let mut out = String::with_capacity(text.len());
             let mut spans: Vec<(usize, usize, String)> = Vec::new();
             let mut last = 0;
-            for found in shape.regex.captures_iter(&text) {
+            for found in shape.regex.captures_iter(seen) {
                 let Some(secret) = found.get(shape.group) else {
                     continue;
                 };
                 if shape.bounded {
-                    let before = text[..secret.start()].chars().next_back();
-                    let after = text[secret.end()..].chars().next();
+                    let before = seen[..secret.start()].chars().next_back();
+                    let after = seen[secret.end()..].chars().next();
                     if before.is_some_and(is_token_char) || after.is_some_and(is_token_char) {
                         continue;
                     }
@@ -1198,15 +1205,28 @@ impl State {
                 if shape.mixed && !has_mixed_characters(secret.as_str()) {
                     continue;
                 }
-                out.push_str(&text[last..secret.start()]);
+                let (start, end) = match &view {
+                    None => (secret.start(), secret.end()),
+                    Some((_, pieces)) => {
+                        match spot_range(pieces, secret.start(), secret.end()) {
+                            Some(range) => range,
+                            // Wholly inside one value already replaced.
+                            None => continue,
+                        }
+                    }
+                };
+                if start < last {
+                    continue;
+                }
+                out.push_str(&text[last..start]);
                 // A secret found by its shape can hold a known one that was
                 // already replaced: it stands for the whole, with the real
                 // values in it, so that it is put back as it was.
-                let whole = self.expanded_at(&text, secret.start(), secret.end());
+                let whole = self.expanded_at(&text, start, end);
                 let placeholder = self.placeholder(&whole, shape.name);
-                spans.push((secret.start(), secret.end(), placeholder.clone()));
+                spans.push((start, end, placeholder.clone()));
                 out.push_str(&placeholder);
-                last = secret.end();
+                last = end;
             }
             out.push_str(&text[last..]);
             self.replaced(&spans);
@@ -1244,8 +1264,44 @@ impl State {
             .map(|found| found.start())
     }
 
+    /// `text` with the placeholders this pass wrote put back to the values
+    /// they stand for, and where each of them is in both texts, in order:
+    /// `(at in text, end in text, at in the view, end in the view)`. None
+    /// if this pass wrote none.
+    #[allow(clippy::type_complexity)]
+    fn written_view(&self, text: &str) -> Option<(String, Vec<(usize, usize, usize, usize)>)> {
+        if self.spots.is_empty() {
+            return None;
+        }
+        let mut spots: Vec<&(usize, String)> = self.spots.iter().collect();
+        spots.sort_by_key(|(at, _)| *at);
+        let mut seen = String::with_capacity(text.len());
+        let mut pieces = Vec::new();
+        let mut last = 0;
+        for (at, placeholder) in spots {
+            let stop = at + placeholder.len();
+            if *at < last || text.get(*at..stop) != Some(placeholder.as_str()) {
+                continue;
+            }
+            let Some(value) = self.by_placeholder.get(placeholder) else {
+                continue;
+            };
+            seen.push_str(&text[last..*at]);
+            let from = seen.len();
+            seen.push_str(value);
+            pieces.push((*at, stop, from, seen.len()));
+            last = stop;
+        }
+        if pieces.is_empty() {
+            return None;
+        }
+        seen.push_str(&text[last..]);
+        Some((seen, pieces))
+    }
+
     /// `text[start..end]` with the placeholders this pass wrote wholly
-    /// inside it put back to the values they stand for.
+    /// inside it put back to the values they stand for. For plain text;
+    /// see [`Self::expanded_at`] for the same in JSON text.
     fn as_written(&self, text: &str, start: usize, end: usize) -> String {
         let mut spots: Vec<&(usize, String)> = self
             .spots
@@ -1329,8 +1385,11 @@ impl State {
                     .find_iter(arguments)
                     .filter(|found| self.restorable(found.as_str(), allowed))
                     .count();
-                if self.count_in_value(&value, allowed) > in_text {
-                    self.restore_value(&mut value, allowed);
+                // If putting a value back would make two keys the same, one
+                // field would be lost: the text is then handled as written.
+                if self.count_in_value(&value, allowed) > in_text
+                    && self.restore_value(&mut value, allowed)
+                {
                     if let Ok(restored) = serde_json::to_string(&value) {
                         return restored;
                     }
@@ -1400,22 +1459,32 @@ impl State {
     }
 
     /// Put the secrets of `allowed` back into the strings and keys of
-    /// `value`.
-    fn restore_value(&self, value: &mut serde_json::Value, allowed: &Placeholders) {
+    /// `value`. False if two keys of an object came out the same, so that
+    /// one field was lost: `value` is then not to be used.
+    fn restore_value(&self, value: &mut serde_json::Value, allowed: &Placeholders) -> bool {
         match value {
-            serde_json::Value::String(text) => *text = self.restored_text(text, allowed),
+            serde_json::Value::String(text) => {
+                *text = self.restored_text(text, allowed);
+                true
+            }
             serde_json::Value::Array(items) => {
+                let mut kept = true;
                 for item in items {
-                    self.restore_value(item, allowed);
+                    kept &= self.restore_value(item, allowed);
                 }
+                kept
             }
             serde_json::Value::Object(map) => {
+                let mut kept = true;
                 for (key, mut item) in std::mem::take(map) {
-                    self.restore_value(&mut item, allowed);
-                    map.insert(self.restored_text(&key, allowed), item);
+                    kept &= self.restore_value(&mut item, allowed);
+                    kept &= map
+                        .insert(self.restored_text(&key, allowed), item)
+                        .is_none();
                 }
+                kept
             }
-            _ => {}
+            _ => true,
         }
     }
 
@@ -1423,8 +1492,8 @@ impl State {
     /// it is, then, when it parses, each decoded string, key and number as
     /// well, so that a secret written with JSON escapes (`\u0044`) is found
     /// too. A secret that is a JSON number becomes a string placeholder, so
-    /// that the arguments stay valid JSON. Malformed arguments get the first
-    /// pass only.
+    /// that the arguments stay valid JSON. Arguments that do not parse get
+    /// the first pass, then each of their strings is scrubbed decoded.
     fn scrub_arguments(&mut self, arguments: &str) -> String {
         // How often each placeholder had been written down before these
         // arguments, so that one that is not in the text that is sent can be
@@ -1451,12 +1520,18 @@ impl State {
         // What the first pass wrote down about its placeholders, so that it
         // can be taken back if the text it made is not the one that is sent.
         let before = (self.written.clone(), self.emitted.clone());
+        if serde_json::from_str::<serde_json::Value>(arguments).is_err() {
+            self.in_json = true;
+            let raw = self.scrub(arguments);
+            self.in_json = false;
+            return self.scrub_string_literals(&raw);
+        }
+        // A number written as a bare value that is a secret is written as a
+        // string first, so that its digits are never read as a number.
+        let arguments = &self.quote_secret_numbers(arguments);
         self.in_json = true;
         let raw = self.scrub(arguments);
         self.in_json = false;
-        if serde_json::from_str::<serde_json::Value>(arguments).is_err() {
-            return raw;
-        }
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) {
             // Parsing keeps the last of two entries with the same key. When
             // the arguments are sent as the parsed value, the other entry is
@@ -1491,6 +1566,121 @@ impl State {
         let scrubbed = self.scrub(&decoded);
         self.in_json = false;
         scrubbed
+    }
+
+    /// `arguments`, valid JSON, with each number written as a bare value
+    /// that is a secret written as a string instead (the same digits, in
+    /// quotes). Reading such a number as a number can change it, so it is
+    /// never read as one. Numbers shorter than [`MIN_SECRET_LEN`] are left
+    /// as they are: nothing that short is remembered.
+    fn quote_secret_numbers(&mut self, arguments: &str) -> String {
+        let bytes = arguments.as_bytes();
+        let mut out = String::new();
+        let mut copied = 0;
+        let mut at = 0;
+        let mut in_string = false;
+        while at < bytes.len() {
+            let byte = bytes[at];
+            if in_string {
+                match byte {
+                    b'\\' => at += 1,
+                    b'"' => in_string = false,
+                    _ => {}
+                }
+                at += 1;
+            } else if byte == b'"' {
+                in_string = true;
+                at += 1;
+            } else if byte == b'-' || byte.is_ascii_digit() {
+                let end = at
+                    + bytes[at..]
+                        .iter()
+                        .take_while(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))
+                        .count();
+                let token = &arguments[at..end];
+                if token.len() >= MIN_SECRET_LEN
+                    && self.holds_secret(&serde_json::Value::String(token.to_string()))
+                {
+                    out.push_str(&arguments[copied..at]);
+                    out.push('"');
+                    out.push_str(token);
+                    out.push('"');
+                    copied = end;
+                }
+                at = end;
+            } else {
+                at += 1;
+            }
+        }
+        if copied == 0 {
+            return arguments.to_string();
+        }
+        out.push_str(&arguments[copied..]);
+        out
+    }
+
+    /// `text`, arguments that are not read as JSON, with each string in
+    /// them that holds a secret once its escapes are undone written again,
+    /// scrubbed; a string the text ends in counts as one. Strings that hold
+    /// none, or that cannot be read, are left as they are.
+    fn scrub_string_literals(&mut self, text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = String::new();
+        let mut copied = 0;
+        let mut at = 0;
+        while at < bytes.len() {
+            if bytes[at] != b'"' {
+                at += 1;
+                continue;
+            }
+            let start = at;
+            let mut escaped = false;
+            at += 1;
+            while at < bytes.len() && bytes[at] != b'"' {
+                if bytes[at] == b'\\' {
+                    escaped = true;
+                    at += 1;
+                }
+                at += 1;
+            }
+            // A string the text ends in before it is closed is read as if
+            // it were closed, and written back open.
+            let closed = at < bytes.len();
+            let end = (at + 1).min(bytes.len());
+            at = end;
+            if !escaped {
+                continue;
+            }
+            let Some(literal) = text.get(start..end) else {
+                continue;
+            };
+            let literal = if closed {
+                literal.to_string()
+            } else {
+                format!("{literal}\"")
+            };
+            let Ok(decoded) = serde_json::from_str::<String>(&literal) else {
+                continue;
+            };
+            let scrubbed = self.scrub(&decoded);
+            if scrubbed == decoded {
+                continue;
+            }
+            let Ok(mut written) = serde_json::to_string(&scrubbed) else {
+                continue;
+            };
+            if !closed {
+                written.pop();
+            }
+            out.push_str(&text[copied..start]);
+            out.push_str(&written);
+            copied = end;
+        }
+        if copied == 0 {
+            return text.to_string();
+        }
+        out.push_str(&text[copied..]);
+        out
     }
 
     /// Scrub the strings, keys and numbers of `value`; true if any changed.
@@ -1540,6 +1730,37 @@ impl State {
             _ => false,
         }
     }
+}
+
+/// Where `start..end` of a [`State::written_view`] is in the text it was
+/// made from, widened to take in whole any replaced value it touches. None
+/// if it lies wholly inside one replaced value.
+fn spot_range(
+    pieces: &[(usize, usize, usize, usize)],
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    // The text before a piece is the same in both, shifted.
+    let to_text = |at: usize, is_end: bool| {
+        let mut shift: isize = 0;
+        for &(text_at, text_end, seen_at, seen_end) in pieces {
+            if at < seen_at || (is_end && at == seen_at) {
+                break;
+            }
+            if at < seen_end || (!is_end && at == seen_at) {
+                return if is_end { text_end } else { text_at };
+            }
+            shift = text_end as isize - seen_end as isize;
+        }
+        (at as isize + shift) as usize
+    };
+    if pieces
+        .iter()
+        .any(|&(_, _, seen_at, seen_end)| seen_at <= start && end <= seen_end)
+    {
+        return None;
+    }
+    Some((to_text(start, false), to_text(end, true)))
 }
 
 /// The entries that parsing the JSON `text` leaves out: when two entries of
@@ -1881,8 +2102,21 @@ fn map_content(content: &mut ChatMessageContent, map: &mut dyn FnMut(&str) -> St
         ChatMessageContent::Text(text) => *text = map(text),
         ChatMessageContent::ContentPart(parts) => {
             for part in parts {
-                if let ChatMessageContentPart::Text(part) = part {
-                    part.text = map(&part.text);
+                match part {
+                    ChatMessageContentPart::Text(part) => part.text = map(&part.text),
+                    // The address of a remote image is text like any other;
+                    // inline image data (`data:`) is left as it is.
+                    ChatMessageContentPart::Image(part)
+                        if !part
+                            .image_url
+                            .url
+                            .trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("data:") =>
+                    {
+                        part.image_url.url = map(&part.image_url.url);
+                    }
+                    _ => {}
                 }
             }
         }

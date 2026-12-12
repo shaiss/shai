@@ -4,8 +4,8 @@
 use super::*;
 use crate::LlmClient;
 use openai_dive::v1::resources::chat::{
-    ChatCompletionChoice, ChatCompletionParametersBuilder, ChatMessageTextContentPart, Function,
-    ToolCall,
+    ChatCompletionChoice, ChatCompletionParametersBuilder, ChatMessageImageContentPart,
+    ChatMessageTextContentPart, Function, ImageUrlType, ToolCall,
 };
 use std::sync::Arc;
 
@@ -119,6 +119,64 @@ fn given_for(scrubber: &SecretScrubber, text: &str) -> Placeholders {
 
 fn body_of(request: &ChatCompletionParameters) -> String {
     serde_json::to_string(request).expect("request serializes")
+}
+
+#[test]
+fn the_address_of_a_remote_image_is_scrubbed_and_inline_image_data_is_not() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    let image = |url: String| {
+        ChatMessageContentPart::Image(ChatMessageImageContentPart {
+            r#type: "image_url".to_string(),
+            image_url: ImageUrlType { url, detail: None },
+        })
+    };
+    let inline = format!("data:image/png;base64,{key}");
+    let mut sent = request(vec![ChatMessage::User {
+        content: ChatMessageContent::ContentPart(vec![
+            image(format!("https://img.example.test/a.png?sig={key}")),
+            image(inline.clone()),
+            image("https://img.example.test/plain.png".to_string()),
+        ]),
+        name: None,
+    }]);
+    scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    assert!(
+        body.contains("https://img.example.test/a.png?sig=__SHAI_SECRET_1__"),
+        "{body}"
+    );
+    assert!(body.contains(&inline), "{body}");
+    assert!(
+        body.contains("https://img.example.test/plain.png"),
+        "{body}"
+    );
+}
+
+#[test]
+fn a_token_that_holds_a_known_value_is_replaced_whole() {
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember("Q7RX2MZKP4");
+    for text in [
+        "key AKIAQ7RX2MZKP4ABCDEF done",
+        "key AKIAABCDEFQ7RX2MZKP4 done",
+        "key AKIAABCQ7RX2MZKP4DEF done",
+    ] {
+        let scrubbed = scrubber.scrub_text(text);
+        assert!(!scrubbed.contains("Q7RX"), "{text}: {scrubbed}");
+        assert!(!scrubbed.contains("ABC"), "{text}: {scrubbed}");
+        assert!(!scrubbed.contains("AKIA"), "{text}: {scrubbed}");
+        assert!(
+            scrubbed.starts_with("key __SHAI_SECRET_"),
+            "{text}: {scrubbed}"
+        );
+        assert!(scrubbed.ends_with("__ done"), "{text}: {scrubbed}");
+    }
+    // The known value on its own keeps its own placeholder.
+    assert_eq!(
+        scrubber.scrub_text("key Q7RX2MZKP4 done"),
+        "key __SHAI_SECRET_1__ done"
+    );
 }
 
 #[test]
@@ -1719,6 +1777,114 @@ fn a_secret_that_is_a_json_number_leaves_the_arguments_valid() {
     let parsed: serde_json::Value = serde_json::from_str(&scrubbed).expect("still JSON");
     assert_eq!(parsed["count"], "__SHAI_SECRET_1__");
     assert_eq!(parsed["other"], 1);
+}
+
+/// A remembered secret of 24 digits.
+const LONG_NUMBER: &str = "123456789012345678901234";
+
+#[test]
+fn a_long_number_written_as_a_bare_value_is_sent_as_a_string_placeholder() {
+    let scrubber = scrubber_with(&[("PIN_SECRET", LONG_NUMBER)]);
+    for (arguments, expected) in [
+        (
+            r#"{"count":123456789012345678901234,"other":1}"#,
+            r#"{"count":"__SHAI_SECRET_1__","other":1}"#,
+        ),
+        (
+            r#"{"b":2,"a":[123456789012345678901234,3]}"#,
+            r#"{"b":2,"a":["__SHAI_SECRET_1__",3]}"#,
+        ),
+        (
+            r#"{"x":123456789012345678901234,"y":123456789012345678901234}"#,
+            r#"{"x":"__SHAI_SECRET_1__","y":"__SHAI_SECRET_1__"}"#,
+        ),
+    ] {
+        let mut sent = request(vec![assistant_call(arguments)]);
+        scrubber.scrub_request(&mut sent);
+        let scrubbed = sent_arguments(&sent);
+        assert_eq!(scrubbed, expected, "{arguments}");
+    }
+}
+
+#[test]
+fn a_long_number_written_as_a_bare_value_next_to_a_left_out_entry_is_sent_as_a_string() {
+    // The left-out entry holds a known value, so the arguments are
+    // rewritten; the number in them must come out as a placeholder.
+    let scrubber = scrubber_with(&[("PIN_SECRET", LONG_NUMBER)]);
+    scrubber.remember("DemoValue42");
+    for (arguments, expected) in [
+        (
+            r#"{"n":123456789012345678901234,"k":"\u0044emoValue42","k":"x"}"#,
+            r#"{"k":"x","n":"__SHAI_SECRET_1__"}"#,
+        ),
+        (
+            r#"{"k":123456789012345678901234,"k":"x","z":5}"#,
+            r#"{"k":"__SHAI_SECRET_1__","k":"x","z":5}"#,
+        ),
+        (
+            r#"{"k":123456789012345678901234,"k":"\u0044emoValue42","n":123456789012345678901234}"#,
+            r#"{"k":"__SHAI_SECRET_2__","n":"__SHAI_SECRET_1__"}"#,
+        ),
+    ] {
+        let mut sent = request(vec![assistant_call(arguments)]);
+        scrubber.scrub_request(&mut sent);
+        let scrubbed = sent_arguments(&sent);
+        assert!(!scrubbed.contains("12345678"), "{arguments}: {scrubbed}");
+        assert!(!scrubbed.contains("e23"), "{arguments}: {scrubbed}");
+        assert_eq!(scrubbed, expected, "{arguments}");
+    }
+}
+
+#[test]
+fn numbers_that_are_not_secrets_are_sent_as_they_were_written() {
+    let scrubber = scrubber_with(&[("PIN_SECRET", LONG_NUMBER)]);
+    let arguments = r#"{"b":123456789012345678901235,"a":1.5e3,"c":-12345678}"#;
+    let mut sent = request(vec![assistant_call(arguments)]);
+    scrubber.scrub_request(&mut sent);
+    assert_eq!(sent_arguments(&sent), arguments);
+}
+
+#[test]
+fn escaped_known_values_are_found_in_arguments_that_do_not_parse() {
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember("DemoValue42");
+    for arguments in [
+        r#"{"n":1e400,"label":"\u0044emoValue42"}"#,
+        r#"{"n":1,"label":"\u0044emoValue42"}"#,
+        r#"{"label":"\u0044emoValue42 and \"more\"","n":1e400}"#,
+        r#"{"label":"\u0044emoValue42"#,
+    ] {
+        let mut sent = request(vec![assistant_call(arguments)]);
+        scrubber.scrub_request(&mut sent);
+        let scrubbed = sent_arguments(&sent);
+        assert!(!scrubbed.contains("emoValue42"), "{arguments}: {scrubbed}");
+        assert!(
+            scrubbed.contains("__SHAI_SECRET_1__"),
+            "{arguments}: {scrubbed}"
+        );
+    }
+    // Text in such arguments that holds no known value is left as written.
+    let arguments = r#"{"n":1e400,"label":"\u0041bc \n"}"#;
+    let mut sent = request(vec![assistant_call(arguments)]);
+    scrubber.scrub_request(&mut sent);
+    assert_eq!(sent_arguments(&sent), arguments);
+}
+
+#[test]
+fn restoring_a_key_that_meets_another_key_keeps_both_fields() {
+    let scrubber = scrubber_with(&[("DEMO_TOKEN", "DemoValue42")]);
+    let given = given_for(&scrubber, "DemoValue42");
+    assert!(given.contains("__SHAI_SECRET_1__"));
+    let arguments = r#"{"\u005f_SHAI_SECRET_1__":"a","DemoValue42":"b"}"#;
+    let restored = scrubber.restore_arguments(arguments, &given);
+    assert!(restored.contains(r#""a""#), "{restored}");
+    assert!(restored.contains(r#""b""#), "{restored}");
+    // Without the other key, the value is put back as before.
+    let arguments = r#"{"\u005f_SHAI_SECRET_1__":"a","other":"b"}"#;
+    let restored = scrubber.restore_arguments(arguments, &given);
+    let parsed: serde_json::Value = serde_json::from_str(&restored).expect("still JSON");
+    assert_eq!(parsed["DemoValue42"], "a", "{restored}");
+    assert_eq!(parsed["other"], "b", "{restored}");
 }
 
 #[test]
