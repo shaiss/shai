@@ -733,6 +733,14 @@ fn fallback_situation(loaded: Option<&ShaiConfig>, agent_name: Option<&str>) -> 
 }
 
 fn exit_session_error(err: SessionStartError) -> ! {
+    // App::run hides the cursor and may enable raw mode, and process::exit
+    // skips Terminal drop. Restore both, but only when stdout is a terminal:
+    // headless and serve refusals go through here too, and a cursor-show
+    // escape has no place in a pipe.
+    if io::stdout().is_terminal() {
+        let _ = io::stdout().execute(cursor::Show);
+        let _ = disable_raw_mode();
+    }
     eprintln!("error: {err}");
     std::process::exit(err.exit_code());
 }
