@@ -58,6 +58,9 @@ pub enum VerificationOutcome {
 /// A check, or the run it is part of, was stopped by a cancel.
 struct Cancelled;
 
+/// How long a kill waits for the killed check to be gone.
+const KILL_WAIT: Duration = Duration::from_secs(1);
+
 /// A spawned check, with what it takes to stop everything it started.
 struct Check {
     /// Kills the check's process group if the check is dropped while it is
@@ -72,20 +75,22 @@ impl Check {
     /// call is killed: on unix its whole process group gets SIGTERM, then
     /// SIGKILL after a short grace period.
     async fn kill(&mut self) {
-        // Once the check itself has been reaped only the guard still knows
-        // its group: it stays armed for what the check may have left running.
+        // The signals go out within the grace period. The wait that follows
+        // is for the check to be gone, and a check that cannot be killed (it
+        // runs as another user) must not hold a cancel or a timeout back.
+        let killed = BashTool::kill_process_group(&mut self.child);
+        let _ = tokio::time::timeout(KILL_WAIT, killed).await;
         #[cfg(unix)]
-        let group_signalled = self.child.id().is_some();
-        BashTool::kill_process_group(&mut self.child).await;
-        #[cfg(unix)]
-        if group_signalled {
-            self.group_guard.disarm();
-        }
+        self.group_guard.disarm();
     }
 }
 
 /// `Child::wait_with_output` on a borrowed child, so that the caller can
 /// still kill the process when it stops waiting.
+///
+/// The check is reaped last, once its output has ended. As long as it is not
+/// reaped its process ID, which is also the ID of its group, cannot go to
+/// another process, so a kill that comes while this waits signals no stranger.
 async fn wait_with_output(child: &mut Child) -> std::io::Result<Output> {
     async fn read_to_end<A: AsyncRead + Unpin>(io: &mut Option<A>) -> std::io::Result<Vec<u8>> {
         let mut vec = Vec::new();
@@ -97,11 +102,9 @@ async fn wait_with_output(child: &mut Child) -> std::io::Result<Output> {
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
-    let (status, stdout, stderr) = tokio::try_join!(
-        child.wait(),
-        read_to_end(&mut stdout_pipe),
-        read_to_end(&mut stderr_pipe),
-    )?;
+    let (stdout, stderr) =
+        tokio::try_join!(read_to_end(&mut stdout_pipe), read_to_end(&mut stderr_pipe))?;
+    let status = child.wait().await?;
 
     Ok(Output {
         status,
@@ -117,8 +120,8 @@ async fn wait_with_output(child: &mut Child) -> std::io::Result<Output> {
 /// as warnings and treated as "no diagnostics".
 ///
 /// The command is not started once `cancel` has fired. If `cancel` fires, or
-/// the timeout passes, while it runs, the command is killed with everything
-/// it started.
+/// the timeout passes, while it runs, the command is killed, on unix with its
+/// whole process group.
 async fn run_command(
     args: &[String],
     label: &str,
@@ -239,8 +242,9 @@ async fn run_command(
 /// produced output or a nonzero exit status.
 ///
 /// When `cancel` fires the run stops promptly: the command in progress is killed
-/// with everything it started, no further command is started, and the result is
-/// [`VerificationOutcome::Cancelled`] whatever the commands had reported so far.
+/// (on unix with its whole process group), no further command is started, and the
+/// result is [`VerificationOutcome::Cancelled`] whatever the commands had reported
+/// so far.
 pub async fn run_verification(
     edited_files: &[String],
     working_dir: &Option<String>,
@@ -682,6 +686,36 @@ mod tests {
                 panic!("a timeout is a diagnostic");
             };
             assert!(text.contains("timed out after 2s"), "{}", text);
+            assert_all_dead(&pids).await;
+        }
+
+        #[tokio::test]
+        async fn test_exited_check_is_not_reaped_while_its_output_is_awaited() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let cancel = CancellationToken::new();
+            // The check itself exits at once; the child it leaves behind
+            // keeps its output open, so the run goes on waiting.
+            let config = shell_check(
+                "echo $$ > check.pid; sleep 600 & echo $! > child.pid",
+                CHECK_TIMEOUT_SECS,
+            );
+            let run = spawn_run(dir.path(), &["a.py"], config, cancel.clone());
+            let pids = recorded_pids(dir.path(), &PID_FILES).await;
+            let _cleanup = KillRecorded(pids.clone());
+            let exited_by = Instant::now() + Duration::from_secs(10);
+            while process_is_alive(pids[0]) {
+                assert!(Instant::now() < exited_by, "the check never exited");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Long enough for a reaping of the check to have happened.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // The check is over but still there: its ID, which a kill signals
+            // as a group, cannot have gone to another process meanwhile.
+            assert_eq!(unsafe { libc::kill(pids[0], 0) }, 0, "check was reaped");
+
+            cancel.cancel();
+            assert_eq!(run.await.unwrap(), VerificationOutcome::Cancelled);
             assert_all_dead(&pids).await;
         }
 

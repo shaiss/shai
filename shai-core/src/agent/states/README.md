@@ -44,7 +44,7 @@ The Agent operates as a state machine with distinct states for lifecycle managem
 
 - **Starting**:   Initial state during agent initialization
 - **Running**:    Active state ready to process next step  
-- **Processing**: Executing brain thinking or tool calls
+- **Processing**: Executing brain thinking, tool calls or post-edit verification
 - **Paused**:     Waiting for user input (agent decided to pause), this is skipped in the absence of controller
 - **Terminal**:   Final states (Completed, Failed, Cancelled)
 
@@ -53,7 +53,8 @@ The Agent operates as a state machine with distinct states for lifecycle managem
 - `AgentInitialized`: Moves from Starting to Running/Paused
 - `StartThinking`: Triggers brain execution (Running → Processing)
 - `BrainResult`: Brain decision result (Processing → Running/Paused)
-- `ToolsCompleted`: Tool execution finished (Processing → Running)
+- `ToolsCompleted`: Tool execution finished (Processing → Running, or on to post-edit verification)
+- `VerificationCompleted`: Post-edit verification finished (Processing → Running)
 - `CancelTask`: Cancel current operation
 
 ## State Transitions

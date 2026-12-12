@@ -81,7 +81,8 @@ impl FsOperationLog {
         Ok(())
     }
 
-    /// Drain and return the list of files edited since the last call.
+    /// Drain and return the list of files edited since the last call, after
+    /// any that `requeue_edited_files` put back.
     /// Used by the verification system to know which files were touched.
     pub async fn drain_edited_files(&self) -> Vec<String> {
         let mut edited = self.edited_files.write().await;

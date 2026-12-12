@@ -28,6 +28,10 @@ const DROP_KILL_GRACE: Duration = Duration::from_millis(100);
 
 /// Kills the command's whole process group if it is dropped while armed.
 ///
+/// Post-edit verification guards its checks with it too (see
+/// `tools/fs/verification.rs`); the rest of this comment describes the bash
+/// tool, for which it was written.
+///
 /// `execute_command` can be abandoned at any `.await` (the caller's `select!`
 /// on a cancel token, an aborted task, a dropped session). Without a guard the
 /// future is dropped before `kill_process_group` runs, and because the command
