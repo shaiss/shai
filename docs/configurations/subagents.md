@@ -115,9 +115,10 @@ At most 4 subagents run at the same time in one session, counting blocking and b
 ## Model
 
 1. The `model` in the agent's file (user files and bundled agents only; ignored in project files), each value tried in order. Values are resolved like model roles: against the `providers` and `roles` of your config, with the credentials of the matching provider entry. If none of the values can be used, the call fails; it does not fall back to another model.
-2. Otherwise, the main agent's current model.
+2. Otherwise, when the `subagent-router` model role is configured, the model it suggests. It is asked once per call, with the agent's name and description, the start of the task (500 characters, on one line) and the names of your other configured roles, and must answer with exactly one of those names. Nothing else is sent: no key, URL or provider setting. Any other answer, an error, or no answer within 10 seconds means no suggestion. Stopping the call while it is asked stops the call. When the role is not configured, nothing is asked.
+3. Otherwise, the main agent's current model.
 
-The requested and resolved model are logged under the `agent::subagent` target. The resolved `<provider>/<model>` is shown at the top of the report and on the `Task <agent> · <provider>/<model>` line of the TUI and headless output.
+The source (`pinned`, `router` or `parent model`) is shown with the model at the top of the report. The requested and resolved model, and the router's suggestion, are logged under the `agent::subagent` target. The resolved `<provider>/<model>` is shown at the top of the report and on the `Task <agent> · <provider>/<model>` line of the TUI and headless output.
 
 For the providers with a fixed official endpoint (`openai`, `anthropic`, `mistral`, `openrouter`, `orcarouter`), a pinned model whose provider entry has no API key uses the provider's standard environment variable, as the main agent does. See [model roles](auth.md) for the exact rule.
 
