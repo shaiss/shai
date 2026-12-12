@@ -28,9 +28,10 @@ impl AgentCore {
                 }
                 Ok(())
             }
-            InternalAgentEvent::VerificationCompleted { diagnostics } => {
-                self.finish_verification(diagnostics).await
-            }
+            InternalAgentEvent::VerificationCompleted {
+                edited_files,
+                diagnostics,
+            } => self.finish_verification(edited_files, diagnostics).await,
             InternalAgentEvent::AdvisorCompleted { review_id, outcome } => {
                 self.finish_advisor_review(review_id, outcome).await
             }
@@ -65,20 +66,23 @@ impl AgentCore {
                 // dropping the run kills the check in progress.
                 _ = results.closed() => return,
             };
-            let stopped = cancelled.is_cancelled();
             let diagnostics = match outcome {
-                VerificationOutcome::Clean if !stopped => None,
-                VerificationOutcome::Diagnostics(diagnostics) if !stopped => Some(diagnostics),
-                // Cancelled, or over just as the agent was told to stop:
-                // neither a pass nor a fail. The files are still to be
+                VerificationOutcome::Clean => None,
+                VerificationOutcome::Diagnostics(diagnostics) => Some(diagnostics),
+                // Neither a pass nor a fail: the files are still to be
                 // verified, once a later step's tools are done.
-                _ => {
+                VerificationOutcome::Cancelled => {
                     debug!(target: "agent::verification", "verification cancelled");
                     fs_operation_log.requeue_edited_files(edited_files).await;
                     return;
                 }
             };
-            let _ = results.send(InternalAgentEvent::VerificationCompleted { diagnostics });
+            // The agent takes the files with the result: if it stopped
+            // waiting meanwhile, it is the one to hand them back.
+            let _ = results.send(InternalAgentEvent::VerificationCompleted {
+                edited_files,
+                diagnostics,
+            });
         });
 
         self.set_state(InternalAgentState::Processing {
@@ -91,17 +95,18 @@ impl AgentCore {
     }
 
     /// Take the diagnostics of the checks and let the agent continue.
-    async fn finish_verification(&mut self, diagnostics: Option<String>) -> Result<(), AgentError> {
-        // A result the agent stopped waiting for (it was told to stop, or
-        // the user spoke) is dropped: it must not move the agent out of
-        // whatever it is doing now.
+    async fn finish_verification(
+        &mut self,
+        edited_files: Vec<String>,
+        diagnostics: Option<String>,
+    ) -> Result<(), AgentError> {
         let waiting = matches!(
             &self.state,
             InternalAgentState::Processing { task_name, cancellation_token, .. }
                 if task_name == VERIFICATION_TASK && !cancellation_token.is_cancelled()
         );
         if !waiting {
-            debug!(target: "agent::verification", "dropping a late verification result");
+            self.drop_verification_result(edited_files).await;
             return Ok(());
         }
 
@@ -118,6 +123,19 @@ impl AgentCore {
         }
         self.finish_step().await;
         Ok(())
+    }
+
+    /// A verification result the agent stopped waiting for (it was told to
+    /// stop, or the user spoke) is not used: it must not move the agent out
+    /// of whatever it is doing now, and its diagnostics would land anywhere
+    /// in the trace. Its files are due again instead, as after a cancelled
+    /// verification.
+    pub(crate) async fn drop_verification_result(&self, edited_files: Vec<String>) {
+        debug!(target: "agent::verification", "dropping a late verification result");
+        self.tool_ctx
+            .fs_operation_log
+            .requeue_edited_files(edited_files)
+            .await;
     }
 
     /// The step's tools are done and what they edited has been verified.

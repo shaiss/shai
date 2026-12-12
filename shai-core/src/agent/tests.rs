@@ -702,10 +702,14 @@ mod verification {
         assert!(edit_log.drain_edited_files().await.is_empty());
     }
 
+    /// A check can end just as the agent is told to stop: its result is then
+    /// handled by an agent that no longer waits for it.
     #[tokio::test]
-    async fn a_result_the_agent_stopped_waiting_for_is_dropped() {
+    async fn a_result_the_agent_stopped_waiting_for_hands_its_files_back() {
         let mut agent = AgentBuilder::with_brain(Box::new(SleepingThinker::new())).build();
+        let edit_log = agent.tool_ctx.fs_operation_log.clone();
         let late = || InternalAgentEvent::VerificationCompleted {
+            edited_files: vec!["a.py".to_string()],
             diagnostics: Some("late".to_string()),
         };
         let phase = |task_name: &str, cancellation_token: &CancellationToken| {
@@ -716,7 +720,7 @@ mod verification {
             }
         };
 
-        // The verification was cancelled, and the agent is somewhere else.
+        // The verification was cancelled, or the agent is in a later phase.
         let token = CancellationToken::new();
         token.cancel();
         for state in [
@@ -725,8 +729,23 @@ mod verification {
         ] {
             agent.state = state;
             agent.state_processing_handle_event(late()).await.unwrap();
-            assert!(agent.tool_ctx.trace.read().await.is_empty());
             assert!(matches!(agent.state, InternalAgentState::Processing { .. }));
+            assert_eq!(edit_log.drain_edited_files().await, ["a.py"]);
         }
+
+        // The agent was stopped.
+        agent.state = InternalAgentState::Paused;
+        agent.state_pause_handle_event(late()).await.unwrap();
+        assert!(matches!(agent.state, InternalAgentState::Paused));
+        assert_eq!(edit_log.drain_edited_files().await, ["a.py"]);
+
+        // The user spoke, and the agent is about to think again.
+        agent.state = InternalAgentState::Running;
+        agent.state_running_handle_event(late()).await.unwrap();
+        assert!(matches!(agent.state, InternalAgentState::Running));
+        assert_eq!(edit_log.drain_edited_files().await, ["a.py"]);
+
+        // Wherever it was, the model was told nothing.
+        assert!(agent.tool_ctx.trace.read().await.is_empty());
     }
 }

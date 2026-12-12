@@ -7,11 +7,15 @@ impl AgentCore {
         event: InternalAgentEvent,
     ) -> Result<(), AgentError> {
         match event {
-            InternalAgentEvent::CancelTask
-            | InternalAgentEvent::AdvisorCompleted { .. }
-            | InternalAgentEvent::VerificationCompleted { .. } => {
-                // Silently ignore. An advisor or verification result can arrive
-                // after the agent stopped waiting for it; it is dropped.
+            InternalAgentEvent::CancelTask | InternalAgentEvent::AdvisorCompleted { .. } => {
+                // Silently ignore. An advisor result can arrive after the
+                // agent stopped waiting for it; it is dropped.
+                Ok(())
+            }
+            InternalAgentEvent::VerificationCompleted { edited_files, .. } => {
+                // A verification result can arrive late too: its files
+                // are due again.
+                self.drop_verification_result(edited_files).await;
                 Ok(())
             }
             _ => {

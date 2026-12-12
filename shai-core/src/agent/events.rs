@@ -37,9 +37,12 @@ pub enum InternalAgentEvent {
     },
     /// All tools completed execution
     ToolsCompleted { any_denied: bool },
-    /// Post-edit verification ran to its end: its diagnostics, if any.
-    /// A cancelled run reports nothing
-    VerificationCompleted { diagnostics: Option<String> },
+    /// Post-edit verification of `edited_files` ran to its end: its
+    /// diagnostics, if any. A cancelled run reports nothing
+    VerificationCompleted {
+        edited_files: Vec<String>,
+        diagnostics: Option<String>,
+    },
     /// An advisor review finished: a note, nothing to say, or why it failed
     AdvisorCompleted {
         review_id: u64,
