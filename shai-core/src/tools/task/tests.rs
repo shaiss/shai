@@ -1945,9 +1945,13 @@ fn the_whole_result_never_exceeds_the_limit_however_small() {
                 // Errors are bounded too.
                 let (result, _) =
                     task::finish(task::Outcome::Error("e".repeat(500)), note, notices, limit);
+                // A plain result only when no error text fits after the
+                // display prefix; above that, always an error.
+                let display_prefix = ToolResult::error(String::new()).to_string().len();
                 let text = match &result {
-                    ToolResult::Success { output, .. } => output.clone(),
-                    _ => error(&result),
+                    ToolResult::Success { output, .. } if limit <= display_prefix => output.clone(),
+                    ToolResult::Error { .. } if limit > display_prefix => error(&result),
+                    other => panic!("limit {limit}: unexpected {other:?}"),
                 };
                 assert!(text.len() <= limit, "limit {limit}");
             }
@@ -2459,15 +2463,16 @@ fn an_error_keeps_its_reason_when_room_is_short() {
             limit,
         );
         // A limit no larger than the display prefix returns the start of
-        // the reason as a plain result.
+        // the reason as a plain result; any larger limit, an error.
+        let display_prefix = ToolResult::error(String::new()).to_string().len();
         let out = match &result {
-            ToolResult::Success { output, .. } => output.clone(),
-            _ => error(&result),
+            ToolResult::Success { output, .. } if limit <= display_prefix => output.clone(),
+            ToolResult::Error { .. } if limit > display_prefix => error(&result),
+            other => panic!("limit {limit}: unexpected {other:?}"),
         };
         assert!(out.len() <= limit, "limit {limit}: {out:?}");
         // The reason is there whenever it could be: nothing in front of it
         // may push it out.
-        let display_prefix = ToolResult::error(String::new()).to_string().len();
         let room = if limit > display_prefix {
             limit - display_prefix
         } else {
