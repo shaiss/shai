@@ -1390,6 +1390,39 @@ mod cli_tests {
     }
 
     #[test]
+    fn serve_hides_the_startup_providers_key_from_a_session_that_does_not_use_it() {
+        let _lock = crate::tui::app::tests::CONFIG_HOME_LOCK.blocking_lock();
+        let before = shai_llm::secrets::enabled();
+        shai_llm::secrets::set_enabled(true);
+        // A key with no recognisable shape, which only its name gives away.
+        let key = format!("srv{}", "Zx8Cv4Bn".repeat(2));
+        let name = "SHAI_SERVE_KEY_TEST_API_KEY";
+        let config: ShaiConfig = serde_json::from_value(serde_json::json!({
+            "providers": [{
+                "provider": "openai",
+                "env_vars": {name: key},
+                "model": "m",
+                "tool_method": "FunctionCall"
+            }],
+            "selected_provider": 0
+        }))
+        .unwrap();
+        // A named session builds its client from its own settings and reads
+        // the process, so a scrubber of the process stands for it.
+        let session = shai_llm::secrets::SecretScrubber::new();
+        let text = format!("the key is {key} here");
+        let open = session.scrub_text(&text);
+        apply_startup_scrub_policy(Some(&config));
+        let hidden = session.scrub_text(&text);
+        let exported = std::env::var_os(name);
+        shai_llm::secrets::set_enabled(before);
+        assert!(session.is_enabled(), "scrubbing is off");
+        assert_eq!(open, text, "the key was known before the policy");
+        assert!(!hidden.contains(&key), "{hidden}");
+        assert!(exported.is_none(), "the key was exported");
+    }
+
+    #[test]
     fn a_starter_that_could_not_be_saved_is_reported() {
         let mut out = Vec::new();
         assert!(report_starter_save(Ok(()), &mut out));

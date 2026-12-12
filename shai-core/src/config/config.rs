@@ -403,8 +403,8 @@ impl ShaiConfig {
     }
 
     /// Apply the `secrets` section to the scrubbers of the process, and have
-    /// them know the credentials of the configured MCP servers and the base
-    /// URL of the selected provider.
+    /// them know the credentials of the configured MCP servers and the API
+    /// key and base URL of the selected provider.
     ///
     /// Called by [`Self::set_env_vars`]: the config whose provider the
     /// process exports is the one whose setting applies.
@@ -434,6 +434,13 @@ impl ShaiConfig {
         // name and secret query values on their own.
         if let Some(provider) = self.get_selected_provider() {
             for (name, value) in &provider.env_vars {
+                // A key or token of the provider is a secret by the rule used
+                // for the environment. `shai serve` exports nothing, so a
+                // named session, which reads the process, would not know it
+                // otherwise.
+                if shai_llm::secrets::env_value_is_secret(name, value) {
+                    shai_llm::secrets::remember(value);
+                }
                 if name.to_ascii_uppercase().ends_with("_BASE_URL") {
                     // The password of the address is a secret on its own,
                     // as for a named agent and an MCP server.
@@ -1750,6 +1757,35 @@ mod tests {
         let url = format!("http://bot:{password}@pw-primary.example.test:11434/v1");
         let scrubbed = scrubbed_with_primary_base_url(&url, &format!("pass {password} end"));
         assert!(!scrubbed.contains(&password), "{scrubbed}");
+    }
+
+    #[test]
+    fn the_api_key_of_the_selected_provider_is_hidden_without_being_exported() {
+        let _guard = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _scrub = ScrubSettingGuard::capture();
+        // A key with no recognisable shape, which only its name gives away.
+        let key = format!("prk{}", "Qw7Er3Ty".repeat(2));
+        let name = "SHAI_PRIMARY_KEY_TEST_API_KEY";
+        let note = "acme-labs-team";
+        let config = config_with(
+            "openai",
+            &[(name, &key), ("SHAI_PRIMARY_KEY_TEST_ORG", note)],
+        );
+        let text = format!("the key is {key} and the team is {note}");
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(
+            scrubber.is_enabled(),
+            "scrubbing is off (is SHAI_SECRET_SCRUB set to a false value?)"
+        );
+        assert_eq!(scrubber.scrub_text(&text), text, "the key is known already");
+        config.apply_secret_scrubbing();
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(!scrubbed.contains(&key), "{scrubbed}");
+        assert!(scrubbed.contains(note), "{scrubbed}");
+        assert!(std::env::var_os(name).is_none(), "the key was exported");
+        // A scrubber made later knows it as well.
+        let later = shai_llm::secrets::SecretScrubber::new();
+        assert!(!later.scrub_text(&text).contains(&key));
     }
 
     #[test]
