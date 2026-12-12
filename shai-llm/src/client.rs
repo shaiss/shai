@@ -1613,6 +1613,7 @@ mod provider_settings_tests {
         provider.client = ChatClient::new("test-key".into(), server.url());
         let llm = LlmClient {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         };
 
         let request = ChatCompletionParametersBuilder::default()
@@ -1676,6 +1677,7 @@ mod provider_settings_tests {
         provider.client = ChatClient::new("test-key".into(), server.url());
         let llm = LlmClient {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         };
 
         let request = ChatCompletionParametersBuilder::default()
@@ -1742,6 +1744,7 @@ mod provider_settings_tests {
         provider.client = ChatClient::new("test-key".into(), server.url());
         let llm = LlmClient {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         };
         let request = ChatCompletionParametersBuilder::default()
             .model("test-model".to_string())
@@ -1810,6 +1813,7 @@ mod provider_settings_tests {
         provider.client = ChatClient::new("test-key".into(), server.url());
         let llm = LlmClient {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         };
         let request = ChatCompletionParametersBuilder::default()
             .model("test-model".to_string())
@@ -1924,6 +1928,7 @@ mod provider_settings_tests {
         provider.client = ChatClient::new("test-key".into(), server.url());
         let llm = LlmClient {
             provider: Box::new(provider),
+            scrubber: std::sync::Arc::default(),
         };
         let request = ChatCompletionParametersBuilder::default()
             .model("test-model".to_string())
