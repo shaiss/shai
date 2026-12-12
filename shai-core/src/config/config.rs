@@ -326,17 +326,36 @@ impl ShaiConfig {
     /// Load the config, or the built-in default as an in-memory template.
     ///
     /// Used by the auth wizard so a first `shai auth` has something to show.
-    /// Returns a warning message only when a config file exists but could not
-    /// be loaded; the default is not written unless the user saves.
+    /// Returns a warning message only when a config file — the modern
+    /// `auth.config.json` or the legacy `auth.config` — is there but could
+    /// not be loaded; the default is not written unless the user saves.
     pub fn load_or_default() -> (ShaiConfig, Option<String>) {
         match Self::load() {
             Ok(config) => (config, None),
-            Err(e) => {
-                let warning =
-                    Self::exists().then(|| format!("Failed to load config, using default: {}", e));
-                (ShaiConfig::default(), warning)
-            }
+            Err(e) => (
+                ShaiConfig::default(),
+                Self::load_failure_warning(e.as_ref()),
+            ),
         }
+    }
+
+    /// The one warning a failed [`Self::load`] shows in
+    /// [`Self::load_or_default`]: which of the two supported config files was
+    /// attempted and why it could not be read. The reason is scrubbed with
+    /// [`super::roles::describe_load_error`], because the parser's own
+    /// message can quote the offending value and a config file holds
+    /// credentials. `None` when no config file is there, so a first run
+    /// stays quiet.
+    fn load_failure_warning(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+        let path = [Self::config_path().ok(), Self::legacy_config_path().ok()]
+            .into_iter()
+            .flatten()
+            .find(|path| path.exists())?;
+        Some(format!(
+            "Failed to load config, using default: the config file {} could not be loaded ({})",
+            path.display(),
+            super::roles::describe_load_error(error),
+        ))
     }
 
     /// Set environment variables from the currently selected provider.
@@ -912,6 +931,53 @@ mod tests {
         assert_eq!(pulled.providers.len(), 1);
         assert!(pulled.roles.is_unset());
         assert!(pulled.resolve_role("planner").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_malformed_legacy_auth_config_warns_in_load_or_default() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let config_dir = dir.path().join("shai");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        // A first run with no config file at all stays quiet.
+        let (_, warning) = ShaiConfig::load_or_default();
+        assert!(warning.is_none(), "{warning:?}");
+
+        // Only the legacy file is there, and it is malformed. The value is
+        // one the parser's own message would quote; the warning must not.
+        // Before the fix this fell through silently, because `exists()`
+        // looked only for `auth.config.json`.
+        let legacy = r#"{"providers": "sk-test-FAKE-SECRET-0000", "selected_provider": 0}"#;
+        std::fs::write(config_dir.join("auth.config"), legacy).unwrap();
+        let (config, warning) = ShaiConfig::load_or_default();
+        // The fallback behavior is unchanged: the default template.
+        assert_eq!(
+            serde_json::to_string(&config).unwrap(),
+            serde_json::to_string(&ShaiConfig::default()).unwrap()
+        );
+        let warning = warning.expect("a malformed legacy auth.config must not be silent");
+        assert!(
+            warning.contains("Failed to load config, using default"),
+            "{warning}"
+        );
+        assert!(warning.contains("auth.config"), "{warning}");
+        assert!(!warning.contains("auth.config.json"), "{warning}");
+        assert!(warning.contains("could not be loaded"), "{warning}");
+        assert!(warning.contains("line 1 column"), "{warning}");
+        assert!(!warning.contains("sk-test-FAKE-SECRET-0000"), "{warning}");
+
+        // The modern file is named the same way when it is the broken one.
+        std::fs::remove_file(config_dir.join("auth.config")).unwrap();
+        std::fs::write(config_dir.join("auth.config.json"), legacy).unwrap();
+        let (_, warning) = ShaiConfig::load_or_default();
+        let warning = warning.expect("a malformed modern auth.config must warn as before");
+        assert!(warning.contains("auth.config.json"), "{warning}");
+        assert!(warning.contains("line 1 column"), "{warning}");
+        assert!(!warning.contains("sk-test-FAKE-SECRET-0000"), "{warning}");
     }
 
     // Serializes tests that read or write APPLIED_ENV_VARS / set_env_vars.
