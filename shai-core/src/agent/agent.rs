@@ -660,7 +660,7 @@ impl AgentCore {
     }
 
     /// Handle a command
-    async fn handle_command(&mut self, command: SentCommand) -> Result<(), AgentError> {
+    pub(crate) async fn handle_command(&mut self, command: SentCommand) -> Result<(), AgentError> {
         debug!(target: "agent::command", event = ?command);
         let SentCommand {
             command,
@@ -725,6 +725,8 @@ impl AgentCore {
                     Ok(AgentResponse::Ack)
                 }),
             AgentRequest::Regenerate => {
+                self.stop_background_subagents("the turn was regenerated")
+                    .await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
                     .and({
@@ -762,6 +764,10 @@ impl AgentCore {
                 Ok(AgentResponse::Temperature { temperature })
             }
             AgentRequest::SendUserInput { input } => {
+                // A new turn: the background subagents of the one before go,
+                // even when the agent is between steps (Running), where
+                // `CancelTask` does nothing.
+                self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
                     .and({
@@ -785,6 +791,7 @@ impl AgentCore {
                     })
             }
             AgentRequest::SendTrace { messages } => {
+                self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
                     .and({
@@ -854,7 +861,10 @@ impl AgentCore {
     }
 
     /// Handle an event
-    async fn handle_event(&mut self, event: InternalAgentEvent) -> Result<(), AgentError> {
+    pub(crate) async fn handle_event(
+        &mut self,
+        event: InternalAgentEvent,
+    ) -> Result<(), AgentError> {
         debug!(target: "agent::internal_event", event = ?event);
         match self.state {
             InternalAgentState::Starting => self.state_starting_handle_event(event).await,
@@ -869,6 +879,16 @@ impl AgentCore {
 
     /// Set agent status and emit event
     pub async fn set_state(&mut self, to_state: InternalAgentState) {
+        // Background subagents belong to the turn that started them: a turn
+        // that ends (paused for the user, completed, failed) takes them along.
+        if matches!(
+            to_state,
+            InternalAgentState::Paused
+                | InternalAgentState::Completed { .. }
+                | InternalAgentState::Failed { .. }
+        ) {
+            self.stop_background_subagents("the turn ended").await;
+        }
         let old_state = self.state.to_public();
         let new_state = to_state.to_public();
 
