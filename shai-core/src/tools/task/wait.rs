@@ -4,7 +4,8 @@
 //! `task_wait` and `task_cancel`: collect and stop background subagents.
 
 use super::background::{
-    wait_timeout, Cancelled, Subagents, WaitEnd, Waited, DEFAULT_WAIT_SECS, MAX_WAIT_SECS,
+    wait_timeout, Cancelled, EndStatus, Ended, Subagents, WaitEnd, Waited, DEFAULT_WAIT_SECS,
+    MAX_WAIT_SECS,
 };
 use super::task::{TASK_CANCEL_TOOL_NAME, TASK_TOOL_NAME, TASK_WAIT_TOOL_NAME};
 use crate::tools::types::{Tool, ToolCapability, ToolResult};
@@ -178,23 +179,19 @@ impl Tool for TaskWaitTool {
         }
         let timeout = wait_timeout(params.timeout_secs);
         let cancel = cancel_token.unwrap_or_default();
-        let (items, timed_out) = match subagents
-            .wait(&params.ids, params.mode == WaitMode::Any, timeout, &cancel)
-            .await
-        {
+        let (end, epoch) = subagents
+            .wait_in_epoch(&params.ids, params.mode == WaitMode::Any, timeout, &cancel)
+            .await;
+        let (items, timed_out) = match end {
             WaitEnd::Done(items) => (items, false),
             WaitEnd::TimedOut(items) => (items, true),
             WaitEnd::Cancelled => {
                 return ToolResult::error(format!("{TASK_WAIT_TOOL_NAME} was cancelled"))
             }
         };
-        render_wait(
-            items,
-            timed_out,
-            timeout.as_secs(),
-            limit,
-            |info, result| subagents.restore(info, result),
-        )
+        render_wait(items, timed_out, timeout.as_secs(), limit, |info, ended| {
+            subagents.restore(info, ended, epoch)
+        })
     }
 }
 
@@ -215,12 +212,12 @@ fn cut(text: &mut String, max: usize) {
 /// handed to `restore`, so it stays uncollected, and a line says to collect
 /// it on its own. A wait for one task always returns it, cut to the limit if
 /// it has to be.
-fn render_wait(
+pub(super) fn render_wait(
     items: Vec<Waited>,
     timed_out: bool,
     timeout_secs: u64,
     limit: usize,
-    mut restore: impl FnMut(super::background::TaskInfo, ToolResult),
+    mut restore: impl FnMut(super::background::TaskInfo, Ended),
 ) -> ToolResult {
     let single = items.len() == 1;
     let mut finished = Vec::new();
@@ -232,17 +229,29 @@ fn render_wait(
     let mut reports = Vec::new();
     for item in items {
         match item {
-            Waited::Finished(info, result) => {
-                let (status, body) = match &result {
-                    ToolResult::Success { output, .. } => ("finished", output.clone()),
-                    ToolResult::Error { error, .. } => ("failed", error.clone()),
-                    ToolResult::Denied => ("denied", "the subagent was denied".to_string()),
+            Waited::Finished(info, ended) => {
+                // The label comes from how the task ended, never from its
+                // (possibly cut) text.
+                let status = match ended.status {
+                    EndStatus::Finished => "finished",
+                    EndStatus::Failed => "failed",
+                    EndStatus::Cancelled => "cancelled",
                 };
+                let body = match &ended.result {
+                    ToolResult::Success { output, .. } => output.clone(),
+                    ToolResult::Error { error, .. } => error.clone(),
+                    ToolResult::Denied => "the subagent was denied".to_string(),
+                };
+                let held = format!(
+                    "[task {} · {status}, not shown: no room in this result; collect it with {TASK_WAIT_TOOL_NAME} on its own]",
+                    info.id
+                );
                 reports.push((
                     sections.len(),
                     format!("[task {} · {status}]\n{body}", info.id),
+                    held,
                     info,
-                    result,
+                    ended,
                 ));
                 sections.push(None);
             }
@@ -269,34 +278,35 @@ fn render_wait(
             running.len()
         ));
     }
-    let held_line = |id: &str| {
-        format!("[task {id} · finished, not shown: no room in this result; collect it with {TASK_WAIT_TOOL_NAME} on its own]")
-    };
-    // What the result takes without the reports, counting a held-back
-    // line for each of them (the most it can need).
+    // What the result takes without the reports.
     let separators = 2 * sections.len().saturating_sub(1);
-    let mut used = head.len()
-        + separators
-        + sections.iter().flatten().map(String::len).sum::<usize>()
-        + reports
-            .iter()
-            .map(|(_, _, info, _)| held_line(&info.id).len())
-            .sum::<usize>();
-    for (index, mut section, info, result) in reports {
-        let held = held_line(&info.id);
-        let grows = section.len().saturating_sub(held.len());
-        if limit == usize::MAX || used + grows <= limit {
-            used += grows;
+    let mut used =
+        head.len() + separators + sections.iter().flatten().map(String::len).sum::<usize>();
+    // Each report takes at least the shorter of itself and its held-back
+    // line; that much is kept for the reports not yet placed.
+    let least = |section: &String, held: &String| section.len().min(held.len());
+    let mut rest: usize = reports.iter().map(|(_, s, h, _, _)| least(s, h)).sum();
+    for (index, mut section, held, info, ended) in reports {
+        rest -= least(&section, &held);
+        // A report no longer than its held-back line always goes in: holding
+        // it back would only take more room.
+        if limit == usize::MAX
+            || section.len() <= held.len()
+            || used + section.len() + rest <= limit
+        {
+            used += section.len();
             finished.push(info.id.clone());
             sections[index] = Some(section);
         } else if single {
             cut(&mut section, limit.saturating_sub(head.len()));
+            used += section.len();
             finished.push(info.id.clone());
             sections[index] = Some(section);
         } else {
+            used += held.len();
             held_back.push(info.id.clone());
             sections[index] = Some(held);
-            restore(info, result);
+            restore(info, ended);
         }
     }
     let mut text = head;
