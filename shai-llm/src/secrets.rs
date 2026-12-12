@@ -9,7 +9,9 @@
 //! [`SecretScrubber`], which replaces each secret with a placeholder such as
 //! `__SHAI_SECRET_1__`. When the answer comes back, placeholders the model
 //! repeats in the arguments of a tool call are put back to the real value, so
-//! a tool the model asks to run still gets the value it needs. The text of an
+//! a tool the model asks to run still gets the value it needs. That is done
+//! for answers of `LlmClient::chat`; the tool calls of a streamed answer
+//! (`chat_stream`) are passed on as they come, with no value put back. The text of an
 //! answer is left as it is: a placeholder in it is never expanded. The
 //! conversation kept in memory therefore holds the real values in what was
 //! sent and the tool calls, and only the copy that is sent is scrubbed.
@@ -82,7 +84,7 @@ static SHARED: Shared = Shared {
 /// that reads the process environment (the ones of [`crate::LlmClient`]s).
 pub fn remember(value: &str) {
     let value = value.trim();
-    if !can_be_known(value) {
+    if !can_be_remembered(value) {
         return;
     }
     let mut remembered = SHARED
@@ -240,7 +242,7 @@ pub fn url_password_forms(value: &str) -> Vec<String> {
     if decoded != password {
         forms.push(decoded);
     }
-    forms.retain(|form| can_be_known(form));
+    forms.retain(|form| can_be_remembered(form));
     forms
 }
 
@@ -312,7 +314,7 @@ pub fn address_secret_forms(address: &str) -> Vec<String> {
             forms.push(decoded);
         }
     }
-    forms.retain(|form| can_be_known(form));
+    forms.retain(|form| can_be_remembered(form));
     forms.dedup();
     forms
 }
@@ -396,13 +398,19 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
-/// True if `value` can stand as a known secret: long enough, and not a path
-/// (a variable such as `GOOGLE_APPLICATION_CREDENTIALS` names a file, and
-/// hiding the path would only hide where the file is).
+/// True if a variable's `value` can stand as a known secret: one that can
+/// be remembered, and not a path (a variable such as
+/// `GOOGLE_APPLICATION_CREDENTIALS` names a file, and hiding the path would
+/// only hide where the file is).
 fn can_be_known(value: &str) -> bool {
+    can_be_remembered(value) && !value.starts_with('/') && !value.starts_with("~/")
+}
+
+/// True if `value`, given as a secret, can be remembered: long enough, and
+/// not a placeholder or a part of one. A value given as a secret (a key, a
+/// password, a query credential) is one whatever it starts with.
+fn can_be_remembered(value: &str) -> bool {
     value.len() >= MIN_SECRET_LEN
-        && !value.starts_with('/')
-        && !value.starts_with("~/")
         && !value.contains(PLACEHOLDER_PREFIX)
         && !PLACEHOLDER_PREFIX.contains(value)
 }
@@ -673,16 +681,6 @@ fn starts_key_body(text: &str, at: usize) -> bool {
         return is_key_line(text, at, at + line.len());
     }
     false
-}
-
-/// Where the private key blocks whose end is missing start: from there to
-/// the end of the text is taken. Complete blocks are already replaced by
-/// the shape that knows their end.
-fn first_cut_short_pem_start(text: &str) -> Option<usize> {
-    PEM_BEGIN
-        .find_iter(text)
-        .find(|found| starts_key_body(text, found.end()))
-        .map(|found| found.start())
 }
 
 fn is_token_char(c: char) -> bool {
@@ -1038,10 +1036,11 @@ impl State {
         }
     }
 
-    /// True if scrubbing `text`, decoded JSON, would change it. Nothing is
-    /// written down: `text` is not sent.
-    fn holds_secret(&mut self, text: &str) -> bool {
-        if text.is_empty() {
+    /// True if scrubbing the strings, keys and numbers of `value`, as they
+    /// are decoded, would change any of them. Nothing is written down:
+    /// `value` is not sent.
+    fn holds_secret(&mut self, value: &serde_json::Value) -> bool {
+        if value.as_array().is_some_and(|items| items.is_empty()) {
             return false;
         }
         let saved = (
@@ -1052,8 +1051,8 @@ impl State {
             std::mem::take(&mut self.spots),
             self.in_json,
         );
-        self.in_json = true;
-        let found = self.scrub(text) != text;
+        self.in_json = false;
+        let found = self.scrub_value(&mut value.clone());
         (
             self.by_secret,
             self.by_placeholder,
@@ -1215,13 +1214,61 @@ impl State {
         }
         // Private key blocks whose end is missing, from their start to the
         // end of the text.
-        if let Some(start) = first_cut_short_pem_start(&text) {
+        if let Some(start) = self.cut_short_pem_start(&text) {
             let whole = self.expanded_at(&text, start, text.len());
             let placeholder = self.placeholder(&whole, "PEM private key (cut short)");
             self.replaced(&[(start, text.len(), placeholder.clone())]);
             text = format!("{}{placeholder}", &text[..start]);
         }
         text
+    }
+
+    /// Where the first private key block of `text` whose end is missing
+    /// starts. What follows a marker is judged as it was written: a value
+    /// this pass already replaced there is read as the value, so that a key
+    /// body that starts with a known value is still taken for one.
+    fn cut_short_pem_start(&self, text: &str) -> Option<usize> {
+        PEM_BEGIN
+            .find_iter(text)
+            .find(|found| {
+                let from = found.end();
+                let mut end = text.len().min(from.saturating_add(8 * PEM_LOOKAHEAD));
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if !self.spots.iter().any(|(at, _)| *at >= from && *at < end) {
+                    return starts_key_body(text, from);
+                }
+                starts_key_body(&self.as_written(text, from, end), 0)
+            })
+            .map(|found| found.start())
+    }
+
+    /// `text[start..end]` with the placeholders this pass wrote wholly
+    /// inside it put back to the values they stand for.
+    fn as_written(&self, text: &str, start: usize, end: usize) -> String {
+        let mut spots: Vec<&(usize, String)> = self
+            .spots
+            .iter()
+            .filter(|(at, placeholder)| *at >= start && at + placeholder.len() <= end)
+            .collect();
+        spots.sort_by_key(|(at, _)| *at);
+        let mut out = String::with_capacity(end - start);
+        let mut last = start;
+        for (at, placeholder) in spots {
+            let stop = at + placeholder.len();
+            if *at < last || text.get(*at..stop) != Some(placeholder.as_str()) {
+                continue;
+            }
+            let Some(value) = self.by_placeholder.get(placeholder) else {
+                continue;
+            };
+            out.push_str(&text[last..*at]);
+            out.push_str(value);
+            last = stop;
+        }
+        out.push_str(&text[last..end]);
+        out
     }
 
     /// A secret found in the text being scrubbed, as the value it stands
@@ -1422,7 +1469,7 @@ impl State {
             let dropped = dropped_entries(&raw);
             let changed = self.scrub_value(&mut value);
             return if changed || self.holds_secret(&dropped) {
-                self.take_back(&dropped);
+                self.take_back(&dropped.to_string());
                 serde_json::to_string(&value).unwrap_or(raw)
             } else {
                 raw
@@ -1495,16 +1542,17 @@ impl State {
     }
 }
 
-/// The entries that parsing the JSON `text` leaves out, as text: when two
-/// entries of an object have the same key, once its escapes are decoded, the
-/// last one is kept. Each left-out entry is its key and its value, decoded,
-/// including the ones inside values that are kept. Empty if there are none.
-fn dropped_entries(text: &str) -> String {
+/// The entries that parsing the JSON `text` leaves out: when two entries of
+/// an object have the same key, once its escapes are decoded, the last one
+/// is kept. Each left-out entry is a pair of its key and its value, decoded,
+/// including the ones inside values that are kept. An empty array if there
+/// are none.
+fn dropped_entries(text: &str) -> serde_json::Value {
     use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
     use serde_json::Value;
     use std::cell::RefCell;
 
-    struct Walk<'a>(&'a RefCell<String>);
+    struct Walk<'a>(&'a RefCell<Vec<Value>>);
 
     impl<'de> DeserializeSeed<'de> for Walk<'_> {
         type Value = Value;
@@ -1526,9 +1574,9 @@ fn dropped_entries(text: &str) -> String {
             while let Some(key) = access.next_key::<String>()? {
                 let value = access.next_value_seed(Walk(self.0))?;
                 if let Some(old) = map.insert(key.clone(), value) {
-                    let mut dropped = self.0.borrow_mut();
-                    dropped.push_str(&key);
-                    dropped.push_str(&old.to_string());
+                    self.0
+                        .borrow_mut()
+                        .push(Value::Array(vec![Value::String(key), old]));
                 }
             }
             Ok(Value::Object(map))
@@ -1560,12 +1608,12 @@ fn dropped_entries(text: &str) -> String {
         }
     }
 
-    let dropped = RefCell::new(String::new());
+    let dropped = RefCell::new(Vec::new());
     let mut parser = serde_json::Deserializer::from_str(text);
     if Walk(&dropped).deserialize(&mut parser).is_err() {
-        return String::new();
+        return Value::Array(Vec::new());
     }
-    dropped.into_inner()
+    Value::Array(dropped.into_inner())
 }
 
 /// Replaces secrets with placeholders on the way to a provider, and the
@@ -1656,7 +1704,7 @@ impl SecretScrubber {
     /// this scrubber sends.
     pub fn remember(&self, value: &str) {
         let value = value.trim();
-        if !can_be_known(value) {
+        if !can_be_remembered(value) {
             return;
         }
         let mut state = self.lock();

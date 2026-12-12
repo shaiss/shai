@@ -2633,18 +2633,39 @@ fn dropped_duplicate_entries_are_scrubbed_too() {
     // Entries left out by duplicate keys are scrubbed too, and the
     // rewritten arguments are sent when that changes them.
     let cases = [
-        r#"{"k":"\u0044emoValue42","k":"x","z":"FirstValue42"}"#,
-        r#"{"k":"\u0044\u0065\u006d\u006fValue42","k":"x"}"#,
-        r#"{"k":"Demo\u0056alue42","k":"x"}"#,
-        r#"{"k":{"inner":"\u0044emoValue42"},"k":"x"}"#,
-        r#"{"k":["\u0044emoValue42"],"k":"x"}"#,
-        r#"{"o":{"k":"\u0044emoValue42","k":"x"}}"#,
-        r#"{"k":"\u0044emoValue42","k":"y","k":"x"}"#,
+        (
+            r#"{"k":"\u0044emoValue42","k":"x","z":"FirstValue42"}"#,
+            r#"{"k":"x","z":"__SHAI_SECRET_1__"}"#,
+        ),
+        (
+            r#"{"k":"\u0044\u0065\u006d\u006fValue42","k":"x"}"#,
+            r#"{"k":"x"}"#,
+        ),
+        (r#"{"k":"Demo\u0056alue42","k":"x"}"#, r#"{"k":"x"}"#),
+        (
+            r#"{"k":{"inner":"\u0044emoValue42"},"k":"x"}"#,
+            r#"{"k":"x"}"#,
+        ),
+        (r#"{"k":["\u0044emoValue42"],"k":"x"}"#, r#"{"k":"x"}"#),
+        (
+            r#"{"o":{"k":"\u0044emoValue42","k":"x"}}"#,
+            r#"{"o":{"k":"x"}}"#,
+        ),
+        (
+            r#"{"k":"\u0044emoValue42","k":"y","k":"x"}"#,
+            r#"{"k":"x"}"#,
+        ),
     ];
-    for arguments in cases {
+    for (arguments, expected) in cases {
         let (scrubber, body, given) = send_duplicate_keys(arguments, None);
         assert!(!body.contains("emoValue42"), "{arguments}: {body}");
         assert!(!body.contains("FirstValue42"), "{arguments}: {body}");
+        // The arguments sent are exactly these.
+        let sent = format!(
+            r#""arguments":{}"#,
+            serde_json::to_string(expected).unwrap()
+        );
+        assert!(body.contains(&sent), "{arguments}: {body}");
         // No placeholder that is allowed back stands for it.
         for placeholder in &given.0 {
             let written = format!(r#"{{"command":"echo {placeholder}"}}"#);
@@ -2671,6 +2692,100 @@ fn scrubbing_left_out_entries_writes_nothing_down() {
     assert!(!body.contains("emoValue42"), "{body}");
     assert!(body.contains(r#""content":"__SHAI_SECRET_1__""#), "{body}");
     assert_eq!(given.0, placeholder_set(&[1]), "{given:?}");
+}
+
+#[test]
+fn a_cut_short_key_whose_start_is_a_known_value_is_still_replaced() {
+    // The start of the key body is a value the scrubber knows, so it is
+    // replaced first; the rest of the body must still go.
+    let body = format!(
+        "MIIEvQIBADANBgkqhkiG9w0BAQEF{}",
+        "AASCBKcwggSjAgEAAoIB".repeat(2)
+    );
+    let known = &body[..20];
+    let rest = &body[20..];
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember(known);
+    for text in [
+        format!("{}\n{body}\nAbCdEfGh12", pem_begin("PRIVATE KEY")),
+        format!("{}\r\n{body}", pem_begin("RSA PRIVATE KEY")),
+        format!("{} {body}", pem_begin("PRIVATE KEY")),
+        format!(
+            "{{\"t\":\"{}\\n{body}\\nAbCdEfGh12\"}}",
+            pem_begin("PRIVATE KEY")
+        ),
+    ] {
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(!scrubbed.contains(known), "{scrubbed}");
+        assert!(!scrubbed.contains(rest), "{scrubbed}");
+        assert!(!scrubbed.contains("AbCdEfGh12"), "{scrubbed}");
+    }
+    // A quoted marker with prose after it stays as it is, known value or not.
+    let text = format!("{}\nThisIsNotAKey\nmore prose", pem_begin("PRIVATE KEY"));
+    assert_eq!(scrubber.scrub_text(&text), text);
+}
+
+#[test]
+fn left_out_entries_are_checked_as_decoded_strings() {
+    // An entry left out by a duplicate key holds a known value after an
+    // escaped character; the rest of the arguments needs no change.
+    for arguments in [
+        r#"{"k":"\n\u0044emoValue42","k":"x"}"#,
+        r#"{"k":"\t\u0044emoValue42","k":"x"}"#,
+        r#"{"k":"\"\u0044emoValue42","k":"x"}"#,
+        r#"{"k":{"\n\u0044emoValue42":1},"k":"x"}"#,
+        r#"{"k":["a","\r\u0044emoValue42"],"k":"x"}"#,
+    ] {
+        let (_scrubber, body, _given) = send_duplicate_keys(arguments, None);
+        assert!(!body.contains("emoValue42"), "{arguments}: {body}");
+        assert!(
+            body.contains(r#""arguments":"{\"k\":\"x\"}""#),
+            "{arguments}: {body}"
+        );
+    }
+    // The same with a known value that is a plain word.
+    let scrubber = scrubber_with(&[("DEMO_TOKEN", "production")]);
+    for arguments in [
+        r#"{"k":"\n\u0070roduction","k":"x"}"#,
+        r#"{"k":"\t\u0070roduction","k":"x"}"#,
+        r#"{"k":{"\n\u0070roduction":1},"k":"x"}"#,
+    ] {
+        let mut sent = request(vec![assistant_call(arguments)]);
+        scrubber.scrub_request(&mut sent);
+        let body = body_of(&sent);
+        assert!(!body.contains("roduction"), "{arguments}: {body}");
+        assert!(
+            body.contains(r#""arguments":"{\"k\":\"x\"}""#),
+            "{arguments}: {body}"
+        );
+    }
+}
+
+#[test]
+fn a_left_out_key_and_its_value_are_checked_apart() {
+    // Together the key and the value of the left-out entry spell a known
+    // value, but neither holds it: the arguments are sent as written.
+    let arguments = r#"{"DemoValue":42,"DemoValue":1}"#;
+    let (_scrubber, body, _given) = send_duplicate_keys(arguments, None);
+    let expected = format!(
+        r#""arguments":{}"#,
+        serde_json::to_string(arguments).expect("arguments serialize")
+    );
+    assert!(body.contains(&expected), "{body}");
+}
+
+#[test]
+fn a_query_credential_that_starts_with_a_slash_is_remembered() {
+    let forms = address_secret_forms("https://h.test/v1?api_key=%2FAbCd1234Xyz");
+    assert!(forms.contains(&"/AbCd1234Xyz".to_string()), "{forms:?}");
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember("/AbCd1234Xyz");
+    let scrubbed = scrubber.scrub_text("the key is /AbCd1234Xyz here");
+    assert!(!scrubbed.contains("AbCd1234Xyz"), "{scrubbed}");
+    // A variable that names a credentials file still keeps its path.
+    let scrubber = scrubber_with(&[("GOOGLE_APPLICATION_CREDENTIALS", "/home/me/creds.json")]);
+    let text = "read /home/me/creds.json";
+    assert_eq!(scrubber.scrub_text(text), text);
 }
 
 #[test]
