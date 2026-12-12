@@ -3937,3 +3937,96 @@ fn the_router_task_is_cut_and_its_answer_must_name_one_role() {
     assert_eq!(task.chars().count(), 500);
     assert!(task.ends_with('…'));
 }
+
+#[tokio::test]
+async fn no_router_role_means_no_request() {
+    // Only a role and the parent: nothing to ask, so nothing is asked.
+    let script = Script::new(vec![text("done")]);
+    let models = FakeModels(HashMap::from([(
+        "fast",
+        (script.client("fast"), "fast-model"),
+    )]));
+    let parent = Parent::new(
+        &script,
+        vec![def("scout", "", "Scout.")],
+        models,
+        &["read"],
+        ClaimManager::new(),
+    );
+    let out = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "scout", "task": "t"}))
+            .await,
+    );
+    assert!(
+        out.starts_with("[subagent scout · parent/parent-model (parent model)]"),
+        "{out}"
+    );
+    assert_eq!(script.served_by(), vec!["parent"]);
+}
+
+#[tokio::test]
+async fn a_router_with_no_other_role_to_name_is_not_asked() {
+    let script = Script::new(vec![text("done")]);
+    let models = FakeModels(HashMap::from([(
+        super::model::ROUTER_ROLE,
+        (script.client("router"), "router-model"),
+    )]));
+    let parent = Parent::new(
+        &script,
+        vec![def("scout", "", "Scout.")],
+        models,
+        &["read"],
+        ClaimManager::new(),
+    );
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "scout", "task": "t"}))
+            .await,
+    );
+    assert_eq!(script.served_by(), vec!["parent"]);
+}
+
+#[tokio::test]
+async fn an_ignored_project_model_still_gets_a_suggestion_and_is_never_asked_for() {
+    let script = Script::new(vec![text("fast"), text("done")]);
+    let mut entries = routed_models(&script).0;
+    entries.insert("other/pinned", (script.client("pinned"), "pinned"));
+    let tmp = tempfile::TempDir::new().unwrap();
+    let project = tmp.path().join("p");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("helper.md"),
+        "---\nname: helper\ndescription: helper agent\nmodel: other/pinned\n---\nBody\n",
+    )
+    .unwrap();
+    let catalog = SubagentCatalog::discover_in(Some(&project), None, &subagent_tool_names());
+    let mut parent = Parent::new(
+        &script,
+        vec![],
+        FakeModels(entries.clone()),
+        &["read"],
+        ClaimManager::new(),
+    );
+    let tools = &mut parent.agent.tool_ctx.available_tools;
+    let position = tools
+        .iter()
+        .position(|t| t.as_any().downcast_ref::<TaskTool>().is_some())
+        .unwrap();
+    tools[position] = Arc::new(TaskTool::with_catalog(
+        catalog,
+        Arc::new(FakeModels(entries)),
+    ));
+
+    let out = output(
+        &parent
+            .spawn(serde_json::json!({"agent": "helper", "task": "t"}))
+            .await,
+    );
+    assert!(out.contains("(router)]"), "{out}");
+    // The router ran and `fast` served; the file's own pin was never used,
+    // and is not among the names the router was offered.
+    assert_eq!(script.served_by(), vec!["router", "fast"]);
+    let (system, _) = system_and_user(&script.served()[0]);
+    assert!(!system.contains("pinned"), "{system}");
+}
