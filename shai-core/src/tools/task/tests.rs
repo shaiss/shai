@@ -3412,3 +3412,63 @@ fn the_task_schema_offers_background_and_task_wait_documents_its_defaults() {
     );
     assert_eq!(tool.subagents().max_running(), DEFAULT_MAX_RUNNING);
 }
+
+#[tokio::test]
+async fn a_background_subagent_keeps_the_read_cache_out_of_use_until_it_ends() {
+    let go = Arc::new(tokio::sync::Notify::new());
+    let script = Script::with_replies(vec![Reply::After(
+        go.clone(),
+        Box::new(text(&"w".repeat(500))),
+    )]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.tool_ctx.compaction_config.max_output_chars = 300;
+    let cache = parent.agent.tool_ctx.tool_cache.clone();
+    cache
+        .store_read("k".to_string(), "old".to_string(), cache.read_started())
+        .await;
+    let generation = cache
+        .read_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let id = task_id(
+        &parent
+            .spawn(serde_json::json!({"task": "t", "background": true}))
+            .await,
+    );
+    // Suspended from the start: the parent gets no stale hit and stores
+    // nothing while the subagent may be editing.
+    assert_eq!(cache.cached_read("k").await, None);
+    cache
+        .store_read("k2".to_string(), "mid".to_string(), cache.read_started())
+        .await;
+    assert!(cache.read_cache.read().await.is_empty());
+    go.notify_one();
+    let out = output(&parent.wait(serde_json::json!({"ids": [id]})).await);
+    // The collected result went through the same fitting as a blocking
+    // one: the report is cut so the result fits the limit.
+    let report = out.split_once('\n').unwrap().1;
+    assert!(report.len() <= 300, "{} bytes: {report}", report.len());
+    assert!(report.starts_with("[subagent task"), "{report}");
+    // Ended: the generation moved, and the cache is back in use.
+    assert_eq!(
+        cache
+            .read_suspended
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_ne!(
+        cache
+            .read_generation
+            .load(std::sync::atomic::Ordering::SeqCst),
+        generation
+    );
+    cache
+        .store_read("k3".to_string(), "new".to_string(), cache.read_started())
+        .await;
+    assert_eq!(cache.cached_read("k3").await.as_deref(), Some("new"));
+}
