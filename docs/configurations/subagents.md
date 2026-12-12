@@ -118,6 +118,8 @@ At most 4 subagents run at the same time in one session, counting blocking and b
 2. Otherwise, when the `subagent-router` model role is configured, the model it suggests. It is asked once per call, with the agent's name and description, the start of the task (500 characters, on one line) and the names of your other configured roles, and must answer with exactly one of those names. Nothing else is sent: no key, URL or provider setting. Any other answer, an error, or no answer within 10 seconds means no suggestion. Stopping the call while it is asked stops the call. When the role is not configured, nothing is asked.
 3. Otherwise, the main agent's current model.
 
+A value in `model` or a role can be a virtual model of OVHcloud AI Endpoints, such as `ovhcloud/code_chat@latest` or `ovhcloud/qwen@biggest?context_size>100000` (no spaces); it is sent as written, and OVHcloud picks the model (see [roles](auth.md#roles)). Give the router role such a model too if you like: it only needs to answer with a role name.
+
 The source (`pinned`, `router` or `parent model`) is shown with the model at the top of the report. The requested and resolved model, and the router's suggestion, are logged under the `agent::subagent` target. The resolved `<provider>/<model>` is shown at the top of the report and on the `Task <agent> · <provider>/<model>` line of the TUI and headless output.
 
 For the providers with a fixed official endpoint (`openai`, `anthropic`, `mistral`, `openrouter`, `orcarouter`), a pinned model whose provider entry has no API key uses the provider's standard environment variable, as the main agent does. See [model roles](auth.md) for the exact rule.
