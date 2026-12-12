@@ -2272,12 +2272,14 @@ fn placeholder_set(numbers: &[usize]) -> HashSet<String> {
 
 /// What a request that went through `scrub_request` must look like: the
 /// placeholders in the body are exactly `numbers`, the allowed set holds
-/// exactly those, no secret is left in the body, and the arguments of the
-/// tool call are exactly `arguments`.
+/// exactly `allowed` (the ones the request wrote, which a quoted placeholder
+/// of the same name does not add to), no secret is left in the body, and
+/// the arguments of the tool call are exactly `arguments`.
 fn assert_sent(
     body: &str,
     given: &Placeholders,
     numbers: &[usize],
+    allowed: &[usize],
     secrets: &[&str],
     arguments: &str,
 ) {
@@ -2285,7 +2287,11 @@ fn assert_sent(
     assert!(!expected.is_empty());
     assert_eq!(placeholders_in(body), expected, "sent {body}");
     assert!(!given.0.is_empty(), "nothing is allowed back: {given:?}");
-    assert_eq!(given.0, expected, "given {given:?}, sent {body}");
+    assert_eq!(
+        given.0,
+        placeholder_set(allowed),
+        "given {given:?}, sent {body}"
+    );
     for secret in secrets {
         assert!(
             !body.contains(secret),
@@ -2315,6 +2321,7 @@ fn a_placeholder_of_an_entry_dropped_by_colliding_keys_is_not_given_back() {
     assert_sent(
         &body,
         &given,
+        &[1, 2],
         &[1, 2],
         &["DemoValue42", "FirstValue42", "SecondValue42"],
         r#"{"__SHAI_SECRET_1__":"__SHAI_SECRET_2__"}"#,
@@ -2346,22 +2353,71 @@ fn a_placeholder_dropped_when_a_key_collides_with_a_literal_placeholder_is_not_g
     let given = scrubber.scrub_request(&mut sent);
     let body = body_of(&sent);
     // The key that is the literal placeholder wins over the entry of secret 1,
-    // so the placeholder of secret 2 is not sent.
+    // so the placeholder of secret 2 is not sent, and placeholder 1 is only
+    // quoted: the request wrote it for the dropped entry, which is gone, so
+    // it is in the body as text and is not one that is allowed back.
     assert_sent(
         &body,
         &given,
         &[1, 3],
+        &[3],
         &[s1, s2, s3],
         r#"{"__SHAI_SECRET_1__":"x","c":"__SHAI_SECRET_3__"}"#,
     );
-    assert!(!given.contains("__SHAI_SECRET_2__"), "given {given:?}");
-    let written = r#"{"command":"echo __SHAI_SECRET_2__"}"#;
-    let restored = scrubber.restore_arguments(written, &given);
-    assert_eq!(
-        restored, written,
-        "a placeholder that is not sent was put back"
-    );
+    for number in [1, 2] {
+        let name = format!("__SHAI_SECRET_{number}__");
+        assert!(!given.contains(&name), "given {given:?}");
+        let written = format!(r#"{{"command":"echo {name}"}}"#);
+        let restored = scrubber.restore_arguments(&written, &given);
+        assert_eq!(restored, written, "{name} was put back");
+        assert!(
+            !restored.contains(s1) && !restored.contains(s2),
+            "{restored}"
+        );
+    }
     // The placeholder of secret 3 is sent, and is put back.
+    let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_3__"}"#, &given);
+    assert_eq!(restored, format!(r#"{{"command":"echo {s3}"}}"#));
+}
+
+#[test]
+fn a_placeholder_quoted_by_a_key_that_replaces_a_decoded_key_is_not_given_back() {
+    let s1 = "Aqwertyuiop12345";
+    let s2 = "zxcvbnmasdf67890";
+    let s3 = "Mnbvcxzlkjh98765";
+    let scrubber = scrubber_with(&[("TOKEN_A", s1), ("TOKEN_B", s2), ("TOKEN_C", s3)]);
+    // The key of the first entry holds secret 1 with its first letter
+    // JSON-escaped, so only the decoded pass finds it, and it then scrubs to
+    // `__SHAI_SECRET_2__`, the key of the second entry, which wins. The
+    // placeholder 2 that the request wrote is gone with the first entry, and
+    // the one in the body is quoted text.
+    let arguments = format!(
+        r#"{{"\u0041{}":"{s2}","__SHAI_SECRET_2__":"x","c":"\u004d{}"}}"#,
+        &s1[1..],
+        &s3[1..]
+    );
+    let mut sent = request(vec![assistant_call(&arguments)]);
+    let given = scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    assert_sent(
+        &body,
+        &given,
+        &[2, 3],
+        &[3],
+        &[s1, s2, s3],
+        r#"{"__SHAI_SECRET_2__":"x","c":"__SHAI_SECRET_3__"}"#,
+    );
+    for number in [1, 2] {
+        let name = format!("__SHAI_SECRET_{number}__");
+        assert!(!given.contains(&name), "given {given:?}");
+        let written = format!(r#"{{"command":"echo {name}"}}"#);
+        let restored = scrubber.restore_arguments(&written, &given);
+        assert_eq!(restored, written, "{name} was put back");
+        assert!(
+            !restored.contains(s1) && !restored.contains(s2),
+            "{restored}"
+        );
+    }
     let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_3__"}"#, &given);
     assert_eq!(restored, format!(r#"{{"command":"echo {s3}"}}"#));
 }
@@ -2393,6 +2449,7 @@ fn a_placeholder_taken_out_by_a_later_replacement_and_rewritten_by_a_dropped_ent
         &body,
         &given,
         &[2, 3, 4],
+        &[2, 4],
         &[&key, s1, s3, "PRIVATE KEY"],
         r#"{"__SHAI_SECRET_3__":"x","c":"__SHAI_SECRET_4__"}"#,
     );
@@ -2400,14 +2457,20 @@ fn a_placeholder_taken_out_by_a_later_replacement_and_rewritten_by_a_dropped_ent
         body.contains(r#""content":"__SHAI_SECRET_2__""#),
         "the key block is not the content of the result: {body}"
     );
-    assert!(!given.contains("__SHAI_SECRET_1__"), "given {given:?}");
-    let written = r#"{"command":"echo __SHAI_SECRET_1__"}"#;
-    let restored = scrubber.restore_arguments(written, &given);
-    assert_eq!(
-        restored, written,
-        "a placeholder that is not sent was put back"
-    );
-    assert!(!restored.contains(&key), "{restored}");
+    // Placeholder 1 is not in the body. Placeholder 3 is, as a key that was
+    // written as text, for the entry that held secret 1: it is not allowed
+    // back either.
+    for number in [1, 3] {
+        let name = format!("__SHAI_SECRET_{number}__");
+        assert!(!given.contains(&name), "given {given:?}");
+        let written = format!(r#"{{"command":"echo {name}"}}"#);
+        let restored = scrubber.restore_arguments(&written, &given);
+        assert_eq!(restored, written, "{name} was put back");
+        assert!(
+            !restored.contains(&key) && !restored.contains(s1),
+            "{restored}"
+        );
+    }
 }
 
 #[test]
@@ -2429,6 +2492,7 @@ fn a_placeholder_from_an_earlier_message_stays_allowed_when_later_arguments_do_n
     assert_sent(
         &body,
         &given,
+        &[1, 2, 3],
         &[1, 2, 3],
         &[
             "EarlierValue42",

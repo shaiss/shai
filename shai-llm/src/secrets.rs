@@ -1027,6 +1027,28 @@ impl State {
         }
     }
 
+    /// `gone` was written into the text that goes out and is not in it any
+    /// more: the placeholders in it are written that many times less. Text
+    /// that only quotes a placeholder is taken for one the request wrote, so
+    /// this can allow less back, never more.
+    fn take_back(&mut self, gone: &str) {
+        for (placeholder, count) in &mut self.written {
+            let gone = gone.matches(placeholder.as_str()).count();
+            *count = count.saturating_sub(gone);
+        }
+    }
+
+    /// The placeholders `before` holds more often than `after`, taken back.
+    fn take_back_between(&mut self, before: &str, after: &str) {
+        for (placeholder, count) in &mut self.written {
+            let gone = before
+                .matches(placeholder.as_str())
+                .count()
+                .saturating_sub(after.matches(placeholder.as_str()).count());
+            *count = count.saturating_sub(gone);
+        }
+    }
+
     /// Start a request: nothing has been put into it yet.
     fn begin_request(&mut self) {
         self.emitted.clear();
@@ -1373,6 +1395,13 @@ impl State {
             return raw;
         }
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) {
+            // Parsing keeps the last of two entries with the same key, so
+            // the placeholders the first pass wrote for the other one are
+            // gone, and a quoted one of the same name does not bring them
+            // back.
+            if let Ok(kept) = serde_json::to_string(&value) {
+                self.take_back_between(&raw, &kept);
+            }
             return if self.scrub_value(&mut value) {
                 serde_json::to_string(&value).unwrap_or(raw)
             } else {
@@ -1428,7 +1457,16 @@ impl State {
                     changed |= self.scrub_value(&mut item);
                     let scrubbed = self.scrub(&key);
                     changed |= scrubbed != key;
-                    map.insert(scrubbed, item);
+                    if let Some(replaced) = map.insert(scrubbed.clone(), item) {
+                        // Two keys scrubbed to the same text: the entry that
+                        // was in the map is gone, with what was written for
+                        // it. The key is kept, by the new entry.
+                        let gone = format!(
+                            "{scrubbed}{}",
+                            serde_json::to_string(&replaced).unwrap_or_default()
+                        );
+                        self.take_back(&gone);
+                    }
                 }
                 changed
             }
