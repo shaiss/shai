@@ -91,7 +91,8 @@ impl FsOperationLog {
 
     /// Put back files taken with `drain_edited_files` whose verification did
     /// not run to its end, ahead of the files edited since. A file edited
-    /// again since is already due: it is not listed a second time.
+    /// again since is already due: it is not listed a second time. An edit
+    /// that comes later lists its file again, as every edit does.
     pub async fn requeue_edited_files(&self, mut files: Vec<String>) {
         let mut edited = self.edited_files.write().await;
         files.retain(|file| !edited.contains(file));

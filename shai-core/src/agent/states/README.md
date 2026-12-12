@@ -15,11 +15,11 @@ The Agent operates as a state machine with distinct states for lifecycle managem
              │      └──────┬──────┘          │
              │             │ spawn_next_step │  BrainResult (continue)
              │             │ spawn_tools     │  ToolsCompleted
-             │             ▼                 │
+             │             ▼                 │  VerificationCompleted
              │      ┌─────────────┐          │ 
              │      │ Processing  │          │
-             │      │  (brain/    │──────────┘
-             │      │     tools)  │
+             │      │(brain/tools/│──────────┘
+             │      │verification)│
              │      └──────┬──────┘
              │             │ BrainResult (pause)
              │             │ TaskCancelled

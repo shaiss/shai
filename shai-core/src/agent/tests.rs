@@ -480,10 +480,12 @@ mod verification {
     use crate::config::config::ShaiConfig;
     use crate::config::roles::BoundModel;
     use crate::runners::coder::CoderBrain;
-    use crate::tools::test_proc::{assert_all_dead, recorded_pids, KillRecorded};
+    use crate::tools::fs::verification::KILL_WAIT;
+    use crate::tools::test_proc::{assert_all_dead, process_is_alive, recorded_pids, KillRecorded};
     use crate::tools::{FsOperationLog, FsOperationType};
     use std::collections::HashMap;
     use std::path::Path;
+    use tokio::sync::broadcast;
     use tokio::task::JoinHandle;
     use tokio_util::sync::CancellationToken;
 
@@ -492,7 +494,8 @@ mod verification {
     const SLOW_CHECK: [&str; 5] = [
         "sh",
         "-c",
-        "echo \"$1\" >> checked.log; echo $$ > check.pid; sleep 60 & echo $! > child.pid; wait",
+        "printf '%s\\n' \"$1\" >> checked.log; echo $$ > check.pid; \
+         sleep 60 & echo $! > child.pid; wait",
         "sh",
         "{files}",
     ];
@@ -501,7 +504,8 @@ mod verification {
     /// What `timeout_secs` allows a check: more than the slow one takes, and
     /// far more than a test waits.
     const CHECK_TIMEOUT_SECS: u64 = 90;
-    /// How long a stopped agent may take to answer and to end.
+    /// How long an agent that was told to stop may take to end, and its
+    /// verification to hand its files back.
     const PROMPT: Duration = Duration::from_secs(5);
     /// How long an agent that nothing stops may take over its steps.
     const UNHURRIED: Duration = Duration::from_secs(60);
@@ -607,6 +611,21 @@ mod verification {
             .collect()
     }
 
+    /// The phases `events` saw an agent go through.
+    fn phases(events: &mut broadcast::Receiver<AgentEvent>) -> Vec<String> {
+        let mut phases = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AgentEvent::StatusChanged {
+                new_status: PublicAgentState::Processing { task_name, .. },
+                ..
+            } = event
+            {
+                phases.push(task_name);
+            }
+        }
+        phases
+    }
+
     /// The files given to [`SLOW_CHECK`] so far.
     fn checked(dir: &Path) -> Vec<String> {
         let log = std::fs::read_to_string(dir.join("checked.log")).unwrap();
@@ -632,7 +651,8 @@ mod verification {
     #[tokio::test]
     async fn terminate_during_a_slow_check_ends_the_agent_promptly() {
         let dir = tempfile::TempDir::new().unwrap();
-        let mut agent = agent_with_edits(dir.path(), &["a.py"], &SLOW_CHECK).await;
+        let mut agent = agent_with_edits(dir.path(), &["a.py", "b.py"], &SLOW_CHECK).await;
+        let edit_log = agent.tool_ctx.fs_operation_log.clone();
         let controller = agent.controller();
         let handle = tokio::spawn(async move { agent.run().await });
 
@@ -657,6 +677,60 @@ mod verification {
         assert!(!result.success);
         // Neither a pass nor a fail: the model is told nothing.
         assert_eq!(reports(&result.trace), Vec::<&str>::new());
+        assert_all_dead(&pids).await;
+        // The run outlives the agent only for as long as the kill takes: it
+        // hands its files back at its end, and no check was started for the
+        // second one.
+        assert_eq!(
+            requeued(&edit_log).await,
+            edited(dir.path(), &["a.py", "b.py"])
+        );
+        assert_eq!(checked(dir.path()), edited(dir.path(), &["a.py"]));
+    }
+
+    /// An agent that is told to end is gone before its check is: the check
+    /// is still stopped as after any other stop. It gets SIGTERM, a grace
+    /// period, and somewhere to print meanwhile, which a tool that says what
+    /// it is cleaning up needs: with its output closed, it would die of
+    /// SIGPIPE there.
+    #[tokio::test]
+    async fn the_check_of_a_terminated_agent_gets_to_act_on_sigterm() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // On SIGTERM the check takes 25 ms, says so on both of its outputs,
+        // and leaves a marker.
+        let check = [
+            "sh",
+            "-c",
+            "trap 'sleep 0.025; echo stopping; echo stopping >&2; echo done > term.marker' TERM; \
+             echo $$ > check.pid; sleep 60 & echo $! > child.pid; wait",
+        ];
+        let mut agent = agent_with_edits(dir.path(), &["a.py"], &check).await;
+        let controller = agent.controller();
+        let handle = tokio::spawn(async move { agent.run().await });
+        let pids = recorded_pids(dir.path(), &PID_FILES).await;
+        let _cleanup = KillRecorded(pids.clone());
+
+        controller
+            .terminate()
+            .await
+            .expect("terminate is answered while a check runs");
+        ended(handle).await;
+
+        // What stops the check runs on the one thread of this test's runtime.
+        // A turn of that thread lets it send SIGTERM, and the SIGKILL that
+        // ends the grace period has to wait until the test gives the thread
+        // up again: the marker does not depend on the check being scheduled
+        // within the grace period.
+        tokio::task::yield_now().await;
+        let marker = dir.path().join("term.marker");
+        let deadline = std::time::Instant::now() + PROMPT;
+        while !marker.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the check did not run its TERM trap"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_all_dead(&pids).await;
     }
 
@@ -694,6 +768,47 @@ mod verification {
         assert_eq!(reports(&result.trace), Vec::<&str>::new());
     }
 
+    /// A stopped verification hands its files back only once the kill of its
+    /// check is over.
+    #[tokio::test]
+    async fn the_files_of_a_stopped_verification_come_back_once_its_check_is_gone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Deaf to SIGTERM: the check lives through the whole grace period.
+        let check = [
+            "sh",
+            "-c",
+            "trap '' TERM; echo $$ > check.pid; sleep 60 & echo $! > child.pid; wait",
+        ];
+        let mut agent = agent_with_edits(dir.path(), &["a.py"], &check).await;
+        let edit_log = agent.tool_ctx.fs_operation_log.clone();
+        let mut controller = agent.controller();
+        let handle = tokio::spawn(async move { agent.run().await });
+        let pids = recorded_pids(dir.path(), &PID_FILES).await;
+        let _cleanup = KillRecorded(pids.clone());
+
+        let stopped = std::time::Instant::now();
+        controller
+            .stop_current_task()
+            .await
+            .expect("stop is answered while a check runs");
+        let due = requeued(&edit_log).await;
+
+        // The kill gives up on a check that is not gone after `KILL_WAIT`,
+        // and the files come back then, whatever has become of the check.
+        // It takes a machine that leaves the check without a processor for
+        // about a second, and it is not the order that is tested here.
+        let kill_gave_up = stopped.elapsed() >= KILL_WAIT;
+        assert!(
+            kill_gave_up || !process_is_alive(pids[0]),
+            "the files came back while their check was still there"
+        );
+        assert_eq!(due, edited(dir.path(), &["a.py"]));
+        assert_all_dead(&pids).await;
+
+        controller.drop().await.unwrap();
+        ended(handle).await;
+    }
+
     /// A stop only postpones the checks it interrupts: their files are
     /// verified once the tools of a later step are done.
     #[tokio::test]
@@ -703,7 +818,8 @@ mod verification {
         let check = [
             "sh",
             "-c",
-            "[ -e slow ] || { echo \"checked $1\"; exit; }; echo $$ > check.pid; exec sleep 60",
+            "[ -e slow ] || { printf 'checked %s\\n' \"$1\"; exit; }; \
+             echo $$ > check.pid; exec sleep 60",
             "sh",
             "{files}",
         ];
@@ -784,7 +900,20 @@ mod verification {
                  === Verification (python) exited with code 3 ===\nbroken"
             ]
         );
-        // The agent went on to its next step once the check was over.
+        // The report follows the result of the step's tool, and the agent
+        // went on to its next step once the check was over.
+        let kinds: Vec<&str> = result
+            .trace
+            .iter()
+            .map(|message| match message {
+                ChatMessage::User { .. } => "user",
+                ChatMessage::Assistant { .. } => "assistant",
+                ChatMessage::Tool { .. } => "tool",
+                ChatMessage::System { .. } => "system",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["user", "assistant", "tool", "system", "assistant"]);
         assert!(matches!(
             result.trace.last(),
             Some(ChatMessage::Assistant {
@@ -823,6 +952,29 @@ mod verification {
         assert!(edit_log.drain_edited_files().await.is_empty());
     }
 
+    /// A step whose tools edited nothing has no verification phase, and no
+    /// step has one while verification is disabled.
+    #[tokio::test]
+    async fn a_step_with_nothing_to_verify_has_no_verification_phase() {
+        let no_files: &[&str] = &[];
+        let one_file: &[&str] = &["a.py"];
+        for (files, enabled) in [(no_files, true), (one_file, false)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut agent = agent_with_edits(dir.path(), files, &["true"]).await;
+            agent.tool_ctx.verification_config.enabled = enabled;
+            let mut events = agent.watch();
+
+            let result = run_to_end(&mut agent).await;
+
+            assert!(result.success);
+            assert_eq!(
+                phases(&mut events),
+                ["next_step", "tools", "next_step"],
+                "{files:?}, enabled: {enabled}"
+            );
+        }
+    }
+
     /// The checks are a phase of their own, between the tools of a step and
     /// the advisor's review of that step: whatever they report, the review
     /// still follows.
@@ -856,16 +1008,7 @@ mod verification {
             assert!(result.success);
             assert_eq!(reports(&result.trace).len(), reported, "{check:?}");
             // What the agent waited for once it had decided on its step.
-            let mut waited_for = Vec::new();
-            while let Ok(event) = events.try_recv() {
-                if let AgentEvent::StatusChanged {
-                    new_status: PublicAgentState::Processing { task_name, .. },
-                    ..
-                } = event
-                {
-                    waited_for.push(task_name);
-                }
-            }
+            let mut waited_for = phases(&mut events);
             waited_for.retain(|task_name| task_name != "next_step");
             assert_eq!(
                 waited_for,
@@ -882,7 +1025,9 @@ mod verification {
     async fn a_result_the_agent_stopped_waiting_for_hands_its_files_back() {
         let mut agent = AgentBuilder::with_brain(Box::new(SleepingThinker::new())).build();
         let edit_log = agent.tool_ctx.fs_operation_log.clone();
+        agent.verification_run_id = 1;
         let late = || InternalAgentEvent::VerificationCompleted {
+            run_id: 1,
             edited_files: vec!["a.py".to_string()],
             diagnostics: Some("late".to_string()),
         };
@@ -919,7 +1064,169 @@ mod verification {
         assert!(matches!(agent.state, InternalAgentState::Running));
         assert_eq!(edit_log.drain_edited_files().await, ["a.py"]);
 
+        // The agent has gone on and waits for a later verification: the
+        // result is not the one it waits for.
+        agent.verification_run_id = 2;
+        agent.state = phase("verification", &CancellationToken::new());
+        agent.state_processing_handle_event(late()).await.unwrap();
+        assert!(
+            matches!(&agent.state, InternalAgentState::Processing { task_name, .. } if task_name == "verification"),
+            "the agent still waits for its own verification"
+        );
+        assert_eq!(edit_log.drain_edited_files().await, ["a.py"]);
+
         // Wherever it was, the model was told nothing.
         assert!(agent.tool_ctx.trace.read().await.is_empty());
+    }
+
+    /// Every run tells the agent which run it is, and takes its files with
+    /// its result: when a second verification has started before the result
+    /// of the first one is handled, that result does not end it.
+    #[tokio::test]
+    async fn the_result_of_an_earlier_run_does_not_end_the_verification_in_progress() {
+        /// Waits for the result of the run in progress, without handling it.
+        async fn next_result(agent: &mut AgentCore) -> InternalAgentEvent {
+            loop {
+                let event = tokio::time::timeout(UNHURRIED, agent.internal_rx.recv())
+                    .await
+                    .expect("the run should report")
+                    .expect("the agent holds a sender");
+                if matches!(event, InternalAgentEvent::VerificationCompleted { .. }) {
+                    return event;
+                }
+            }
+        }
+        fn in_verification(agent: &AgentCore) -> bool {
+            matches!(
+                &agent.state,
+                InternalAgentState::Processing { task_name, .. } if task_name == "verification"
+            )
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        // Fails, and names the file it was given.
+        let check = [
+            "sh",
+            "-c",
+            "printf 'checked %s\\n' \"$1\"; exit 3",
+            "sh",
+            "{files}",
+        ];
+        let mut agent = agent_with_edits(dir.path(), &["a.py"], &check).await;
+        let edit_log = agent.tool_ctx.fs_operation_log.clone();
+        let [a, b] = &edited(dir.path(), &["a.py", "b.py"])[..] else {
+            unreachable!("two files");
+        };
+        let tools_done = || InternalAgentEvent::ToolsCompleted { any_denied: false };
+        agent.state = InternalAgentState::Processing {
+            task_name: "tools".to_string(),
+            tools_exec_at: chrono::Utc::now(),
+            cancellation_token: CancellationToken::new(),
+        };
+
+        // The tools of a step are done: `a.py` is verified.
+        agent
+            .state_processing_handle_event(tools_done())
+            .await
+            .unwrap();
+        assert!(in_verification(&agent));
+        let first = next_result(&mut agent).await;
+        // Before the agent gets to that result, the late event of a tools
+        // phase starts another run, for an edit made since.
+        edit_log
+            .log_operation(FsOperationType::Edit, b.clone())
+            .await;
+        agent
+            .state_processing_handle_event(tools_done())
+            .await
+            .unwrap();
+        assert!(in_verification(&agent));
+
+        // The first result is not the one the agent waits for now: the
+        // model is told nothing yet, and `a.py` is due again.
+        agent.state_processing_handle_event(first).await.unwrap();
+        assert!(in_verification(&agent));
+        assert_eq!(
+            reports(&agent.tool_ctx.trace.read().await),
+            Vec::<&str>::new()
+        );
+        assert_eq!(edit_log.drain_edited_files().await, std::slice::from_ref(a));
+
+        // The second one is.
+        let second = next_result(&mut agent).await;
+        agent.state_processing_handle_event(second).await.unwrap();
+        assert!(matches!(agent.state, InternalAgentState::Running));
+        assert_eq!(
+            reports(&agent.tool_ctx.trace.read().await),
+            vec![format!(
+                "Post-edit verification reported diagnostics:\n\n\
+                 === Verification (python: {b}) exited with code 3 ===\nchecked {b}"
+            )]
+        );
+    }
+
+    /// The event of a brain or a tools phase is handled in whatever phase the
+    /// agent is in when it arrives, and a phase that was cancelled can still
+    /// report. A verification that such an event ends is cancelled: no stop
+    /// would reach its checks once the agent has left the phase.
+    #[tokio::test]
+    async fn the_event_of_another_phase_cancels_the_verification_it_ends() {
+        let events = [
+            InternalAgentEvent::BrainResult {
+                result: Err(AgentError::ExecutionError("no reply".to_string())),
+            },
+            InternalAgentEvent::ToolsCompleted { any_denied: true },
+            InternalAgentEvent::ToolsCompleted { any_denied: false },
+        ];
+        for event in events {
+            let mut agent = AgentBuilder::with_brain(Box::new(SleepingThinker::new())).build();
+            let cancellation_token = CancellationToken::new();
+            agent.state = InternalAgentState::Processing {
+                task_name: "verification".to_string(),
+                tools_exec_at: chrono::Utc::now(),
+                cancellation_token: cancellation_token.clone(),
+            };
+            let description = format!("{event:?}");
+
+            // The brain's error is also the result of handling it.
+            let _ = agent.state_processing_handle_event(event).await;
+
+            assert!(
+                !matches!(&agent.state, InternalAgentState::Processing { task_name, .. } if task_name == "verification"),
+                "{description} ends the phase"
+            );
+            assert!(cancellation_token.is_cancelled(), "{description}");
+        }
+    }
+
+    /// The same through the agent's loop, for a tools phase that reports a
+    /// denied call while a check runs: the check is killed and its file is
+    /// due again.
+    #[tokio::test]
+    async fn a_verification_another_phase_ends_does_not_leave_its_check_running() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_with_edits(dir.path(), &["a.py"], &SLOW_CHECK).await;
+        let edit_log = agent.tool_ctx.fs_operation_log.clone();
+        let late_reports = agent.tool_ctx.internal_tx.clone();
+        let mut controller = agent.controller();
+        let handle = tokio::spawn(async move { agent.run().await });
+        let pids = recorded_pids(dir.path(), &PID_FILES).await;
+        let _cleanup = KillRecorded(pids.clone());
+
+        late_reports
+            .send(InternalAgentEvent::ToolsCompleted { any_denied: true })
+            .expect("the agent is running");
+
+        assert_all_dead(&pids).await;
+        assert_eq!(requeued(&edit_log).await, edited(dir.path(), &["a.py"]));
+        let state = controller
+            .get_state()
+            .await
+            .expect("a paused agent answers");
+        assert!(matches!(state, PublicAgentState::Paused), "{state:?}");
+
+        controller.drop().await.unwrap();
+        let result = ended(handle).await;
+        assert_eq!(reports(&result.trace), Vec::<&str>::new());
     }
 }

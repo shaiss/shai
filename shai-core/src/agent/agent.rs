@@ -199,6 +199,10 @@ pub struct AgentCore {
     /// Next advisor review ID, kept at the agent level so that reattaching
     /// the advisor does not reuse IDs of reviews that may still complete.
     pub(crate) next_review_id: u64,
+
+    /// ID of the latest post-edit verification run: the only one whose
+    /// result the agent may be waiting for.
+    pub(crate) verification_run_id: u64,
 }
 
 pub struct AgentSocket {
@@ -256,6 +260,7 @@ impl AgentCore {
             advisor: None,
             redaction_secrets: Vec::new(),
             next_review_id: 0,
+            verification_run_id: 0,
         }
     }
 

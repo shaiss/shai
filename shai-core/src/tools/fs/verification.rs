@@ -59,7 +59,7 @@ pub enum VerificationOutcome {
 struct Cancelled;
 
 /// How long a kill waits for the killed check to be gone.
-const KILL_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const KILL_WAIT: Duration = Duration::from_secs(1);
 
 /// A spawned check, with what it takes to stop everything it started.
 struct Check {
@@ -88,6 +88,15 @@ impl Check {
 /// `Child::wait_with_output` on a borrowed child, so that the caller can
 /// still kill the process when it stops waiting.
 ///
+/// The pipes are read where they are and stay open in the child when this
+/// stops waiting. A check that is killed then can still print while it acts
+/// on SIGTERM, as `make` does before it removes a target it was building:
+/// with nobody left to print to, it would die of SIGPIPE at that point.
+/// Nobody reads what it prints then, so a check that prints more than a pipe
+/// holds blocks there until SIGKILL. And the pipes outlive SIGTERM only when
+/// the check is killed with [`Check::kill`]: a run that is dropped closes
+/// them as soon as its guard has sent the signal.
+///
 /// The check is reaped last, once its output has ended. As long as it is not
 /// reaped its process ID, which is also the ID of its group, cannot go to
 /// another process, so a kill that comes while this waits signals no stranger.
@@ -100,10 +109,10 @@ async fn wait_with_output(child: &mut Child) -> std::io::Result<Output> {
         Ok(vec)
     }
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let (stdout, stderr) =
-        tokio::try_join!(read_to_end(&mut stdout_pipe), read_to_end(&mut stderr_pipe))?;
+    let (stdout, stderr) = tokio::try_join!(
+        read_to_end(&mut child.stdout),
+        read_to_end(&mut child.stderr)
+    )?;
     let status = child.wait().await?;
 
     Ok(Output {
@@ -390,6 +399,54 @@ mod tests {
         assert!(text.contains("exited with code"), "{}", text);
     }
 
+    /// What a check prints on stderr is reported too, after its stdout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_failing_check_reports_stdout_then_stderr() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("a.py");
+
+        let config = config_with(&[("python", &["sh", "-c", "echo out; echo err >&2; exit 3"])]);
+        let result = verify(
+            &[file.to_string_lossy().to_string()],
+            &Some(dir.path().to_string_lossy().to_string()),
+            &config,
+        )
+        .await;
+
+        assert_eq!(
+            result.as_deref(),
+            Some("=== Verification (python) exited with code 3 ===\nout\nerr")
+        );
+    }
+
+    /// Both outputs of a check are read at once: a check that fills one of
+    /// them before it closes the other is not left blocked until its timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_output_larger_than_a_pipe_is_read_from_both_streams() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("a.py");
+
+        // 200 kB on stderr, then as much on stdout: neither fits in a pipe.
+        let script = "head -c 200000 /dev/zero | tr '\\0' e >&2; \
+                      head -c 200000 /dev/zero | tr '\\0' o";
+        let config = config_with(&[("python", &["sh", "-c", script])]);
+        let result = verify(
+            &[file.to_string_lossy().to_string()],
+            &Some(dir.path().to_string_lossy().to_string()),
+            &config,
+        )
+        .await;
+
+        let text = result.expect("what a check prints is a diagnostic");
+        let (header, output) = text.split_once('\n').expect("a header, then the output");
+        assert_eq!(header, "=== Verification (python) ===");
+        assert_eq!(output.len(), 400_000);
+        assert!(output[..200_000].bytes().all(|byte| byte == b'o'));
+        assert!(output[200_000..].bytes().all(|byte| byte == b'e'));
+    }
+
     #[tokio::test]
     async fn test_zero_exit_no_output_is_clean() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -628,7 +685,10 @@ mod tests {
         async fn test_cancelled_check_gets_sigterm_and_a_grace_period() {
             // The check must get SIGTERM and time to act on it, not an
             // immediate SIGKILL: its TERM trap, which takes 25 ms, writes
-            // the marker.
+            // the marker. The trap prints first, on both of its outputs, as
+            // a tool does that says what it is cleaning up: it must still
+            // have somewhere to print to, or it would die of SIGPIPE before
+            // it gets to the marker.
             //
             // The run goes on only when this test polls it. One poll after
             // the cancel takes it into the grace period, and the SIGKILL
@@ -638,8 +698,8 @@ mod tests {
             let dir = tempfile::TempDir::new().unwrap();
             let cancel = CancellationToken::new();
             let config = shell_check(
-                "trap 'sleep 0.025; echo done > term.marker' TERM; \
-                 echo $$ > check.pid; sleep 60 & echo $! > child.pid; wait",
+                "trap 'echo stopping; echo stopping >&2; sleep 0.025; echo done > term.marker' \
+                 TERM; echo $$ > check.pid; sleep 60 & echo $! > child.pid; wait",
                 CHECK_TIMEOUT_SECS,
             );
             let working_dir = Some(dir.path().to_string_lossy().to_string());
@@ -683,7 +743,7 @@ mod tests {
                 &[
                     "sh",
                     "-c",
-                    "echo \"$1\" >> checked.log; echo $$ > check.pid; exec sleep 60",
+                    "printf '%s\\n' \"$1\" >> checked.log; echo $$ > check.pid; exec sleep 60",
                     "sh",
                     "{files}",
                 ],
@@ -737,7 +797,7 @@ mod tests {
             else {
                 panic!("a timeout is a diagnostic");
             };
-            assert!(text.contains("timed out after 2s"), "{}", text);
+            assert_eq!(text, "=== Verification (python) timed out after 2s ===");
             assert_all_dead(&pids).await;
         }
 
@@ -755,7 +815,7 @@ mod tests {
             else {
                 panic!("a timeout is a diagnostic");
             };
-            assert!(text.contains("timed out after 2s"), "{}", text);
+            assert_eq!(text, "=== Verification (python) timed out after 2s ===");
             assert_all_dead(&pids).await;
         }
 
