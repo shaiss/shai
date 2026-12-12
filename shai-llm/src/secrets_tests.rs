@@ -2592,6 +2592,47 @@ fn both_entries_with_the_same_key_are_sent_when_nothing_is_rewritten_and_both_pl
 }
 
 #[test]
+fn a_dropped_entry_is_taken_back_when_the_kept_one_differs_from_it() {
+    // The entry that is kept holds something else than the dropped one (a
+    // number, an object, another word), and the name of the dropped
+    // entry's placeholder is only quoted in another entry. It is not
+    // allowed back: what is taken back is the dropped entry, not the kept.
+    let cases = [
+        (
+            r#"{"k":"DemoValue42","k":5,"j":"__SHAI_SECRET_1__","z":"\u0046irstValue42"}"#,
+            r#"{"j":"__SHAI_SECRET_1__","k":5,"z":"__SHAI_SECRET_2__"}"#,
+        ),
+        (
+            r#"{"k":"DemoValue42","k":{"a":"b"},"j":"__SHAI_SECRET_1__","z":"\u0046irstValue42"}"#,
+            r#"{"j":"__SHAI_SECRET_1__","k":{"a":"b"},"z":"__SHAI_SECRET_2__"}"#,
+        ),
+        (
+            r#"{"k":"DemoValue42","k":"x","k":"y","j":"__SHAI_SECRET_1__","z":"\u0046irstValue42"}"#,
+            r#"{"j":"__SHAI_SECRET_1__","k":"y","z":"__SHAI_SECRET_2__"}"#,
+        ),
+    ];
+    for (arguments, kept) in cases {
+        let (scrubber, body, given) = send_duplicate_keys(arguments, None);
+        let sorted: serde_json::Value = serde_json::from_str(kept).expect("kept parses");
+        let sent: serde_json::Value = serde_json::from_str(
+            &serde_json::from_str::<serde_json::Value>(&body).expect("body parses")["messages"][0]
+                ["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .expect("arguments are a string")
+                .to_string(),
+        )
+        .expect("arguments parse");
+        assert_eq!(sent, sorted, "{arguments}");
+        assert!(
+            !body.contains("DemoValue42") && !body.contains("FirstValue42"),
+            "{body}"
+        );
+        assert_eq!(given.0, placeholder_set(&[2]), "{arguments}: {given:?}");
+        assert_not_restored(&scrubber, &given, "__SHAI_SECRET_1__");
+    }
+}
+
+#[test]
 fn a_placeholder_of_an_earlier_message_stays_allowed_when_a_dropped_entry_holds_it_twice() {
     // The entry that is dropped holds EarlierValue42 (placeholder 1, also
     // written by the earlier message) and a quote of that name, so it is
