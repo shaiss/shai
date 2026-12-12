@@ -79,10 +79,18 @@ fn shown(id: &str) -> String {
     super::catalog::notice_safe_bounded(id, 24)
 }
 
+/// Room kept for the line that names a task in a `task_wait` result
+/// (`[task bg-<n> · finished]` and the line break), in bytes. A background
+/// result is fitted to the output limit less this, so that a wait for that
+/// task alone always has room for it.
+pub(crate) const WAIT_LINE_RESERVE: usize = 48;
+
 /// The `task_wait` tool.
 #[derive(Default)]
 pub struct TaskWaitTool {
-    subagents: Mutex<Option<Arc<Subagents>>>,
+    /// The session's background tasks, and the parent's tool-output limit
+    /// in bytes.
+    subagents: Mutex<Option<(Arc<Subagents>, usize)>>,
 }
 
 impl TaskWaitTool {
@@ -90,11 +98,11 @@ impl TaskWaitTool {
         Self::default()
     }
 
-    pub(crate) fn bind(&self, subagents: Arc<Subagents>) {
-        *self.subagents.lock().unwrap_or_else(|p| p.into_inner()) = Some(subagents);
+    pub(crate) fn bind(&self, subagents: Arc<Subagents>, limit: usize) {
+        *self.subagents.lock().unwrap_or_else(|p| p.into_inner()) = Some((subagents, limit));
     }
 
-    fn subagents(&self) -> Option<Arc<Subagents>> {
+    fn subagents(&self) -> Option<(Arc<Subagents>, usize)> {
         self.subagents
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -160,7 +168,7 @@ impl Tool for TaskWaitTool {
         params: TaskWaitParams,
         cancel_token: Option<CancellationToken>,
     ) -> ToolResult {
-        let Some(subagents) = self.subagents() else {
+        let Some((subagents, limit)) = self.subagents() else {
             return ToolResult::error(format!(
                 "{TASK_WAIT_TOOL_NAME} has no background tasks to wait for: this agent has no {TASK_TOOL_NAME} tool"
             ));
@@ -180,57 +188,135 @@ impl Tool for TaskWaitTool {
                 return ToolResult::error(format!("{TASK_WAIT_TOOL_NAME} was cancelled"))
             }
         };
-        render_wait(&items, timed_out, timeout.as_secs())
+        render_wait(
+            items,
+            timed_out,
+            timeout.as_secs(),
+            limit,
+            |info, result| subagents.restore(info, result),
+        )
     }
 }
 
-/// The text `task_wait` returns.
-fn render_wait(items: &[Waited], timed_out: bool, timeout_secs: u64) -> ToolResult {
-    let mut sections = Vec::new();
+/// `text` cut to at most `max` bytes, on a character boundary.
+fn cut(text: &mut String, max: usize) {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+}
+
+/// The text `task_wait` returns, never longer than `limit` bytes as a
+/// whole. Short lines (running, unknown, held back) always go in; finished
+/// reports go in, in order, while they fit. A report that does not fit is
+/// handed to `restore`, so it stays uncollected, and a line says to collect
+/// it on its own. A wait for one task always returns it, cut to the limit if
+/// it has to be.
+fn render_wait(
+    items: Vec<Waited>,
+    timed_out: bool,
+    timeout_secs: u64,
+    limit: usize,
+    mut restore: impl FnMut(super::background::TaskInfo, ToolResult),
+) -> ToolResult {
+    let single = items.len() == 1;
     let mut finished = Vec::new();
+    let mut held_back = Vec::new();
     let mut running = Vec::new();
     let mut unknown = Vec::new();
+    // Short sections first, to know the room left for reports.
+    let mut sections: Vec<Option<String>> = Vec::new();
+    let mut reports = Vec::new();
     for item in items {
         match item {
             Waited::Finished(info, result) => {
-                finished.push(info.id.clone());
-                let (status, body) = match result {
+                let (status, body) = match &result {
                     ToolResult::Success { output, .. } => ("finished", output.clone()),
                     ToolResult::Error { error, .. } => ("failed", error.clone()),
                     ToolResult::Denied => ("denied", "the subagent was denied".to_string()),
                 };
-                sections.push(format!("[task {} · {status}]\n{body}", info.id));
+                reports.push((
+                    sections.len(),
+                    format!("[task {} · {status}]\n{body}", info.id),
+                    info,
+                    result,
+                ));
+                sections.push(None);
             }
             Waited::Running(info) => {
                 running.push(info.id.clone());
-                sections.push(format!(
+                sections.push(Some(format!(
                     "[task {} · still running: {} on {}]",
                     info.id, info.agent, info.model
-                ));
+                )));
             }
             Waited::Unknown(id) => {
-                unknown.push(shown(id));
-                sections.push(format!(
+                unknown.push(shown(&id));
+                sections.push(Some(format!(
                     "[task {} · unknown: never started, already collected, or cancelled]",
-                    shown(id)
-                ));
+                    shown(&id)
+                )));
             }
         }
     }
-    let mut text = String::new();
+    let mut head = String::new();
     if timed_out {
-        text.push_str(&format!(
+        head.push_str(&format!(
             "Stopped waiting after {timeout_secs} s; {} task(s) still running. Wait again or cancel them with {TASK_CANCEL_TOOL_NAME}.\n\n",
             running.len()
         ));
     }
-    text.push_str(&sections.join("\n\n"));
+    let held_line = |id: &str| {
+        format!("[task {id} · finished, not shown: no room in this result; collect it with {TASK_WAIT_TOOL_NAME} on its own]")
+    };
+    // What the result takes without the reports, counting a held-back
+    // line for each of them (the most it can need).
+    let separators = 2 * sections.len().saturating_sub(1);
+    let mut used = head.len()
+        + separators
+        + sections.iter().flatten().map(String::len).sum::<usize>()
+        + reports
+            .iter()
+            .map(|(_, _, info, _)| held_line(&info.id).len())
+            .sum::<usize>();
+    for (index, mut section, info, result) in reports {
+        let held = held_line(&info.id);
+        let grows = section.len().saturating_sub(held.len());
+        if limit == usize::MAX || used + grows <= limit {
+            used += grows;
+            finished.push(info.id.clone());
+            sections[index] = Some(section);
+        } else if single {
+            cut(&mut section, limit.saturating_sub(head.len()));
+            finished.push(info.id.clone());
+            sections[index] = Some(section);
+        } else {
+            held_back.push(info.id.clone());
+            sections[index] = Some(held);
+            restore(info, result);
+        }
+    }
+    let mut text = head;
+    text.push_str(
+        &sections
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    );
+    if limit != usize::MAX {
+        cut(&mut text, limit);
+    }
     let mut metadata = HashMap::new();
     metadata.insert("finished".to_string(), serde_json::json!(finished));
+    metadata.insert("held_back".to_string(), serde_json::json!(held_back));
     metadata.insert("running".to_string(), serde_json::json!(running));
     metadata.insert("unknown".to_string(), serde_json::json!(unknown));
     metadata.insert("timed_out".to_string(), serde_json::json!(timed_out));
-    if finished.is_empty() && running.is_empty() {
+    if finished.is_empty() && running.is_empty() && held_back.is_empty() {
         ToolResult::error_with_metadata(text, metadata)
     } else {
         ToolResult::success_with_metadata(text, metadata)

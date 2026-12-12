@@ -298,7 +298,10 @@ impl AgentCore {
         let mut can_wait = false;
         for tool in &self.tool_ctx.available_tools {
             if let Some(wait) = tool.as_any().downcast_ref::<TaskWaitTool>() {
-                wait.bind(subagents.clone());
+                wait.bind(
+                    subagents.clone(),
+                    output_limit_bytes(&self.tool_ctx.compaction_config),
+                );
                 can_wait = true;
             }
             if let Some(cancel) = tool.as_any().downcast_ref::<TaskCancelTool>() {
@@ -668,6 +671,11 @@ impl TaskTool {
             );
         }
 
+        // Permissions: what the parent has at the time of the call, never
+        // more, and never what it gets later, even for a subagent that
+        // starts running after the call has returned (in the background).
+        let claims = link.claims.read().await.clone();
+
         let parent_model = link.brain.read().await.current_model();
         let chosen = match choose_model(def, self.models.as_ref(), parent_model) {
             Ok(chosen) => chosen,
@@ -684,14 +692,17 @@ impl TaskTool {
             Err(full) => return (note, Outcome::Error(full.to_string()), error_metadata),
         };
 
+        let cancel = cancel_token.unwrap_or_default();
         if params.background {
             let outcome = self.start_background(
                 def,
                 chosen,
+                claims,
                 link.clone(),
                 first_message(&params),
                 slot,
                 note.clone(),
+                &cancel,
             );
             return (note, outcome, error_metadata);
         }
@@ -699,11 +710,11 @@ impl TaskTool {
         // Invalidated however the call ends: before it returns, or when it
         // is dropped (cancelled).
         let reset = ReadCacheReset::new(link);
-        let cancel = cancel_token.unwrap_or_default();
         let outcome = run_subagent(
             &self.hooks(),
             def,
             chosen,
+            claims,
             link,
             first_message(&params),
             cancel.clone(),
@@ -725,15 +736,20 @@ impl TaskTool {
     /// parent's read cache stays out of use until it ends, as for a
     /// blocking call; its result, collected with `task_wait`, is fitted to
     /// the output limit with the skipped-file `note` in front, like a
-    /// blocking result.
+    /// blocking result, less the room `task_wait` needs for its own line.
+    /// The task stops with the call's `cancel` (its turn being stopped),
+    /// and is not started at all once that has fired.
+    #[allow(clippy::too_many_arguments)]
     fn start_background(
         &self,
         def: &SubagentDefinition,
         chosen: ChosenModel,
+        claims: ClaimManager,
         link: ParentLink,
         goal: String,
         slot: super::background::Slot,
         note: String,
+        cancel: &CancellationToken,
     ) -> Outcome {
         let label = chosen.label();
         let def = def.clone();
@@ -748,34 +764,71 @@ impl TaskTool {
         // Suspended now, before the parent can read again; lifted when the
         // subagent ends, or by the drop if it never runs.
         let reset = ReadCacheReset::new(&link);
-        let info = self.subagents.spawn(
+        let name = def.name.clone();
+        let started = self.subagents.spawn(
             &agent,
             &label,
             slot,
-            move |cancel| async move {
-                let outcome =
-                    run_subagent(&hooks, &def, chosen, &link, goal, cancel.clone(), true).await;
-                reset.reset().await;
-                let outcome = cancelled_if_stopped(outcome, &cancel, &def);
-                let limit = output_limit_bytes(&link.compaction_config);
-                let (result, _) = finish(outcome, &note, &[], limit);
-                with_error_metadata(result, &error_metadata)
-            },
-            move |info, result| {
-                let outcome = match result {
-                    ToolResult::Success { .. } => "finished".to_string(),
-                    ToolResult::Error { error, .. } if error.ends_with("was cancelled") => {
-                        "was cancelled".to_string()
-                    }
-                    ToolResult::Error { .. } => "failed".to_string(),
-                    ToolResult::Denied => "was denied".to_string(),
-                };
-                tracing::info!(target: "agent::subagent", task = %info.id, agent = %notice_safe(&info.agent), outcome = %outcome, "background subagent ended");
-                if let Some(tx) = &events {
+            cancel,
+            // Announced before it can run, so the start comes before the end.
+            move |info| {
+                tracing::info!(target: "agent::subagent", task = %info.id, agent = %notice_safe(&info.agent), model = %info.model, "background subagent started");
+                if let Some(tx) = &start_events {
                     let _ = tx.send(AgentEvent::SubagentsNotice {
                         notice: notice_safe_bounded(
                             &format!(
-                                "subagents: background task {} ({}) {outcome}; collect it with {TASK_WAIT_TOOL_NAME}",
+                                "subagents: background task {} started: {} on {}",
+                                info.id, info.agent, info.model
+                            ),
+                            3 * 80,
+                        ),
+                    });
+                }
+            },
+            move |cancel| async move {
+                let outcome = run_subagent(
+                    &hooks,
+                    &def,
+                    chosen,
+                    claims,
+                    &link,
+                    goal,
+                    cancel.clone(),
+                    true,
+                )
+                .await;
+                reset.reset().await;
+                let outcome = cancelled_if_stopped(outcome, &cancel, &def);
+                let limit = output_limit_bytes(&link.compaction_config);
+                let room = if limit == usize::MAX {
+                    limit
+                } else {
+                    limit.saturating_sub(super::wait::WAIT_LINE_RESERVE)
+                };
+                let (result, _) = finish(outcome, &note, &[], room);
+                with_error_metadata(result, &error_metadata)
+            },
+            move |info, result| {
+                let (outcome, hint) = match result {
+                    ToolResult::Success { .. } => ("finished", true),
+                    // A cancelled task is gone: there is nothing to collect.
+                    ToolResult::Error { error, .. } if error.ends_with("was cancelled") => {
+                        ("was cancelled", false)
+                    }
+                    ToolResult::Error { .. } => ("failed", true),
+                    ToolResult::Denied => ("was denied", true),
+                };
+                tracing::info!(target: "agent::subagent", task = %info.id, agent = %notice_safe(&info.agent), outcome = %outcome, "background subagent ended");
+                if let Some(tx) = &events {
+                    let hint = if hint {
+                        format!("; collect it with {TASK_WAIT_TOOL_NAME}")
+                    } else {
+                        String::new()
+                    };
+                    let _ = tx.send(AgentEvent::SubagentsNotice {
+                        notice: notice_safe_bounded(
+                            &format!(
+                                "subagents: background task {} ({}) {outcome}{hint}",
                                 info.id, info.agent
                             ),
                             3 * 80,
@@ -784,18 +837,10 @@ impl TaskTool {
                 }
             },
         );
-        tracing::info!(target: "agent::subagent", task = %info.id, agent = %notice_safe(&info.agent), model = %info.model, "background subagent started");
-        if let Some(tx) = &start_events {
-            let _ = tx.send(AgentEvent::SubagentsNotice {
-                notice: notice_safe_bounded(
-                    &format!(
-                        "subagents: background task {} started: {} on {}",
-                        info.id, info.agent, info.model
-                    ),
-                    3 * 80,
-                ),
-            });
-        }
+        // The call was stopped before the task could be registered.
+        let Some(info) = started else {
+            return Outcome::Error(format!("subagent '{name}' was cancelled"));
+        };
         let mut metadata = HashMap::new();
         metadata.insert("task_id".to_string(), serde_json::json!(info.id));
         metadata.insert("agent".to_string(), serde_json::json!(info.agent));
@@ -1048,10 +1093,12 @@ impl Drop for ChildGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_subagent(
     #[cfg_attr(not(test), allow(unused_variables))] hooks: &ChildHooks,
     def: &SubagentDefinition,
     chosen: ChosenModel,
+    mut claims: ClaimManager,
     link: &ParentLink,
     goal: String,
     cancel: CancellationToken,
@@ -1059,10 +1106,10 @@ async fn run_subagent(
 ) -> Outcome {
     let label = chosen.label();
 
-    // Permissions: what the parent has right now, never more. Without an
-    // event channel nobody can be asked; in the background nobody may be
-    // watching. Either way, what would need a prompt is refused.
-    let mut claims = link.claims.read().await.clone();
+    // Permissions: the parent's at the time of the call (`claims`), never
+    // more. Without an event channel nobody can be asked; in the background
+    // nobody may be watching. Either way, what would need a prompt is
+    // refused.
     if link.public_event_tx.is_none() || background {
         claims.non_interactive();
     }

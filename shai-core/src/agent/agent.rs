@@ -660,7 +660,7 @@ impl AgentCore {
     }
 
     /// Handle a command
-    async fn handle_command(&mut self, command: SentCommand) -> Result<(), AgentError> {
+    pub(crate) async fn handle_command(&mut self, command: SentCommand) -> Result<(), AgentError> {
         debug!(target: "agent::command", event = ?command);
         let SentCommand {
             command,
@@ -725,6 +725,8 @@ impl AgentCore {
                     Ok(AgentResponse::Ack)
                 }),
             AgentRequest::Regenerate => {
+                self.stop_background_subagents("the turn was regenerated")
+                    .await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
                     .and({
@@ -762,6 +764,10 @@ impl AgentCore {
                 Ok(AgentResponse::Temperature { temperature })
             }
             AgentRequest::SendUserInput { input } => {
+                // A new turn: the background subagents of the one before go,
+                // even when the agent is between steps (Running), where
+                // `CancelTask` does nothing.
+                self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
                     .and({
@@ -785,6 +791,7 @@ impl AgentCore {
                     })
             }
             AgentRequest::SendTrace { messages } => {
+                self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
                     .and({

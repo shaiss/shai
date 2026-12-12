@@ -3033,6 +3033,10 @@ async fn wait_any_returns_the_first_and_task_cancel_stops_the_other() {
     let out = output(&waited);
     assert!(out.starts_with("Stopped waiting after 0 s"), "{out}");
     assert!(!held.load(Ordering::SeqCst));
+    // Still registered, still counted as running, and not told to stop.
+    let subagents = parent.task_tool().subagents();
+    assert_eq!(subagents.running(), 1);
+    assert_eq!(subagents.stop_requested("bg-1"), Some(false));
 
     let cancelled = output(
         &parent
@@ -3471,4 +3475,233 @@ async fn a_background_subagent_keeps_the_read_cache_out_of_use_until_it_ends() {
         .store_read("k3".to_string(), "new".to_string(), cache.read_started())
         .await;
     assert_eq!(cache.cached_read("k3").await.as_deref(), Some("new"));
+}
+
+// ---- #109 review round 2 ----
+
+fn notices_of(events: &mut tokio::sync::broadcast::Receiver<AgentEvent>) -> Vec<String> {
+    let mut notices = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let Some(notice) = crate::agent::notice_text(&event) {
+            notices.push(notice);
+        }
+    }
+    notices
+}
+
+#[tokio::test]
+async fn a_new_turn_cancels_the_previous_turns_background_subagents() {
+    let held = Arc::new(AtomicBool::new(false));
+    let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("slow", "model: slow\n", "s")],
+        models_on(&[("slow", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    let mut events = parent.agent.watch();
+    // Between two steps of a turn: `CancelTask` does nothing here.
+    parent.agent.set_state(InternalAgentState::Running).await;
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "slow", "task": "t", "background": true}))
+            .await,
+    );
+    wait_for(|| !child.served().is_empty()).await;
+    let (backchannel, _answer) = tokio::sync::oneshot::channel();
+    parent
+        .agent
+        .handle_command(crate::agent::protocol::SentCommand {
+            command: crate::agent::AgentRequest::SendUserInput {
+                input: "next".to_string(),
+            },
+            backchannel,
+        })
+        .await
+        .unwrap();
+    wait_for(|| held.load(Ordering::SeqCst)).await;
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+    assert!(parent.task_tool().subagents().pending().is_empty());
+    let notices = notices_of(&mut events);
+    assert!(
+        notices.iter().any(|n| n
+            == "subagents: cancelled 1 background task still running (bg-1): a new turn started"),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_task_is_not_offered_for_collection() {
+    let held = Arc::new(AtomicBool::new(false));
+    let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("slow", "model: slow\n", "s")],
+        models_on(&[("slow", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    let mut events = parent.agent.watch();
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "slow", "task": "t", "background": true}))
+            .await,
+    );
+    wait_for(|| !child.served().is_empty()).await;
+    output(&parent.cancel(serde_json::json!({"ids": ["bg-1"]})).await);
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+    // The end notice comes from the task itself, after its slot is free.
+    let mut notices = Vec::new();
+    for _ in 0..200 {
+        notices.extend(notices_of(&mut events));
+        if notices
+            .iter()
+            .any(|n| n.contains("bg-1 (slow) was cancelled"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        notices
+            .iter()
+            .any(|n| n == "subagents: background task bg-1 (slow) was cancelled"),
+        "{notices:?}"
+    );
+    assert!(
+        !notices.iter().any(|n| n.contains("collect it")),
+        "{notices:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_background_launch_belongs_to_its_call() {
+    let held = Arc::new(AtomicBool::new(false));
+    let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("slow", "model: slow\n", "s")],
+        models_on(&[("slow", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    let params = |v| serde_json::from_value::<TaskParams>(v).unwrap();
+    // The call's turn was stopped before it could start the subagent.
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    let result = parent
+        .task_tool()
+        .execute(
+            params(serde_json::json!({"agent": "slow", "task": "t", "background": true})),
+            Some(stopped),
+        )
+        .await;
+    assert_eq!(error(&result), "subagent 'slow' was cancelled");
+    assert!(parent.task_tool().subagents().pending().is_empty());
+    assert_eq!(parent.task_tool().subagents().running(), 0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        child.served().is_empty(),
+        "a stopped call started a subagent"
+    );
+
+    // Stopping the call's turn later stops the subagent it started.
+    let call = CancellationToken::new();
+    let started = parent
+        .task_tool()
+        .execute(
+            params(serde_json::json!({"agent": "slow", "task": "t", "background": true})),
+            Some(call.clone()),
+        )
+        .await;
+    assert!(output(&started).contains("background task bg-1"));
+    wait_for(|| !child.served().is_empty()).await;
+    call.cancel();
+    wait_for(|| held.load(Ordering::SeqCst)).await;
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+}
+
+#[tokio::test]
+async fn a_background_subagent_keeps_the_permissions_of_the_call() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let go = Arc::new(tokio::sync::Notify::new());
+    let child = Script::with_replies(vec![
+        Reply::After(go.clone(), Box::new(write_call(&target))),
+        Reply::from(text("done")),
+    ]);
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("writer", "model: child\n", "w")],
+        models_on(&[("child", &child)]),
+        &["write", "task_wait"],
+        ClaimManager::new(),
+    );
+    let id = task_id(
+        &parent
+            .spawn(serde_json::json!({"agent": "writer", "task": "write", "background": true}))
+            .await,
+    );
+    // Sudo is turned on after the call returned, before the subagent runs.
+    parent.agent.tool_ctx.claims.write().await.sudo();
+    go.notify_one();
+    let out = output(&parent.wait(serde_json::json!({"ids": [id]})).await);
+    assert!(out.contains("was denied"), "{out}");
+    assert!(
+        !target.exists(),
+        "a background subagent took permissions given after its call"
+    );
+}
+
+#[tokio::test]
+async fn a_task_wait_result_fits_the_limit_and_keeps_what_does_not_fit() {
+    let report = "r".repeat(150);
+    let child = Script::new(vec![text(&report), text(&report), text(&report)]);
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("w", "model: child\n", "w")],
+        models_on(&[("child", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.tool_ctx.compaction_config.max_output_chars = 500;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(task_id(
+            &parent
+                .spawn(serde_json::json!({"agent": "w", "task": "t", "background": true}))
+                .await,
+        ));
+    }
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+    let waited = parent.wait(serde_json::json!({"ids": ids})).await;
+    let out = output(&waited);
+    assert!(out.len() <= 500, "{} bytes: {out}", out.len());
+    let meta = waited.metadata().unwrap();
+    let shown = meta["finished"].as_array().unwrap().len();
+    let held: Vec<String> = meta["held_back"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(shown >= 1 && !held.is_empty(), "{meta:?}");
+    assert_eq!(shown + held.len(), 3);
+    for id in &held {
+        assert!(
+            out.contains(&format!("[task {id} · finished, not shown")),
+            "{out}"
+        );
+    }
+    // What did not fit is still there, and each one alone always fits.
+    for id in held {
+        let again = parent.wait(serde_json::json!({"ids": [id.clone()]})).await;
+        let out = output(&again);
+        assert!(out.len() <= 500, "{out}");
+        assert!(out.starts_with(&format!("[task {id} · finished]")), "{out}");
+        assert!(out.ends_with(&report), "{out}");
+    }
+    assert!(parent.task_tool().subagents().pending().is_empty());
 }

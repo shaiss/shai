@@ -197,24 +197,37 @@ impl Subagents {
     }
 
     /// Start `run` in the background under a new id. `run` gets the
-    /// token that cancels it and must end soon after the token fires.
-    /// `slot` is held until it ends. `on_end` is called with the result
-    /// once it has ended, before the result is stored.
+    /// token that cancels it and must end soon after the token fires; that
+    /// token is a child of `parent` (the call that started it), so stopping
+    /// the call's turn stops the task even if it is registered after the
+    /// turn's stop swept the others. Refused (`None`) when `parent` has
+    /// been cancelled already. `slot` is held until it ends. `on_start` is
+    /// called once the id exists and before the task can run, so that what
+    /// it announces comes before anything the task does. `on_end` is called
+    /// with the result once it has ended and the result has been stored.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn<F, Fut>(
         self: &Arc<Self>,
         agent: &str,
         model: &str,
         slot: Slot,
+        parent: &CancellationToken,
+        on_start: impl FnOnce(&TaskInfo),
         run: F,
         on_end: impl FnOnce(&TaskInfo, &ToolResult) + Send + 'static,
-    ) -> TaskInfo
+    ) -> Option<TaskInfo>
     where
         F: FnOnce(CancellationToken) -> Fut,
         Fut: Future<Output = ToolResult> + Send + 'static,
     {
-        let cancel = CancellationToken::new();
+        let cancel = parent.child_token();
         let (key, info) = {
             let mut state = self.lock();
+            // Checked under the lock the stop sweep takes, after the token
+            // is linked: either the sweep or the parent's cancel reaches it.
+            if parent.is_cancelled() {
+                return None;
+            }
             state.next += 1;
             let key = state.next;
             let info = TaskInfo {
@@ -232,6 +245,7 @@ impl Subagents {
             );
             (key, info)
         };
+        on_start(&info);
         // The task does not keep the session alive: when the session goes,
         // `Drop` below cancels it and its result has nowhere to go.
         let owner = Arc::downgrade(self);
@@ -240,12 +254,14 @@ impl Subagents {
         tokio::spawn(async move {
             let result = future.await;
             drop(slot);
-            on_end(&ended, &result);
+            // Stored first: a cancel from now on finds it ended and leaves
+            // it for `task_wait` instead of dropping it.
             if let Some(owner) = owner.upgrade() {
-                owner.finish(key, result);
+                owner.finish(key, result.clone());
             }
+            on_end(&ended, &result);
         });
-        info
+        Some(info)
     }
 
     fn finish(&self, key: u64, result: ToolResult) {
@@ -258,6 +274,33 @@ impl Subagents {
         self.changed.notify_waiters();
     }
 
+    /// Put a collected result back, uncollected, under its own id (a
+    /// `task_wait` result had no room for it).
+    pub(crate) fn restore(&self, info: TaskInfo, result: ToolResult) {
+        let Some(key) = parse_id(&info.id) else {
+            return;
+        };
+        self.lock().tasks.insert(
+            key,
+            Entry {
+                info,
+                cancel: CancellationToken::new(),
+                outcome: Some(result),
+            },
+        );
+        self.changed.notify_waiters();
+    }
+
+    /// Whether the task `id` has been told to stop; `None` if unknown.
+    #[cfg(test)]
+    pub(crate) fn stop_requested(&self, id: &str) -> Option<bool> {
+        let key = parse_id(id)?;
+        self.lock()
+            .tasks
+            .get(&key)
+            .map(|entry| entry.cancel.is_cancelled())
+    }
+
     /// Wait for the tasks named by `ids`: for all of them, or with `any`
     /// for the first one, at most `timeout`. Every task that has ended by
     /// then is collected (removed); the others keep running.
@@ -268,8 +311,13 @@ impl Subagents {
         timeout: Duration,
         cancel: &CancellationToken,
     ) -> WaitEnd {
+        let ids = &dedup_ids(ids);
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            // A cancelled wait collects nothing, not even what is ready.
+            if cancel.is_cancelled() {
+                return WaitEnd::Cancelled;
+            }
             // Register before looking, so that a task that ends in between
             // still wakes this wait.
             let notified = self.changed.notified();
@@ -295,11 +343,12 @@ impl Subagents {
                 return WaitEnd::Done(self.collect(ids));
             }
             tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return WaitEnd::Cancelled,
                 _ = &mut notified => {}
                 _ = tokio::time::sleep_until(deadline) => {
                     return WaitEnd::TimedOut(self.collect(ids));
                 }
-                _ = cancel.cancelled() => return WaitEnd::Cancelled,
             }
         }
     }
@@ -330,8 +379,11 @@ impl Subagents {
     /// Stop the running tasks named by `ids`. A stopped task is removed at
     /// once; its subagent ends soon after.
     pub fn cancel(&self, ids: &[String]) -> Vec<Cancelled> {
+        let ids = dedup_ids(ids);
         let mut state = self.lock();
-        ids.iter()
+        let mut stopped_any = false;
+        let outcome = ids
+            .iter()
             .map(|id| {
                 let Some(key) = parse_id(id) else {
                     return Cancelled::Unknown(id.clone());
@@ -344,11 +396,18 @@ impl Subagents {
                     Some(_) => {
                         let entry = state.tasks.remove(&key).expect("present");
                         entry.cancel.cancel();
+                        stopped_any = true;
                         Cancelled::Stopped(entry.info)
                     }
                 }
             })
-            .collect()
+            .collect();
+        drop(state);
+        // A wait on a removed id must see at once that it is gone.
+        if stopped_any {
+            self.changed.notify_waiters();
+        }
+        outcome
     }
 
     /// Cancel every task still running and forget every result not
@@ -389,6 +448,20 @@ impl Drop for Subagents {
 
 fn clamp_max(max_running: usize) -> usize {
     max_running.clamp(1, MAX_MAX_RUNNING)
+}
+
+/// `ids` without repeats, in their first order: the same task named twice
+/// is reported once (ids that do not parse are compared as written).
+fn dedup_ids(ids: &[String]) -> Vec<String> {
+    let mut seen_keys = std::collections::HashSet::new();
+    let mut seen_text = std::collections::HashSet::new();
+    ids.iter()
+        .filter(|id| match parse_id(id) {
+            Some(key) => seen_keys.insert(key),
+            None => seen_text.insert(id.as_str()),
+        })
+        .cloned()
+        .collect()
 }
 
 /// `bg-<n>` to `n`.
@@ -443,18 +516,22 @@ mod tests {
 
     fn spawn_after(subagents: &Arc<Subagents>, millis: u64, text: &'static str) -> TaskInfo {
         let slot = subagents.try_acquire().unwrap();
-        subagents.spawn(
-            "a",
-            "m",
-            slot,
-            move |cancel| async move {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(millis)) => ok(text),
-                    _ = cancel.cancelled() => ToolResult::error("cancelled".to_string()),
-                }
-            },
-            |_, _| {},
-        )
+        subagents
+            .spawn(
+                "a",
+                "m",
+                slot,
+                &CancellationToken::new(),
+                |_| {},
+                move |cancel| async move {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(millis)) => ok(text),
+                        _ = cancel.cancelled() => ToolResult::error("cancelled".to_string()),
+                    }
+                },
+                |_, _| {},
+            )
+            .unwrap()
     }
 
     #[tokio::test]
@@ -536,6 +613,8 @@ mod tests {
             "a",
             "m",
             slot,
+            &CancellationToken::new(),
+            |_| {},
             |cancel| async move {
                 cancel.cancelled().await;
                 ToolResult::error("cancelled".to_string())
@@ -571,5 +650,238 @@ mod tests {
         );
         assert_eq!(subagents.pending(), vec![a]);
         subagents.cancel_all();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_wait_leaves_a_finished_task_collectable() {
+        let subagents = Arc::new(Subagents::new(4));
+        let a = spawn_after(&subagents, 1, "a");
+        while subagents.running() > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let ids = std::slice::from_ref(&a.id);
+        assert_eq!(
+            subagents
+                .wait(ids, false, Duration::from_secs(5), &cancel)
+                .await,
+            WaitEnd::Cancelled
+        );
+        // Still there for the next wait.
+        let never = CancellationToken::new();
+        assert_eq!(
+            subagents
+                .wait(ids, false, Duration::from_secs(5), &never)
+                .await,
+            WaitEnd::Done(vec![Waited::Finished(a, ok("a"))])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancel_wakes_a_waiting_wait() {
+        let subagents = Arc::new(Subagents::new(4));
+        let slot = subagents.try_acquire().unwrap();
+        // A task that takes a while to stop once told to.
+        let a = subagents
+            .spawn(
+                "a",
+                "m",
+                slot,
+                &CancellationToken::new(),
+                |_| {},
+                |cancel| async move {
+                    cancel.cancelled().await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    ToolResult::error("cancelled".to_string())
+                },
+                |_, _| {},
+            )
+            .unwrap();
+        let waiter = {
+            let subagents = subagents.clone();
+            let id = a.id.clone();
+            tokio::spawn(async move {
+                subagents
+                    .wait(
+                        &[id],
+                        false,
+                        Duration::from_secs(30),
+                        &CancellationToken::new(),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            subagents.cancel(std::slice::from_ref(&a.id)),
+            vec![Cancelled::Stopped(a.clone())]
+        );
+        let end = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("the wait was not woken by the cancel")
+            .unwrap();
+        assert_eq!(end, WaitEnd::Done(vec![Waited::Unknown(a.id)]));
+        subagents.cancel_all();
+    }
+
+    #[tokio::test]
+    async fn a_cancel_during_the_end_keeps_the_result() {
+        let subagents = Arc::new(Subagents::new(4));
+        let slot = subagents.try_acquire().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (sub, log) = (subagents.clone(), seen.clone());
+        // The cancel lands while the end callback runs, after the subagent
+        // returned: the report must survive it.
+        let a = subagents
+            .spawn(
+                "a",
+                "m",
+                slot,
+                &CancellationToken::new(),
+                |_| {},
+                |_| async { ok("report") },
+                move |info, _| {
+                    log.lock()
+                        .unwrap()
+                        .extend(sub.cancel(std::slice::from_ref(&info.id)));
+                },
+            )
+            .unwrap();
+        let never = CancellationToken::new();
+        let end = subagents
+            .wait(
+                std::slice::from_ref(&a.id),
+                false,
+                Duration::from_secs(5),
+                &never,
+            )
+            .await;
+        while seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Cancelled::AlreadyFinished(a.clone())]
+        );
+        assert_eq!(end, WaitEnd::Done(vec![Waited::Finished(a, ok("report"))]));
+    }
+
+    #[tokio::test]
+    async fn repeated_ids_are_reported_once() {
+        let subagents = Arc::new(Subagents::new(4));
+        let a = spawn_after(&subagents, 1, "a");
+        let never = CancellationToken::new();
+        let ids = vec![
+            a.id.clone(),
+            a.id.clone(),
+            " bg-1".to_string(),
+            "x".into(),
+            "x".into(),
+        ];
+        assert_eq!(
+            subagents
+                .wait(&ids, false, Duration::from_secs(5), &never)
+                .await,
+            WaitEnd::Done(vec![
+                Waited::Finished(a.clone(), ok("a")),
+                Waited::Unknown("x".into())
+            ])
+        );
+        let b = spawn_after(&subagents, 60_000, "b");
+        assert_eq!(
+            subagents.cancel(&[b.id.clone(), b.id.clone()]),
+            vec![Cancelled::Stopped(b)]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_start_is_announced_before_the_task_can_run() {
+        let subagents = Arc::new(Subagents::new(4));
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (start, run, end) = (order.clone(), order.clone(), order.clone());
+        let slot = subagents.try_acquire().unwrap();
+        let a = subagents
+            .spawn(
+                "a",
+                "m",
+                slot,
+                &CancellationToken::new(),
+                move |info| start.lock().unwrap().push(format!("start {}", info.id)),
+                move |_| {
+                    run.lock().unwrap().push("run".to_string());
+                    async { ok("a") }
+                },
+                move |_, _| end.lock().unwrap().push("end".to_string()),
+            )
+            .unwrap();
+        let never = CancellationToken::new();
+        subagents
+            .wait(
+                std::slice::from_ref(&a.id),
+                false,
+                Duration::from_secs(5),
+                &never,
+            )
+            .await;
+        while order.lock().unwrap().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(*order.lock().unwrap(), vec!["start bg-1", "run", "end"]);
+    }
+
+    #[tokio::test]
+    async fn a_task_belongs_to_the_call_that_started_it() {
+        let subagents = Arc::new(Subagents::new(4));
+        // Started after the call was stopped: refused, slot given back.
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let slot = subagents.try_acquire().unwrap();
+        let started = subagents.spawn(
+            "a",
+            "m",
+            slot,
+            &stopped,
+            |_| panic!("announced"),
+            |_| async { ok("never") },
+            |_, _| {},
+        );
+        assert!(started.is_none());
+        assert_eq!(subagents.running(), 0);
+        assert!(subagents.pending().is_empty());
+
+        // Stopping the call later stops the task too.
+        let call = CancellationToken::new();
+        let slot = subagents.try_acquire().unwrap();
+        let a = subagents
+            .spawn(
+                "a",
+                "m",
+                slot,
+                &call,
+                |_| {},
+                |cancel| async move {
+                    cancel.cancelled().await;
+                    ToolResult::error("cancelled".to_string())
+                },
+                |_, _| {},
+            )
+            .unwrap();
+        call.cancel();
+        let never = CancellationToken::new();
+        assert_eq!(
+            subagents
+                .wait(
+                    std::slice::from_ref(&a.id),
+                    false,
+                    Duration::from_secs(5),
+                    &never
+                )
+                .await,
+            WaitEnd::Done(vec![Waited::Finished(
+                a,
+                ToolResult::error("cancelled".to_string())
+            )])
+        );
     }
 }
