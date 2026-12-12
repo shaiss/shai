@@ -736,6 +736,53 @@ fn config_models_resolve_through_the_config() {
     assert!(models.resolve("missing").is_err());
 }
 
+#[test]
+fn config_models_router_and_candidates_follow_the_roles() {
+    let config = |roles: serde_json::Value| -> crate::config::config::ShaiConfig {
+        serde_json::from_value(serde_json::json!({
+            "providers": [{
+                "provider": "openai",
+                "env_vars": {"OPENAI_API_KEY": "test-key-not-real"},
+                "model": "gpt-primary",
+                "tool_method": "FunctionCall"
+            }],
+            "selected_provider": 0,
+            "roles": roles
+        }))
+        .unwrap()
+    };
+    // The router is the `subagent-router` role; the others, and only the
+    // others, are what it may choose from (the router never names itself).
+    let models = ConfigModels::from_config(config(serde_json::json!({
+        "subagent-router": "openai/gpt-router",
+        "fast": "openai/gpt-fast",
+        "big": "openai/gpt-big"
+    })));
+    assert_eq!(models.router().expect("router").1, "gpt-router");
+    assert_eq!(models.candidates(), vec!["big", "fast"]);
+    // No router role: nothing is asked, and the other roles stay candidates.
+    let models = ConfigModels::from_config(config(serde_json::json!({
+        "fast": "openai/gpt-fast"
+    })));
+    assert!(models.router().is_none());
+    assert_eq!(models.candidates(), vec!["fast"]);
+    // A router role that cannot be used (no such provider) is no router.
+    let models = ConfigModels::from_config(config(serde_json::json!({
+        "subagent-router": "anthropic/x",
+        "fast": "openai/gpt-fast"
+    })));
+    assert!(models.router().is_none());
+    // Only the router role: nothing to choose from.
+    let models = ConfigModels::from_config(config(serde_json::json!({
+        "subagent-router": "openai/gpt-router"
+    })));
+    assert!(models.candidates().is_empty());
+    // A roles section that is not an object gives neither.
+    let models = ConfigModels::from_config(config(serde_json::json!(["x"])));
+    assert!(models.router().is_none());
+    assert!(models.candidates().is_empty());
+}
+
 // ---- review follow-ups ----
 
 use shai_llm::tool::LlmToolCall;

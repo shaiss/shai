@@ -98,6 +98,7 @@ Each role is a `<provider>/<model>` string:
 - `<provider>` must be the `provider` of an entry in `providers`. The role reuses that entry's `env_vars` (API key, base URL) and only changes the model. This is how you point a role at a second model of a provider you already configured, without entering its credentials again.
 - `<model>` is everything after the first `/`, so model names that contain slashes work (`openrouter/anthropic/claude-sonnet-4`). It is limited to visible ASCII characters.
 - Role names use lowercase letters, digits, `-` and `_`.
+- `subagent-router` is a reserved role: when it is set, Shai uses it to pick the model of a subagent (see [Subagents](subagents.md)), and it is never offered as a choice itself.
 
 The rules are strict on purpose, so that a mistake does not quietly send a conversation to a model you did not pick:
 
