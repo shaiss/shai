@@ -2614,14 +2614,10 @@ fn a_dropped_entry_is_taken_back_when_the_kept_one_differs_from_it() {
     for (arguments, kept) in cases {
         let (scrubber, body, given) = send_duplicate_keys(arguments, None);
         let sorted: serde_json::Value = serde_json::from_str(kept).expect("kept parses");
-        let sent: serde_json::Value = serde_json::from_str(
-            &serde_json::from_str::<serde_json::Value>(&body).expect("body parses")["messages"][0]
-                ["tool_calls"][0]["function"]["arguments"]
-                .as_str()
-                .expect("arguments are a string")
-                .to_string(),
-        )
-        .expect("arguments parse");
+        let request: serde_json::Value = serde_json::from_str(&body).expect("body parses");
+        let call = &request["messages"][0]["tool_calls"][0]["function"]["arguments"];
+        let call = call.as_str().expect("arguments are a string");
+        let sent: serde_json::Value = serde_json::from_str(call).expect("arguments parse");
         assert_eq!(sent, sorted, "{arguments}");
         assert!(
             !body.contains("DemoValue42") && !body.contains("FirstValue42"),
