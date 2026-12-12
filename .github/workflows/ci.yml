@@ -30,6 +30,9 @@ jobs:
       - name: Check starter config sets anonymous_fallback=deny
         run: jq -e '.anonymous_fallback == "deny"' .shai.config >/dev/null
 
+      - name: install.sh asset-name tests (offline)
+        run: sh tests/install.sh
+
   # Matches AGENTS.md / CONTRIBUTING expectations: fmt, clippy, and tests.
   # Kept separate from the multi-target release build matrix so a lint failure
   # is cheap and does not wait on musl/macOS cross builds.
