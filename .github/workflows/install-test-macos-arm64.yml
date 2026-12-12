@@ -27,11 +27,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-  queue: max
-
 jobs:
   build-and-test:
     name: Test install.sh on macos-aarch64

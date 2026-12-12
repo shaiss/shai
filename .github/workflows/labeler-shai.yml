@@ -27,9 +27,8 @@ permissions:
   contents: read   # Cipher condition 1: nothing else
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: labeler-shai
   cancel-in-progress: false
-  queue: max
 
 env:
   SHAI_VERSION: v0.2.2
