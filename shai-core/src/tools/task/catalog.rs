@@ -154,7 +154,8 @@ pub const MAX_DESCRIPTION_CHARS: usize = 300;
 /// An agent's description as it goes into the model's context: line breaks
 /// and tabs become spaces, every other character [`notice_safe`] drops is
 /// dropped, runs of spaces are folded, and the result is cut to
-/// [`MAX_DESCRIPTION_CHARS`] characters with an ellipsis.
+/// [`MAX_DESCRIPTION_CHARS`] characters, the ellipsis that marks the cut
+/// included.
 pub(crate) fn clean_description(text: &str) -> String {
     let spaced: String = text
         .chars()
@@ -168,7 +169,12 @@ pub(crate) fn clean_description(text: &str) -> String {
         .filter(|c| !c.is_control() && !is_spoofing_char(*c))
         .collect();
     let folded = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
-    notice_safe_bounded(&folded, MAX_DESCRIPTION_CHARS)
+    if folded.chars().count() <= MAX_DESCRIPTION_CHARS {
+        return folded;
+    }
+    let mut cut: String = folded.chars().take(MAX_DESCRIPTION_CHARS - 1).collect();
+    cut.push('…');
+    cut
 }
 
 /// Name of the agent used when a spawn does not name one.
@@ -857,8 +863,18 @@ mod tests {
             description.starts_with("Reviews[2K code carefully. word"),
             "{description:?}"
         );
-        assert_eq!(description.chars().count(), MAX_DESCRIPTION_CHARS + 1);
+        assert_eq!(description.chars().count(), MAX_DESCRIPTION_CHARS);
         assert!(description.ends_with('…'));
+    }
+
+    #[test]
+    fn the_description_cap_counts_the_ellipsis() {
+        let exact = "d".repeat(MAX_DESCRIPTION_CHARS);
+        assert_eq!(clean_description(&exact), exact);
+        let over = "d".repeat(MAX_DESCRIPTION_CHARS + 1);
+        let cut = clean_description(&over);
+        assert_eq!(cut.chars().count(), MAX_DESCRIPTION_CHARS);
+        assert_eq!(cut, format!("{}…", "d".repeat(MAX_DESCRIPTION_CHARS - 1)));
     }
 
     #[test]
