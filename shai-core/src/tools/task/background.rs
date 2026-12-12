@@ -1104,6 +1104,97 @@ mod tests {
         assert_eq!(subagents.running(), 1);
     }
 
+    /// A subagent's output whose conversion into [`Ended`] runs `hook`.
+    /// The registry converts the output after the subagent has returned and
+    /// before it stores the result, so `hook` runs in exactly that window.
+    struct EndedAfter {
+        result: ToolResult,
+        hook: Box<dyn FnOnce() + Send>,
+    }
+
+    impl From<EndedAfter> for Ended {
+        fn from(end: EndedAfter) -> Self {
+            (end.hook)();
+            end.result.into()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_between_the_return_and_the_store_wins_cleanly() {
+        let subagents = Arc::new(Subagents::new(4));
+        let slot = subagents.try_acquire().unwrap();
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let (log, hooked) = (ends.clone(), subagents.clone());
+        let (go, gone) = tokio::sync::oneshot::channel::<()>();
+        let a = subagents
+            .spawn(
+                "a",
+                "m",
+                slot,
+                &CancellationToken::new(),
+                |_| {},
+                move |_| async move {
+                    let _ = gone.await;
+                    EndedAfter {
+                        result: ok("late"),
+                        // The subagent has returned; this runs before the
+                        // result is stored.
+                        hook: Box::new(move || {
+                            let cancelled = hooked.cancel(&["bg-1".to_string()]);
+                            assert!(
+                                matches!(cancelled.as_slice(), [Cancelled::Stopped(_)]),
+                                "{cancelled:?}"
+                            );
+                        }),
+                    }
+                },
+                move |_, _, retained| log.lock().unwrap().push(retained),
+            )
+            .unwrap();
+        // A wait on the task is pending when the cancel lands.
+        let waiter = {
+            let (sub, id) = (subagents.clone(), a.id.clone());
+            tokio::spawn(async move {
+                sub.wait(
+                    &[id],
+                    false,
+                    Duration::from_secs(30),
+                    &CancellationToken::new(),
+                )
+                .await
+            })
+        };
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiter.is_finished(), "the wait must be pending");
+        assert_eq!(subagents.running(), 1);
+        go.send(()).unwrap();
+        // The wait ends at once (it does not run to its timeout) and finds
+        // the task gone.
+        let end = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the wait is stuck")
+            .unwrap();
+        assert_eq!(end, WaitEnd::Done(vec![Waited::Unknown(a.id.clone())]));
+        for _ in 0..200 {
+            if !ends.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Ended once, not kept, no slot held, nothing left behind (the late
+        // result was not stored under the removed id).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(*ends.lock().unwrap(), vec![false], "ended exactly once");
+        assert_eq!(subagents.running(), 0);
+        assert!(subagents.pending().is_empty(), "{:?}", subagents.pending());
+        assert_eq!(
+            subagents.cancel(std::slice::from_ref(&a.id)),
+            vec![Cancelled::Unknown(a.id.clone())]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_waits_never_both_take_the_same_report() {
         // Two any-mode waits on the same pair while one task ends: one of
@@ -1115,15 +1206,47 @@ mod tests {
             let b = spawn_after(&subagents, 60_000, "b");
             let ids = vec![a.id.clone(), b.id.clone()];
             let never = CancellationToken::new();
+            let timed = |end: WaitEnd, started: tokio::time::Instant| (end, started.elapsed());
             let (first, second) = tokio::join!(
-                subagents.wait(&ids, true, Duration::from_millis(200), &never),
-                subagents.wait(&ids, true, Duration::from_millis(200), &never)
+                async {
+                    let started = tokio::time::Instant::now();
+                    timed(
+                        subagents
+                            .wait(&ids, true, Duration::from_millis(200), &never)
+                            .await,
+                        started,
+                    )
+                },
+                async {
+                    let started = tokio::time::Instant::now();
+                    timed(
+                        subagents
+                            .wait(&ids, true, Duration::from_millis(200), &never)
+                            .await,
+                        started,
+                    )
+                }
             );
-            let done = [&first, &second]
+            let done = [&first.0, &second.0]
                 .iter()
                 .filter(|end| matches!(end, WaitEnd::Done(_)))
                 .count();
             assert_eq!(done, 1, "{first:?} / {second:?}");
+            // The other wait lost the report and is still pending: it keeps
+            // waiting for `b` until its timeout, and says what it found.
+            let (loser, waited) = if matches!(first.0, WaitEnd::Done(_)) {
+                &second
+            } else {
+                &first
+            };
+            let WaitEnd::TimedOut(items) = loser else {
+                panic!("the losing wait must still be waiting: {first:?} / {second:?}")
+            };
+            assert!(items.contains(&Waited::Running(b.clone())), "{items:?}");
+            assert!(
+                *waited >= Duration::from_millis(150),
+                "the losing wait returned early: {waited:?}"
+            );
             subagents.cancel_all();
         }
     }
