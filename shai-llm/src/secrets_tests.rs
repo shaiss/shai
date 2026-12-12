@@ -2241,6 +2241,50 @@ fn an_api_key_given_to_one_client_is_hidden_by_every_other_client() {
     }
 }
 
+/// The placeholders written in `body`.
+fn placeholders_in(body: &str) -> HashSet<String> {
+    PLACEHOLDER
+        .find_iter(body)
+        .map(|found| found.as_str().to_string())
+        .collect()
+}
+
+fn placeholder_set(numbers: &[usize]) -> HashSet<String> {
+    numbers
+        .iter()
+        .map(|n| format!("__SHAI_SECRET_{n}__"))
+        .collect()
+}
+
+/// What a request that went through `scrub_request` must look like: the
+/// placeholders in the body are exactly `numbers`, the allowed set holds
+/// exactly those, no secret is left in the body, and the arguments of the
+/// tool call are exactly `arguments`.
+fn assert_sent(
+    body: &str,
+    given: &Placeholders,
+    numbers: &[usize],
+    secrets: &[&str],
+    arguments: &str,
+) {
+    let expected = placeholder_set(numbers);
+    assert!(!expected.is_empty());
+    assert_eq!(placeholders_in(body), expected, "sent {body}");
+    assert!(!given.0.is_empty(), "nothing is allowed back: {given:?}");
+    assert_eq!(given.0, expected, "given {given:?}, sent {body}");
+    for secret in secrets {
+        assert!(
+            !body.contains(secret),
+            "{secret} is in the sent body: {body}"
+        );
+    }
+    let arguments = format!(
+        r#""arguments":{}"#,
+        serde_json::to_string(arguments).expect("arguments serialize")
+    );
+    assert!(body.contains(&arguments), "{arguments} is not in {body}");
+}
+
 #[test]
 fn a_placeholder_of_an_entry_dropped_by_colliding_keys_is_not_given_back() {
     // Two keys that scrub to the same text: the decoded pass keeps only the
@@ -2253,24 +2297,23 @@ fn a_placeholder_of_an_entry_dropped_by_colliding_keys_is_not_given_back() {
     let mut sent = request(vec![assistant_call(arguments)]);
     let given = scrubber.scrub_request(&mut sent);
     let body = body_of(&sent);
-    let in_body: HashSet<String> = PLACEHOLDER
-        .find_iter(&body)
-        .map(|found| found.as_str().to_string())
-        .collect();
-    assert_eq!(given.0, in_body, "given {given:?}, sent {body}");
-    // The value whose entry was dropped is the one of the placeholder that is
-    // not sent. A model that writes that placeholder gets it back as written.
-    for n in 1..=6 {
-        let placeholder = format!("__SHAI_SECRET_{n}__");
-        if in_body.contains(&placeholder) {
-            continue;
-        }
-        let written = format!(r#"{{"command":"echo {placeholder}"}}"#);
-        let restored = scrubber.restore_arguments(&written, &given);
-        assert_eq!(restored, written, "{placeholder} was put back");
-        assert!(!restored.contains("Value42"), "{restored}");
-    }
+    // The entry of the value `SecondValue42` is the one that is dropped.
+    assert_sent(
+        &body,
+        &given,
+        &[1, 2],
+        &["DemoValue42", "FirstValue42", "SecondValue42"],
+        r#"{"__SHAI_SECRET_1__":"__SHAI_SECRET_2__"}"#,
+    );
+    // The placeholder of the dropped entry is not sent. A model that writes it
+    // gets it back as written.
     assert!(!given.contains("__SHAI_SECRET_3__"), "given {given:?}");
+    let written = r#"{"command":"echo __SHAI_SECRET_3__"}"#;
+    let restored = scrubber.restore_arguments(written, &given);
+    assert_eq!(restored, written, "__SHAI_SECRET_3__ was put back");
+    // The placeholders that are sent are put back.
+    let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_2__"}"#, &given);
+    assert_eq!(restored, r#"{"command":"echo FirstValue42"}"#);
 }
 
 #[test]
@@ -2288,17 +2331,25 @@ fn a_placeholder_dropped_when_a_key_collides_with_a_literal_placeholder_is_not_g
     let mut sent = request(vec![assistant_call(&arguments)]);
     let given = scrubber.scrub_request(&mut sent);
     let body = body_of(&sent);
-    assert!(
-        !body.contains("__SHAI_SECRET_2__"),
-        "__SHAI_SECRET_2__ is in the sent body: {body}"
+    // The key that is the literal placeholder wins over the entry of secret 1,
+    // so the placeholder of secret 2 is not sent.
+    assert_sent(
+        &body,
+        &given,
+        &[1, 3],
+        &[s1, s2, s3],
+        r#"{"__SHAI_SECRET_1__":"x","c":"__SHAI_SECRET_3__"}"#,
     );
+    assert!(!given.contains("__SHAI_SECRET_2__"), "given {given:?}");
     let written = r#"{"command":"echo __SHAI_SECRET_2__"}"#;
     let restored = scrubber.restore_arguments(written, &given);
     assert_eq!(
         restored, written,
         "a placeholder that is not sent was put back"
     );
-    assert!(!restored.contains(s2), "{restored}");
+    // The placeholder of secret 3 is sent, and is put back.
+    let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_3__"}"#, &given);
+    assert_eq!(restored, format!(r#"{{"command":"echo {s3}"}}"#));
 }
 
 #[test]
@@ -2320,10 +2371,22 @@ fn a_placeholder_taken_out_by_a_later_replacement_and_rewritten_by_a_dropped_ent
     let mut sent = request(vec![tool_result(&block), assistant_call(&arguments)]);
     let given = scrubber.scrub_request(&mut sent);
     let body = body_of(&sent);
-    assert!(
-        !body.contains("__SHAI_SECRET_1__"),
-        "__SHAI_SECRET_1__ is in the sent body: {body}"
+    // The key is first replaced alone (placeholder 1), then the whole key
+    // block is replaced (placeholder 2), which takes placeholder 1 out of the
+    // text. The entry that holds the key as a value is dropped by a colliding
+    // key, so placeholder 1 is not in the body at all.
+    assert_sent(
+        &body,
+        &given,
+        &[2, 3, 4],
+        &[&key, s1, s3, "PRIVATE KEY"],
+        r#"{"__SHAI_SECRET_3__":"x","c":"__SHAI_SECRET_4__"}"#,
     );
+    assert!(
+        body.contains(r#""content":"__SHAI_SECRET_2__""#),
+        "the key block is not the content of the result: {body}"
+    );
+    assert!(!given.contains("__SHAI_SECRET_1__"), "given {given:?}");
     let written = r#"{"command":"echo __SHAI_SECRET_1__"}"#;
     let restored = scrubber.restore_arguments(written, &given);
     assert_eq!(
@@ -2349,8 +2412,27 @@ fn a_placeholder_from_an_earlier_message_stays_allowed_when_later_arguments_do_n
     ]);
     let given = scrubber.scrub_request(&mut sent);
     let body = body_of(&sent);
-    assert!(body.contains("__SHAI_SECRET_1__"), "{body}");
-    assert!(given.contains("__SHAI_SECRET_1__"), "given {given:?}");
+    assert_sent(
+        &body,
+        &given,
+        &[1, 2, 3],
+        &[
+            "EarlierValue42",
+            "DemoValue42",
+            "FirstValue42",
+            "SecondValue42",
+        ],
+        r#"{"__SHAI_SECRET_2__":"__SHAI_SECRET_3__"}"#,
+    );
+    assert!(
+        body.contains(r#""content":"__SHAI_SECRET_1__""#),
+        "the earlier message is not scrubbed: {body}"
+    );
+    // The placeholder of the earlier message is allowed back; that of the
+    // dropped entry is not.
     let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_1__"}"#, &given);
     assert_eq!(restored, r#"{"command":"echo EarlierValue42"}"#);
+    assert!(!given.contains("__SHAI_SECRET_4__"), "given {given:?}");
+    let written = r#"{"command":"echo __SHAI_SECRET_4__"}"#;
+    assert_eq!(scrubber.restore_arguments(written, &given), written);
 }
