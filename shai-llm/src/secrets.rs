@@ -1038,17 +1038,6 @@ impl State {
         }
     }
 
-    /// The placeholders `before` holds more often than `after`, taken back.
-    fn take_back_between(&mut self, before: &str, after: &str) {
-        for (placeholder, count) in &mut self.written {
-            let gone = before
-                .matches(placeholder.as_str())
-                .count()
-                .saturating_sub(after.matches(placeholder.as_str()).count());
-            *count = count.saturating_sub(gone);
-        }
-    }
-
     /// Start a request: nothing has been put into it yet.
     fn begin_request(&mut self) {
         self.emitted.clear();
@@ -1395,14 +1384,15 @@ impl State {
             return raw;
         }
         if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&raw) {
-            // Parsing keeps the last of two entries with the same key, so
-            // the placeholders the first pass wrote for the other one are
-            // gone, and a quoted one of the same name does not bring them
-            // back.
-            if let Ok(kept) = serde_json::to_string(&value) {
-                self.take_back_between(&raw, &kept);
-            }
+            // Parsing keeps the last of two entries with the same key. When
+            // the arguments are sent as the parsed value, the other entry is
+            // not in them, and the placeholders the first pass wrote for it
+            // are gone: a quote of one of them, however it is written, does
+            // not bring it back. When the text is sent as it is, both
+            // entries are in it and nothing is taken back.
+            let dropped = dropped_entries(&raw);
             return if self.scrub_value(&mut value) {
+                self.take_back(&dropped);
                 serde_json::to_string(&value).unwrap_or(raw)
             } else {
                 raw
@@ -1473,6 +1463,79 @@ impl State {
             _ => false,
         }
     }
+}
+
+/// The entries that parsing the JSON `text` leaves out, as text: when two
+/// entries of an object have the same key, once its escapes are decoded, the
+/// last one is kept. Each left-out entry is its key and its value, decoded,
+/// including the ones inside values that are kept. Empty if there are none.
+fn dropped_entries(text: &str) -> String {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+    use serde_json::Value;
+    use std::cell::RefCell;
+
+    struct Walk<'a>(&'a RefCell<String>);
+
+    impl<'de> DeserializeSeed<'de> for Walk<'_> {
+        type Value = Value;
+        fn deserialize<D: serde::Deserializer<'de>>(
+            self,
+            deserializer: D,
+        ) -> Result<Value, D::Error> {
+            deserializer.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for Walk<'_> {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON value")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
+            let mut map = serde_json::Map::new();
+            while let Some(key) = access.next_key::<String>()? {
+                let value = access.next_value_seed(Walk(self.0))?;
+                if let Some(old) = map.insert(key.clone(), value) {
+                    let mut dropped = self.0.borrow_mut();
+                    dropped.push_str(&key);
+                    dropped.push_str(&old.to_string());
+                }
+            }
+            Ok(Value::Object(map))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = access.next_element_seed(Walk(self.0))? {
+                items.push(item);
+            }
+            Ok(Value::Array(items))
+        }
+        fn visit_str<E>(self, text: &str) -> Result<Value, E> {
+            Ok(Value::String(text.to_string()))
+        }
+        fn visit_bool<E>(self, flag: bool) -> Result<Value, E> {
+            Ok(Value::Bool(flag))
+        }
+        fn visit_i64<E>(self, number: i64) -> Result<Value, E> {
+            Ok(number.into())
+        }
+        fn visit_u64<E>(self, number: u64) -> Result<Value, E> {
+            Ok(number.into())
+        }
+        fn visit_f64<E>(self, number: f64) -> Result<Value, E> {
+            Ok(number.into())
+        }
+        fn visit_unit<E>(self) -> Result<Value, E> {
+            Ok(Value::Null)
+        }
+    }
+
+    let dropped = RefCell::new(String::new());
+    let mut parser = serde_json::Deserializer::from_str(text);
+    if Walk(&dropped).deserialize(&mut parser).is_err() {
+        return String::new();
+    }
+    dropped.into_inner()
 }
 
 /// Replaces secrets with placeholders on the way to a provider, and the

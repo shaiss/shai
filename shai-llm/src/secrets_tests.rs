@@ -2473,6 +2473,144 @@ fn a_placeholder_taken_out_by_a_later_replacement_and_rewritten_by_a_dropped_ent
     }
 }
 
+/// Send `arguments` as the tool call of a request, with `DemoValue42` and
+/// `FirstValue42` known, after `earlier` as a tool result when it is given.
+fn send_duplicate_keys(
+    arguments: &str,
+    earlier: Option<&str>,
+) -> (SecretScrubber, String, Placeholders) {
+    let scrubber = scrubber_with(&[]);
+    for secret in ["EarlierValue42", "DemoValue42", "FirstValue42"] {
+        scrubber.remember(secret);
+    }
+    let mut messages = Vec::new();
+    if let Some(text) = earlier {
+        messages.push(tool_result(text));
+    }
+    messages.push(assistant_call(arguments));
+    let mut sent = request(messages);
+    let given = scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    (scrubber, body, given)
+}
+
+/// Echoing `name` in a tool call is not put back.
+fn assert_not_restored(scrubber: &SecretScrubber, given: &Placeholders, name: &str) {
+    assert!(!given.contains(name), "{name} is allowed: {given:?}");
+    let written = format!(r#"{{"command":"echo {name}"}}"#);
+    let restored = scrubber.restore_arguments(&written, given);
+    assert_eq!(restored, written, "{name} was put back");
+}
+
+#[test]
+fn a_quote_of_a_placeholder_in_the_kept_entry_does_not_allow_the_dropped_one_back() {
+    // E19 and its variants. Two entries have the same key; the first one
+    // holds DemoValue42, whose placeholder is `__SHAI_SECRET_1__`, and is not
+    // sent. The entry that is sent only quotes that name, written with JSON
+    // escapes (whole, in part, in a digit or in the key). The `z` entry is
+    // found only after decoding, so the arguments are rewritten.
+    let cases = [
+        // E19: the quote is written with escapes in the value.
+        r#"{"k":"DemoValue42","k":"\u005f\u005fSHAI_SECRET_1__","z":"\u0046irstValue42"}"#,
+        // A part of the quote is written with escapes.
+        r#"{"k":"DemoValue42","k":"\u005f_SHAI_SECRET_1__","z":"\u0046irstValue42"}"#,
+        r#"{"k":"DemoValue42","k":"__SHAI_SECRET_\u0031__","z":"\u0046irstValue42"}"#,
+        // The quote is the key of the entry that is sent.
+        r#"{"DemoValue42":"v","\u005f\u005fSHAI_SECRET_1__":"w","z":"\u0046irstValue42"}"#,
+    ];
+    for arguments in cases {
+        let (scrubber, body, given) = send_duplicate_keys(arguments, None);
+        let kept = if arguments.starts_with(r#"{"k""#) {
+            r#"{"k":"__SHAI_SECRET_1__","z":"__SHAI_SECRET_2__"}"#
+        } else {
+            r#"{"__SHAI_SECRET_1__":"w","z":"__SHAI_SECRET_2__"}"#
+        };
+        assert_sent(
+            &body,
+            &given,
+            &[1, 2],
+            &[2],
+            &["DemoValue42", "FirstValue42"],
+            kept,
+        );
+        assert_not_restored(&scrubber, &given, "__SHAI_SECRET_1__");
+        let restored =
+            scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_2__"}"#, &given);
+        assert_eq!(
+            restored, r#"{"command":"echo FirstValue42"}"#,
+            "{arguments}"
+        );
+    }
+}
+
+#[test]
+fn a_plain_quote_of_a_placeholder_in_the_kept_entry_does_not_allow_the_dropped_one_back() {
+    // E20: the same as the first case above, with the quote written plainly.
+    let arguments = r#"{"k":"DemoValue42","k":"__SHAI_SECRET_1__","z":"\u0046irstValue42"}"#;
+    let (scrubber, body, given) = send_duplicate_keys(arguments, None);
+    assert_sent(
+        &body,
+        &given,
+        &[1, 2],
+        &[2],
+        &["DemoValue42", "FirstValue42"],
+        r#"{"k":"__SHAI_SECRET_1__","z":"__SHAI_SECRET_2__"}"#,
+    );
+    assert_not_restored(&scrubber, &given, "__SHAI_SECRET_1__");
+}
+
+#[test]
+fn both_entries_with_the_same_key_are_sent_when_nothing_is_rewritten_and_both_placeholders_stay_allowed(
+) {
+    // Nothing in the arguments needs decoding, so the text is sent as it is,
+    // with both entries: the placeholder in the first one is sent, and is
+    // allowed back.
+    let arguments = r#"{"k":"DemoValue42","k":"__SHAI_SECRET_1__"}"#;
+    let (scrubber, body, given) = send_duplicate_keys(arguments, None);
+    assert_sent(
+        &body,
+        &given,
+        &[1],
+        &[1],
+        &["DemoValue42"],
+        r#"{"k":"__SHAI_SECRET_1__","k":"__SHAI_SECRET_1__"}"#,
+    );
+    let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_1__"}"#, &given);
+    assert_eq!(restored, r#"{"command":"echo DemoValue42"}"#);
+    // The same with an earlier message that holds the placeholder.
+    let (scrubber, body, given) = send_duplicate_keys(arguments, Some("EarlierValue42"));
+    assert_sent(
+        &body,
+        &given,
+        &[1, 2],
+        &[1, 2],
+        &["DemoValue42", "EarlierValue42"],
+        r#"{"k":"__SHAI_SECRET_2__","k":"__SHAI_SECRET_1__"}"#,
+    );
+    let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_1__"}"#, &given);
+    assert_eq!(restored, r#"{"command":"echo EarlierValue42"}"#);
+}
+
+#[test]
+fn a_placeholder_of_an_earlier_message_stays_allowed_when_a_dropped_entry_holds_it_twice() {
+    // The entry that is dropped holds EarlierValue42 (placeholder 1, also
+    // written by the earlier message) and a quote of that name, so it is
+    // written down twice there. Taking those back must not take the earlier
+    // message's own occurrence with them.
+    let arguments = r#"{"k":"EarlierValue42 __SHAI_SECRET_1__","k":"y","z":"\u0046irstValue42"}"#;
+    let (scrubber, body, given) = send_duplicate_keys(arguments, Some("EarlierValue42"));
+    assert_sent(
+        &body,
+        &given,
+        &[1, 2],
+        &[1, 2],
+        &["EarlierValue42", "FirstValue42"],
+        r#"{"k":"y","z":"__SHAI_SECRET_2__"}"#,
+    );
+    let restored = scrubber.restore_arguments(r#"{"command":"echo __SHAI_SECRET_1__"}"#, &given);
+    assert_eq!(restored, r#"{"command":"echo EarlierValue42"}"#);
+}
+
 #[test]
 fn a_placeholder_from_an_earlier_message_stays_allowed_when_later_arguments_do_not_hold_it() {
     let scrubber = scrubber_with(&[]);
