@@ -291,10 +291,18 @@ fn one_line(text: &str, max: usize) -> String {
 /// answer, trimmed of spaces, quotes, backticks and a final period, must be
 /// one of `candidates`.
 pub(crate) fn parse_router_answer(answer: &str, candidates: &[String]) -> Option<String> {
-    let cleaned = answer
-        .trim()
-        .trim_end_matches('.')
-        .trim_matches(|c: char| c == '"' || c == '\'' || c == '`' || c.is_whitespace());
+    // Spaces, quotes, backticks and final periods, in any order around the
+    // name: `"fast."` and `"fast".` both name `fast`.
+    let mut cleaned = answer;
+    loop {
+        let next = cleaned
+            .trim_matches(|c: char| c == '"' || c == '\'' || c == '`' || c.is_whitespace())
+            .trim_end_matches('.');
+        if next == cleaned {
+            break;
+        }
+        cleaned = next;
+    }
     candidates.iter().find(|c| c.as_str() == cleaned).cloned()
 }
 
