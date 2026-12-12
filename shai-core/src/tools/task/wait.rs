@@ -179,19 +179,20 @@ impl Tool for TaskWaitTool {
         }
         let timeout = wait_timeout(params.timeout_secs);
         let cancel = cancel_token.unwrap_or_default();
-        let (end, epoch) = subagents
-            .wait_in_epoch(&params.ids, params.mode == WaitMode::Any, timeout, &cancel)
-            .await;
-        let (items, timed_out) = match end {
-            WaitEnd::Done(items) => (items, false),
-            WaitEnd::TimedOut(items) => (items, true),
-            WaitEnd::Cancelled => {
-                return ToolResult::error(format!("{TASK_WAIT_TOOL_NAME} was cancelled"))
-            }
-        };
-        render_wait(items, timed_out, timeout.as_secs(), limit, |info, ended| {
-            subagents.restore(info, ended, epoch)
-        })
+        // Rendered while the registry is locked: a report put back for lack
+        // of room is never missing for another wait.
+        subagents
+            .wait_with(
+                &params.ids,
+                params.mode == WaitMode::Any,
+                timeout,
+                &cancel,
+                |items, timed_out, put_back| {
+                    render_wait(items, timed_out, timeout.as_secs(), limit, put_back)
+                },
+            )
+            .await
+            .unwrap_or_else(|| ToolResult::error(format!("{TASK_WAIT_TOOL_NAME} was cancelled")))
     }
 }
 
@@ -286,17 +287,20 @@ pub(super) fn render_wait(
     // line; that much is kept for the reports not yet placed.
     let least = |section: &String, held: &String| section.len().min(held.len());
     let mut rest: usize = reports.iter().map(|(_, s, h, _, _)| least(s, h)).sum();
+    // Reports to show, by section, until the layout is checked below.
+    let mut shown_reports = Vec::new();
     for (index, mut section, held, info, ended) in reports {
         rest -= least(&section, &held);
-        // A report no longer than its held-back line always goes in: holding
-        // it back would only take more room.
+        // A report no longer than its held-back line goes in when it is
+        // its turn: holding it back would only take more room. Whether it
+        // really fits is checked once everything is placed.
         if limit == usize::MAX
             || section.len() <= held.len()
             || used + section.len() + rest <= limit
         {
             used += section.len();
-            finished.push(info.id.clone());
             sections[index] = Some(section);
+            shown_reports.push((index, held, info, ended));
         } else if single {
             cut(&mut section, limit.saturating_sub(head.len()));
             used += section.len();
@@ -304,11 +308,37 @@ pub(super) fn render_wait(
             sections[index] = Some(section);
         } else {
             used += held.len();
-            held_back.push(info.id.clone());
+            held_back.push((index, info.id.clone()));
             sections[index] = Some(held);
             restore(info, ended);
         }
     }
+    // A report shown must be shown whole: one that would end past the
+    // limit (and be cut with the rest of the text) is held back instead,
+    // and the layout checked again, since its line can be longer.
+    if limit != usize::MAX && !single {
+        loop {
+            let ends = section_ends(head.len(), &sections);
+            let Some(pos) = shown_reports
+                .iter()
+                .position(|(index, _, _, _)| ends[*index] > limit)
+            else {
+                break;
+            };
+            let (index, held, info, ended) = shown_reports.remove(pos);
+            held_back.push((index, info.id.clone()));
+            sections[index] = Some(held);
+            restore(info, ended);
+        }
+    }
+    let mut shown_ids: Vec<(usize, String)> = shown_reports
+        .into_iter()
+        .map(|(index, _, info, _)| (index, info.id))
+        .collect();
+    shown_ids.sort();
+    finished.extend(shown_ids.into_iter().map(|(_, id)| id));
+    held_back.sort();
+    let held_back: Vec<String> = held_back.into_iter().map(|(_, id)| id).collect();
     let mut text = head;
     text.push_str(
         &sections
@@ -331,6 +361,25 @@ pub(super) fn render_wait(
     } else {
         ToolResult::success_with_metadata(text, metadata)
     }
+}
+
+/// Where each section ends in the joined text (`head`, then the sections
+/// separated by a blank line); 0 for an empty one.
+fn section_ends(head: usize, sections: &[Option<String>]) -> Vec<usize> {
+    let mut ends = vec![0; sections.len()];
+    let mut at = head;
+    let mut first = true;
+    for (index, section) in sections.iter().enumerate() {
+        if let Some(section) = section {
+            if !first {
+                at += 2;
+            }
+            first = false;
+            at += section.len();
+            ends[index] = at;
+        }
+    }
+    ends
 }
 
 /// The `task_cancel` tool.

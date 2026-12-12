@@ -3307,13 +3307,26 @@ async fn the_end_of_the_turn_cancels_background_subagents() {
 async fn a_whole_parent_turn_leaves_nothing_running() {
     let held = Arc::new(AtomicBool::new(false));
     let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
-    let script = Script::new(vec![
-        call(
+    // The parent's last answer waits until the subagent has asked its
+    // model, so the end of the turn finds it running.
+    let go = Arc::new(tokio::sync::Notify::new());
+    let script = Script::with_replies(vec![
+        Reply::from(call(
             "task",
             serde_json::json!({"agent": "slow", "task": "t", "background": true}),
+        )),
+        Reply::After(
+            go.clone(),
+            Box::new(text("I started it and stopped there.")),
         ),
-        text("I started it and stopped there."),
     ]);
+    {
+        let (child, go) = (child.clone(), go.clone());
+        tokio::spawn(async move {
+            wait_for(|| !child.served().is_empty()).await;
+            go.notify_one();
+        });
+    }
     let parent = Parent::new(
         &script,
         vec![def("slow", "model: slow\n", "s")],
@@ -3810,11 +3823,23 @@ async fn a_cancel_is_a_cancel_at_a_small_limit() {
         !notices.iter().any(|n| n.contains("collect it")),
         "{notices:?}"
     );
+    // Nor is there anything to collect.
+    let waited = parent.wait(serde_json::json!({"ids": ["bg-1"]})).await;
+    assert_eq!(
+        waited.metadata().unwrap()["unknown"],
+        serde_json::json!(["bg-1"]),
+        "{waited:?}"
+    );
+    assert_eq!(
+        waited.metadata().unwrap()["finished"],
+        serde_json::json!([]),
+        "{waited:?}"
+    );
 }
 
 #[tokio::test]
 async fn a_background_launch_always_returns_its_id_or_does_not_start() {
-    let child = Script::new(vec![text("done")]);
+    let child = Script::new(vec![text("done"), text("done"), text("done"), text("done")]);
     let mut parent = Parent::new(
         &Script::new(vec![]),
         vec![def("w", "model: child\n", "w")],
@@ -3822,8 +3847,9 @@ async fn a_background_launch_always_returns_its_id_or_does_not_start() {
         WITH_WAIT,
         ClaimManager::new(),
     );
-    for limit in [24, 30, 48, 60] {
+    for limit in [72, 80, 100, 130] {
         parent.agent.tool_ctx.compaction_config.max_output_chars = limit;
+        let served = child.served().len();
         let result = parent
             .spawn(serde_json::json!({"agent": "w", "task": "t", "background": true}))
             .await;
@@ -3834,24 +3860,42 @@ async fn a_background_launch_always_returns_its_id_or_does_not_start() {
             out.starts_with(&id),
             "{limit}: the id must reach the model: {out:?}"
         );
+        // It really started: the subagent asked its model.
+        wait_for(|| child.served().len() == served + 1).await;
+        // And its report is kept and collected under that id.
+        let waited = parent.wait(serde_json::json!({"ids": [id.clone()]})).await;
+        let shown = output(&waited);
+        assert!(shown.len() <= limit, "{limit}: {shown}");
+        assert!(
+            shown.starts_with(&format!("[task {id} · finished]")),
+            "{limit}: {shown}"
+        );
+        assert_eq!(
+            waited.metadata().unwrap()["finished"],
+            serde_json::json!([id]),
+            "{limit}"
+        );
         wait_for(|| parent.task_tool().subagents().running() == 0).await;
         parent.task_tool().subagents().cancel_all();
     }
-    // Too small for any id: refused, nothing started.
-    parent.agent.tool_ctx.compaction_config.max_output_chars = 23;
-    let served = child.served().len();
-    let result = parent
-        .spawn(serde_json::json!({"agent": "w", "task": "t", "background": true}))
-        .await;
-    assert!(
-        result.metadata().and_then(|m| m.get("task_id")).is_none(),
-        "{result:?}"
-    );
-    assert!(!result.to_string().contains("bg-"), "{result}");
-    assert!(parent.task_tool().subagents().pending().is_empty());
-    assert_eq!(parent.task_tool().subagents().running(), 0);
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(child.served().len(), served);
+    // Too small for an id and room for the report: refused, nothing
+    // started.
+    for limit in [23, 30, 71] {
+        parent.agent.tool_ctx.compaction_config.max_output_chars = limit;
+        let served = child.served().len();
+        let result = parent
+            .spawn(serde_json::json!({"agent": "w", "task": "t", "background": true}))
+            .await;
+        assert!(
+            result.metadata().and_then(|m| m.get("task_id")).is_none(),
+            "{limit}: {result:?}"
+        );
+        assert!(!result.to_string().contains("bg-"), "{limit}: {result}");
+        assert!(parent.task_tool().subagents().pending().is_empty());
+        assert_eq!(parent.task_tool().subagents().running(), 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(child.served().len(), served, "{limit}");
+    }
 }
 
 #[test]
@@ -3968,4 +4012,117 @@ async fn stopping_the_task_closes_the_turn_before_sweeping_it() {
         .await;
     assert!(error(&late).ends_with("was cancelled"), "{late:?}");
     assert!(parent.task_tool().subagents().pending().is_empty());
+}
+
+// ---- review round 5 ----
+
+#[test]
+fn short_reports_that_do_not_fit_are_held_back_not_cut() {
+    use super::background::{TaskInfo, Waited};
+    let info = |n: u32| TaskInfo {
+        id: format!("bg-{n}"),
+        agent: "a".into(),
+        model: "m".into(),
+    };
+    // Five short reports, each shorter than its "not shown" line, and
+    // together far over the limit: the ones shown are shown whole, the
+    // others are put back, and none is lost.
+    let items: Vec<Waited> = (1..=5)
+        .map(|n| Waited::Finished(info(n), ToolResult::success(format!("r{n}")).into()))
+        .collect();
+    let mut restored = Vec::new();
+    let result = super::wait::render_wait(items, false, 600, 60, |info, _| restored.push(info.id));
+    let out = output(&result);
+    assert!(out.len() <= 60, "{} bytes: {out}", out.len());
+    let meta = result.metadata().unwrap();
+    let finished: Vec<String> = serde_json::from_value(meta["finished"].clone()).unwrap();
+    let held: Vec<String> = serde_json::from_value(meta["held_back"].clone()).unwrap();
+    assert!(!finished.is_empty(), "{out}");
+    for id in &finished {
+        let n = id.trim_start_matches("bg-");
+        assert!(
+            out.contains(&format!("[task {id} · finished]\nr{n}")),
+            "{id} is listed as shown but is not whole in: {out}"
+        );
+    }
+    assert_eq!(held, restored, "{out}");
+    let mut all = [finished, held].concat();
+    all.sort();
+    assert_eq!(all, (1..=5).map(|n| format!("bg-{n}")).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn a_background_task_stopped_before_it_runs_asks_nothing() {
+    let child = Script::new(vec![text("done")]);
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("w", "model: child\n", "w")],
+        models_on(&[("child", &child)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    let turn = CancellationToken::new();
+    let params: TaskParams =
+        serde_json::from_value(serde_json::json!({"agent": "w", "task": "t", "background": true}))
+            .unwrap();
+    let result = parent.task_tool().execute(params, Some(turn.clone())).await;
+    assert_eq!(task_id(&result), "bg-1");
+    // The turn stops before the task's worker has run.
+    turn.cancel();
+    wait_for(|| parent.task_tool().subagents().running() == 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(child.served().is_empty(), "{:?}", child.served().len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_stopped_before_it_starts_builds_no_subagent() {
+    // On a runtime where the subagent could run at once on another
+    // thread: a call whose token is already cancelled never lets it ask
+    // its model.
+    for _ in 0..10 {
+        let child = Script::new(vec![text("done")]);
+        let parent = Parent::new(
+            &Script::new(vec![]),
+            vec![def("w", "model: child\n", "w")],
+            models_on(&[("child", &child)]),
+            WITH_WAIT,
+            ClaimManager::new(),
+        );
+        parent.agent.attach_task_tools();
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let params: TaskParams =
+            serde_json::from_value(serde_json::json!({"agent": "w", "task": "t"})).unwrap();
+        let result = parent.task_tool().execute(params, Some(stopped)).await;
+        assert!(result.to_string().contains("was cancelled"), "{result}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(child.served().is_empty(), "the subagent asked its model");
+    }
+}
+
+#[test]
+fn an_agent_gets_one_task_tool_and_one_of_each_companion() {
+    let script = Script::new(vec![]);
+    let agent = AgentBuilder::with_brain(Box::new(CoderBrain::new(
+        script.client("parent"),
+        "parent-model".to_string(),
+    )))
+    .tools(vec![
+        builtin("task"),
+        builtin("task_wait"),
+        builtin("read"),
+        builtin("task"),
+        builtin("task_cancel"),
+        builtin("task_wait"),
+        builtin("task_cancel"),
+    ])
+    .build();
+    let names: Vec<String> = agent
+        .tool_ctx
+        .available_tools
+        .iter()
+        .map(|t| t.name())
+        .collect();
+    assert_eq!(names, vec!["task", "task_wait", "read", "task_cancel"]);
 }
