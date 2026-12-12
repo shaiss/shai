@@ -469,9 +469,15 @@ pub(crate) enum Outcome {
     },
 }
 
-/// The smallest tool-output limit a background launch accepts: room for
-/// any task id (`bg-` and up to 20 digits) at the start of the result.
+/// Room for any task id (`bg-` and up to 20 digits) at the start of a
+/// launch result.
 const MIN_LAUNCH_ROOM: usize = 24;
+
+/// The smallest tool-output limit a background launch accepts: the launch
+/// result must carry the task id, and the report, fitted to the limit less
+/// the line `task_wait` puts in front of it, must keep some room of its own
+/// (at least as much as an id).
+const MIN_BACKGROUND_LIMIT: usize = super::wait::WAIT_LINE_RESERVE + MIN_LAUNCH_ROOM;
 
 /// The fewest bytes of report worth keeping when what goes around it has
 /// to be dropped to make room.
@@ -713,13 +719,14 @@ impl TaskTool {
 
         if params.background {
             // The launch result must carry the task id, or the task could
-            // never be collected: refuse it rather than start it unnamed.
+            // never be collected, and its report needs room to be kept:
+            // refuse it rather than start it.
             let limit = output_limit_bytes(&link.compaction_config);
-            if limit < MIN_LAUNCH_ROOM {
+            if limit < MIN_BACKGROUND_LIMIT {
                 return (
                     note,
                     Outcome::Error(format!(
-                        "the tool-output limit ({limit} bytes) is too small to return a background task id; run '{}' without background",
+                        "the tool-output limit ({limit} bytes) is too small for a background task (it needs at least {MIN_BACKGROUND_LIMIT} bytes); run '{}' without background",
                         def.name
                     )),
                     None,
@@ -1163,6 +1170,11 @@ async fn run_subagent(
     background: bool,
 ) -> Outcome {
     let label = chosen.label();
+    // Stopped before it could start (a background task whose turn ended
+    // before its worker ran): no subagent is built, nothing is asked.
+    if cancel.is_cancelled() {
+        return Outcome::Error(format!("subagent '{}' was cancelled", def.name));
+    }
 
     // Permissions: the parent's at the time of the call (`claims`), never
     // more. Without an event channel nobody can be asked; in the background

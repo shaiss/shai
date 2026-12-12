@@ -308,6 +308,32 @@ impl AgentBuilder {
             self.working_dir,
             todo_storage,
         );
+        // One `task` tool per agent, and one of each companion: they are
+        // bound to the first `task` tool's background tasks, so a second
+        // one would start tasks its `task_wait` cannot find.
+        let mut seen = [false; 3];
+        agent.tool_ctx.available_tools.retain(|t| {
+            let any = t.as_any();
+            let kind = if any.downcast_ref::<crate::tools::TaskTool>().is_some() {
+                0
+            } else if any.downcast_ref::<crate::tools::TaskWaitTool>().is_some() {
+                1
+            } else if any.downcast_ref::<crate::tools::TaskCancelTool>().is_some() {
+                2
+            } else {
+                return true;
+            };
+            if std::mem::replace(&mut seen[kind], true) {
+                tracing::warn!(
+                    target: "agent::subagent",
+                    tool = %t.name(),
+                    "an agent has one {} tool; the second one is ignored",
+                    t.name()
+                );
+                return false;
+            }
+            true
+        });
         // A TaskTool holds a link to the agent that runs it, and its
         // companions are bound to that agent's background tasks; sharing one
         // would let a later agent rebind it under the first one, or act on
@@ -457,6 +483,10 @@ impl AgentBuilder {
             // Add only specified tools
             config.tools.builtin.iter().map(|s| s.as_str()).collect()
         };
+        // A name listed twice gives one tool (two `task` tools would split
+        // the background tasks between them).
+        let mut listed = std::collections::HashSet::new();
+        builtin_tools_to_add.retain(|name| listed.insert(*name));
         let mut excluded: Vec<&str> = config
             .tools
             .builtin_excluded
@@ -805,6 +835,12 @@ mod tests {
         for gone in crate::tools::task::TASK_TOOL_FAMILY {
             assert!(!names.contains(&gone.to_string()), "{gone} in {names:?}");
         }
+
+        // A name listed twice gives one tool.
+        let (names, _) = tool_names_for(serde_json::json!({
+            "builtin": ["task", "read", "task", "read"]
+        }));
+        assert_eq!(names, vec!["task", "read", "task_wait", "task_cancel"]);
 
         let (names, tools) = tool_names_for(serde_json::json!({"builtin": ["*"]}));
         assert!(names.contains(&"task_wait".to_string()));
