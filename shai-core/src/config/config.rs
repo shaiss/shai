@@ -1814,6 +1814,9 @@ mod tests {
         assert!(scrubber.is_enabled(), "scrubbing is off");
         let scrubbed = scrubber.scrub_text(&format!("key {second_token}"));
         assert!(!scrubbed.contains(&second_token), "{scrubbed}");
+        // The provider that is not selected is not remembered.
+        let first = format!("key {first_token}");
+        assert_eq!(scrubber.scrub_text(&first), first);
     }
 
     #[test]
