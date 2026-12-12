@@ -1464,48 +1464,62 @@ fn many_private_key_markers_on_one_line_are_scanned_in_bounded_time() {
 
 #[test]
 fn a_key_given_to_a_client_constructor_is_kept_out_of_requests() {
-    // A key with no recognizable shape, held by no variable.
-    let key = format!("plain{}", "Key7Value".repeat(2));
+    // Each constructor gets a key of its own with no recognizable shape,
+    // held by no variable and given to nothing else: a constructor that
+    // forgets its key is then not covered by the one of another.
     let password = format!("pw{}", "Secret9".repeat(2));
-    let clients = [
-        LlmClient::openai(key.clone()),
-        LlmClient::compatible(
-            key.clone(),
-            format!("http://user:{password}@127.0.0.1:9/v1"),
-        ),
-        LlmClient::openrouter(key.clone()),
-        LlmClient::orcarouter(key.clone()),
-        LlmClient::ovhcloud(key.clone(), None),
-        LlmClient::anthropic(key.clone()),
-        LlmClient::mistral(key.clone()),
-        LlmClient::ollama_with_key("http://127.0.0.1:9".to_string(), Some(key.clone())),
+    let address = format!("http://user:{password}@127.0.0.1:9/v1");
+    type Make = fn(String, &str) -> LlmClient;
+    let constructors: [(&str, Make); 8] = [
+        ("openai", |key, _| LlmClient::openai(key)),
+        ("compatible", |key, address| {
+            LlmClient::compatible(key, address.to_string())
+        }),
+        ("openrouter", |key, _| LlmClient::openrouter(key)),
+        ("orcarouter", |key, _| LlmClient::orcarouter(key)),
+        ("ovhcloud", |key, _| LlmClient::ovhcloud(key, None)),
+        ("anthropic", |key, _| LlmClient::anthropic(key)),
+        ("mistral", |key, _| LlmClient::mistral(key)),
+        ("ollama_with_key", |key, _| {
+            LlmClient::ollama_with_key("http://127.0.0.1:9".to_string(), Some(key))
+        }),
     ];
-    for client in &clients {
-        let scrubber = client.secret_scrubber();
-        // Explicitly on: the test must not depend on the process switch.
-        scrubber.set_enabled(true);
-        if !scrubber.is_enabled() {
+    let mut clients = Vec::new();
+    for (index, (name, make)) in constructors.iter().enumerate() {
+        let key = format!("plain{index}{}", "Key7Value".repeat(2));
+        // Not known to anything yet, so that only the constructor can make
+        // it known.
+        let before = SecretScrubber::with_environment(vec![]);
+        before.set_enabled(true);
+        if !before.is_enabled() {
             // `SHAI_SECRET_SCRUB` is set in this shell: nothing to check.
             return;
         }
+        assert_eq!(before.scrub_text(&key), key, "{name}: known before");
+        clients.push((*name, key.clone(), make(key, &address)));
+    }
+    for (name, key, client) in clients {
+        let scrubber = client.secret_scrubber();
+        // Explicitly on: the test must not depend on the process switch.
+        scrubber.set_enabled(true);
         let mut sent = request(vec![user(&format!("the key is {key}"))]);
         scrubber.scrub_request(&mut sent);
-        assert!(!body_of(&sent).contains(&key), "{}", body_of(&sent));
+        assert!(!body_of(&sent).contains(&key), "{name}: {}", body_of(&sent));
+        // The same when the scrubber is replaced: the constructor's key is
+        // handed on to the new one.
+        let replaced =
+            client.with_secret_scrubber(Arc::new(SecretScrubber::with_environment(vec![])));
+        let scrubbed = replaced.secret_scrubber().scrub_text(&key);
+        assert!(!scrubbed.contains(&key), "{name}: replaced: {scrubbed}");
     }
     // The password of a base URL is a secret, and so is the address that
     // holds it, which is hidden whole.
-    let compatible = &clients[1];
+    let compatible = LlmClient::compatible("unused-key".to_string(), address.clone());
     let scrubbed = compatible
         .secret_scrubber()
-        .scrub_text(&format!("use http://user:{password}@127.0.0.1:9/v1"));
+        .scrub_text(&format!("use {address}"));
     assert!(!scrubbed.contains(&password), "{scrubbed}");
     assert!(!scrubbed.contains("127.0.0.1:9"), "{scrubbed}");
-
-    // Replacing the scrubber keeps the constructor's key secret.
-    let replaced = LlmClient::openai(key.clone())
-        .with_secret_scrubber(Arc::new(SecretScrubber::with_environment(vec![])));
-    let scrubbed = replaced.secret_scrubber().scrub_text(&key);
-    assert!(!scrubbed.contains(&key), "{scrubbed}");
 }
 
 #[test]
