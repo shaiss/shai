@@ -1038,6 +1038,33 @@ impl State {
         }
     }
 
+    /// True if scrubbing `text`, decoded JSON, would change it. Nothing is
+    /// written down: `text` is not sent.
+    fn holds_secret(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let saved = (
+            self.by_secret.clone(),
+            self.by_placeholder.clone(),
+            self.emitted.clone(),
+            self.written.clone(),
+            std::mem::take(&mut self.spots),
+            self.in_json,
+        );
+        self.in_json = true;
+        let found = self.scrub(text) != text;
+        (
+            self.by_secret,
+            self.by_placeholder,
+            self.emitted,
+            self.written,
+            self.spots,
+            self.in_json,
+        ) = saved;
+        found
+    }
+
     /// Start a request: nothing has been put into it yet.
     fn begin_request(&mut self) {
         self.emitted.clear();
@@ -1389,9 +1416,12 @@ impl State {
             // not in them, and the placeholders the first pass wrote for it
             // are gone: a quote of one of them, however it is written, does
             // not bring it back. When the text is sent as it is, both
-            // entries are in it and nothing is taken back.
+            // entries are in it and nothing is taken back. The left-out
+            // entries are scrubbed too, and the parsed value is sent when
+            // that changes them.
             let dropped = dropped_entries(&raw);
-            return if self.scrub_value(&mut value) {
+            let changed = self.scrub_value(&mut value);
+            return if changed || self.holds_secret(&dropped) {
                 self.take_back(&dropped);
                 serde_json::to_string(&value).unwrap_or(raw)
             } else {

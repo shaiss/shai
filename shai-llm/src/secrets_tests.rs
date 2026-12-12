@@ -2633,6 +2633,32 @@ fn a_dropped_entry_is_taken_back_when_the_kept_one_differs_from_it() {
 }
 
 #[test]
+fn dropped_duplicate_entries_are_scrubbed_too() {
+    // Entries left out by duplicate keys are scrubbed too, and the
+    // rewritten arguments are sent when that changes them.
+    let cases = [
+        r#"{"k":"\u0044emoValue42","k":"x","z":"FirstValue42"}"#,
+        r#"{"k":"\u0044\u0065\u006d\u006fValue42","k":"x"}"#,
+        r#"{"k":"Demo\u0056alue42","k":"x"}"#,
+        r#"{"k":{"inner":"\u0044emoValue42"},"k":"x"}"#,
+        r#"{"k":["\u0044emoValue42"],"k":"x"}"#,
+        r#"{"o":{"k":"\u0044emoValue42","k":"x"}}"#,
+        r#"{"k":"\u0044emoValue42","k":"y","k":"x"}"#,
+    ];
+    for arguments in cases {
+        let (scrubber, body, given) = send_duplicate_keys(arguments, None);
+        assert!(!body.contains("emoValue42"), "{arguments}: {body}");
+        assert!(!body.contains("FirstValue42"), "{arguments}: {body}");
+        // No placeholder that is allowed back stands for it.
+        for placeholder in &given.0 {
+            let written = format!(r#"{{"command":"echo {placeholder}"}}"#);
+            let restored = scrubber.restore_arguments(&written, &given);
+            assert!(!restored.contains("DemoValue42"), "{arguments}: {restored}");
+        }
+    }
+}
+
+#[test]
 fn a_placeholder_of_an_earlier_message_stays_allowed_when_a_dropped_entry_holds_it_twice() {
     // The entry that is dropped holds EarlierValue42 (placeholder 1, also
     // written by the earlier message) and a quote of that name, so it is
