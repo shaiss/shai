@@ -706,12 +706,15 @@ fn resolved_credential<'a>(resolved: &'a HashMap<String, String>, key: &str) -> 
 fn remember_agent_secrets(provider: &str, settings: &[(String, String)]) {
     let credentials = provider_credential_names(provider);
     for (name, value) in settings {
-        let named = credentials.contains(&name.as_str());
-        let is_key = named && !name.ends_with("_BASE_URL");
-        let is_address = ((named && name.ends_with("_BASE_URL")) || name == "MCP_SERVER_URL")
+        // Names are compared as the rule for the environment reads them,
+        // whatever their case.
+        let upper = name.to_ascii_uppercase();
+        let named = credentials.contains(&upper.as_str());
+        let is_key = named && !upper.ends_with("_BASE_URL");
+        let is_address = ((named && upper.ends_with("_BASE_URL")) || upper == "MCP_SERVER_URL")
             && shai_llm::secrets::address_is_hidden_whole(value);
         if shai_llm::secrets::env_value_is_secret(name, value)
-            || name == "MCP_ACCESS_TOKEN"
+            || upper == "MCP_ACCESS_TOKEN"
             || is_key
         {
             shai_llm::secrets::remember(value);
@@ -910,6 +913,23 @@ mod tests {
         );
         // On an IPv6 host.
         assert_hidden_whole(&format!("http://[::1]:11434/v1?api_key={token}"), &[&token]);
+    }
+
+    #[test]
+    fn a_named_agents_base_url_under_a_lower_case_name_is_hidden_whole() {
+        let _guard = ENV_TEST_LOCK.blocking_lock();
+        let token = format!("tok{}", "Lw5Kq2Hp".repeat(2));
+        let url = format!("https://models.example.test/v1?api_key={token}");
+        remember_agent_secrets(
+            "openai_compatible",
+            &[("openai_compatible_base_url".to_string(), url.clone())],
+        );
+        shai_llm::secrets::set_enabled(true);
+        let scrubber = shai_llm::secrets::SecretScrubber::new();
+        assert!(scrubber.is_enabled(), "scrubbing is off");
+        let scrubbed = scrubber.scrub_text(&format!("use {url} now"));
+        assert!(!scrubbed.contains("example.test"), "{scrubbed}");
+        assert!(!scrubbed.contains(&token), "{scrubbed}");
     }
 
     #[test]
