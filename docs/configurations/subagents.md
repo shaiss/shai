@@ -25,7 +25,7 @@ You review code changes. Report each problem with its file, line and a one-line 
 | Key | Required | Description |
 |-----|----------|-------------|
 | `name` | yes | Letters, digits, `-` and `_`, at most 64 characters. `main` and `sub` are reserved. |
-| `description` | yes | What the agent is for. The main agent reads it to decide when to delegate. Line breaks become spaces, control and invisible formatting characters are removed, and it is cut to 300 characters. |
+| `description` | yes | What the agent is for. The main agent reads it to decide when to delegate. Line breaks become spaces, control and invisible formatting characters are removed, and it is cut to 300 characters, the `…` that marks the cut included. |
 | `tools` | no | Built-in tools it may use, as a comma-separated list, `[a, b]`, or a YAML list. Omitted: every built-in tool except `task`, `task_wait` and `task_cancel`. `[]`: no tools. |
 | `model` | no | Model to run on: a [role](auth.md) name (`reviewer`, or `@reviewer`), or `<provider>/<model>`. Several values are tried in order. |
 | `thinking-level` | no | `off`, `minimal`, `low`, `medium`, `high` or `auto` (the default: nothing is sent). Sent as `reasoning_effort` on the subagent's requests. `reasoning` is accepted as another name for it. |
@@ -96,11 +96,11 @@ With `background: true`, `task` starts the subagent and returns at once with a t
 | `mode` | `all` (default): wait until every task given has finished. `any`: return as soon as one has. |
 | `timeout_secs` | Seconds to wait at most. Default 600, at most 3600. |
 
-It returns every task given: each finished one with the same report and header as a blocking call, each one still running as a line saying so, and each unknown id as a line saying so. A finished report is returned once; after that its id is unknown. Tasks still running when the wait returns (any-mode, or the timeout) keep running and can be waited for again. A wait that times out does not cancel anything.
+It returns every task given: each finished one with the same report and header as a blocking call, each one still running as a line saying so, and each unknown id as a line saying so. An id given twice is reported once. A finished report is returned once; after that its id is unknown. The whole `task_wait` result fits the tool-output limit: finished reports go in while they fit, and one that does not is left uncollected, with a line saying to collect it on its own; a wait for a single task always returns it (a background report is fitted to the limit less the room of its `[task bg-N · finished]` line). Tasks still running when the wait returns (any-mode, or the timeout) keep running and can be waited for again. A wait that times out does not cancel anything.
 
-`task_cancel` takes `ids` the same way and stops the tasks that are still running. A task that has already finished is left for `task_wait`.
+`task_cancel` takes `ids` the same way and stops the tasks that are still running. A task that has already finished is left for `task_wait`, also when it finishes while it is being cancelled. A `task_wait` waiting on a cancelled task returns at once, reporting it unknown. A cancelled `task_wait` collects nothing, not even reports that are ready.
 
-A background subagent's start and end are shown as one-line notices in the TUI and in headless output, for example `subagents: background task bg-1 started: scout on openai/gpt-4.1-mini` and `subagents: background task bg-1 (scout) finished; collect it with task_wait`.
+A background subagent's start and end are shown as one-line notices in the TUI and in headless output, for example `subagents: background task bg-1 started: scout on openai/gpt-4.1-mini` and `subagents: background task bg-1 (scout) finished; collect it with task_wait`; the start is always shown before the end. A cancelled task's notice says only that it was cancelled, since there is nothing left to collect.
 
 `task_wait` and `task_cancel` come with `task`. In headless mode, `--tools` with `task` keeps them and `--remove task` removes them; in an agent config, listing `task` in `tools.builtin` adds them. Without `task_wait`, `task` refuses `background: true`.
 
@@ -132,7 +132,7 @@ A subagent never has more permissions than the agent that started it:
 - Its tools are the ones its file asks for that the main agent also has, using the same tool instances (and so the same limits, such as the bash timeouts), except `read`, `edit` and `write`, which are its own (see below). MCP tools are not given to subagents.
 - It cannot change its own permissions.
 
-Changes to the main agent's permissions after a subagent started (for example "allow always", which turns auto-approve on) apply to later subagents, not to one that is already running.
+Changes to the main agent's permissions after the `task` call (for example "allow always", which turns auto-approve on) apply to later subagents, not to one that is already running, nor to a background one the call started that has not begun to run yet: the permissions are taken when `task` is called.
 
 ## Shared working copy
 
@@ -144,4 +144,4 @@ Each subagent has its own conversation, todo list, tool-call budget (`compaction
 
 Stopping the main agent's current task also stops every subagent it is waiting for.
 
-Background subagents belong to the turn that started them. When that turn ends (the main agent stops to wait for you, completes or fails) or is stopped, the background subagents still running are cancelled, with a notice such as `subagents: cancelled 2 background tasks still running (bg-1, bg-3): the turn ended`. Reports not collected with `task_wait` by then are dropped. When the session itself goes away, its background subagents are cancelled too. Cancelling a `task_wait` call stops only the wait, but stopping the turn it belongs to stops the tasks as above.
+Background subagents belong to the turn that started them. When that turn ends (the main agent stops to wait for you, completes or fails), is stopped, or a new turn starts (new input, including input sent while the main agent is still working, or a regenerate), the background subagents still running are cancelled, with a notice such as `subagents: cancelled 2 background tasks still running (bg-1, bg-3): the turn ended`. Reports not collected with `task_wait` by then are dropped. When the session itself goes away, its background subagents are cancelled too. Cancelling a `task_wait` call stops only the wait, but stopping the turn it belongs to stops the tasks as above, including one whose `task` call was still starting it when the turn was stopped (it is not started at all if the stop came first).
