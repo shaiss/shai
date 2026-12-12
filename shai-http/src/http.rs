@@ -52,6 +52,14 @@ impl ServerConfig {
         self
     }
 
+    /// Record that the auth config was missing at startup under `deny`
+    /// (only a default agent with its own key may then serve). Sessions use
+    /// that result instead of reading the auth file again.
+    pub fn with_missing_primary(mut self) -> Self {
+        self.session_manager.primary_missing = true;
+        self
+    }
+
     /// Set the default agent name used when requests omit an agent or pass `"default"`.
     pub fn with_default_agent(mut self, default_agent: Option<String>) -> Self {
         self.session_manager.default_agent = default_agent;

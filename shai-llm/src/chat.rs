@@ -11,12 +11,13 @@ use openai_dive::v1::{
     },
 };
 use reqwest::{Method, RequestBuilder};
-use reqwest_eventsource::{Event, EventSource, RequestBuilderExt};
+use reqwest_eventsource::{retry::Never, Event, EventSource, RequestBuilderExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
+use std::time::Duration;
 
 use crate::error::{retry_after_from_headers, RateLimitedError};
 
@@ -74,10 +75,12 @@ impl std::error::Error for ChatError {
 /// - `"error"` (sent by OpenRouter when the upstream provider fails mid-generation)
 ///   becomes an error built from the choice's `error`, else the top-level `error`
 ///   (a `null` value counts as absent).
-/// - In both cases the provider's numeric `code` picks the [`APIError`] variant:
-///   400/413/422 invalid request, 401 authentication, 402/403 permission and
-///   404 not found are not retried; anything else (429, 408, 5xx, string codes,
-///   no code) is an [`APIError::ServerError`] and stays retryable.
+/// - In both cases the provider's numeric `code` picks the [`APIError`] variant
+///   through [`classify_provider_status`]: 401 authentication, 402/403
+///   permission, 404 not found, and every other numeric 4xx except 408 and 429
+///   are not retried. 408, 429, 503, other 5xx, string codes, and a missing
+///   code are an [`APIError::ServerError`] and stay retryable. This path has
+///   no rate-limit variant, so 429 and 503 stay server errors here.
 /// - Any other unknown value is mapped to [`FinishReason::Other`] and logged.
 pub(crate) fn normalize_finish_reasons(json: &mut Value) -> Result<(), APIError> {
     let top_level_error = json.get("error").filter(|e| !e.is_null()).cloned();
@@ -123,17 +126,90 @@ pub(crate) fn normalize_finish_reasons(json: &mut Value) -> Result<(), APIError>
     Ok(())
 }
 
+/// Classification of a numeric provider `code`.
+///
+/// Shared by the non-stream mapping ([`provider_error`]) and the SSE open
+/// mapping ([`chat_error_from_provider_payload`]).
+enum ProviderStatusClass {
+    InvalidRequest,
+    Authentication,
+    Permission,
+    NotFound,
+    /// 408, 429, 503, and every other 5xx.
+    Retryable,
+}
+
+fn classify_provider_status(status: u64) -> ProviderStatusClass {
+    match status {
+        401 => ProviderStatusClass::Authentication,
+        402 | 403 => ProviderStatusClass::Permission,
+        404 => ProviderStatusClass::NotFound,
+        408 | 429 => ProviderStatusClass::Retryable,
+        400..=499 => ProviderStatusClass::InvalidRequest,
+        _ => ProviderStatusClass::Retryable,
+    }
+}
+
 /// Map a provider error object to an [`APIError`], using its numeric `code`
 /// (OpenRouter mirrors the HTTP status there) so deterministic client errors
 /// are not retried.
+///
+/// 429 and 503 stay [`APIError::ServerError`]. [`APIError`] has no rate-limit
+/// variant; that variant is still retryable in `LlmClient::chat`.
 fn provider_error(prefix: &str, error: &Value) -> APIError {
     let message = format!("{}: {}", prefix, describe_provider_error(error));
-    match error.get("code").and_then(Value::as_u64) {
-        Some(400 | 413 | 422) => APIError::InvalidRequestError(message),
-        Some(401) => APIError::AuthenticationError(message),
-        Some(402 | 403) => APIError::PermissionError(message),
-        Some(404) => APIError::NotFoundError(message),
-        _ => APIError::ServerError(message),
+    let Some(status) = error.get("code").and_then(Value::as_u64) else {
+        return APIError::ServerError(message);
+    };
+    match classify_provider_status(status) {
+        ProviderStatusClass::InvalidRequest => APIError::InvalidRequestError(message),
+        ProviderStatusClass::Authentication => APIError::AuthenticationError(message),
+        ProviderStatusClass::Permission => APIError::PermissionError(message),
+        ProviderStatusClass::NotFound => APIError::NotFoundError(message),
+        ProviderStatusClass::Retryable => APIError::ServerError(message),
+    }
+}
+
+/// True when the payload is a top-level `error` with no non-empty `choices`
+/// (OpenRouter may send this as the first SSE data event on HTTP 200).
+fn is_error_only_payload(json: &Value) -> bool {
+    let has_choices = json
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|c| !c.is_empty());
+    !has_choices && json.get("error").is_some_and(|e| !e.is_null())
+}
+
+/// Map a provider `error` object from an error-only SSE payload to [`ChatError`].
+///
+/// Uses [`classify_provider_status`]. Numeric 429 and 503 are
+/// [`ChatError::RateLimited`]. Numeric 408 and other 5xx stay a retryable
+/// [`APIError::ServerError`]. Every other numeric 4xx is a non-retryable
+/// client error so the outer loop does not repeat the POST. String codes and
+/// a missing code stay [`APIError::ServerError`].
+fn chat_error_from_provider_payload(error: &Value) -> ChatError {
+    let message = format!(
+        "provider returned an error: {}",
+        describe_provider_error(error)
+    );
+    let Some(status) = error.get("code").and_then(Value::as_u64) else {
+        return ChatError::Api(APIError::ServerError(message));
+    };
+    match classify_provider_status(status) {
+        ProviderStatusClass::InvalidRequest => {
+            ChatError::Api(APIError::InvalidRequestError(message))
+        }
+        ProviderStatusClass::Authentication => {
+            ChatError::Api(APIError::AuthenticationError(message))
+        }
+        ProviderStatusClass::Permission => ChatError::Api(APIError::PermissionError(message)),
+        ProviderStatusClass::NotFound => ChatError::Api(APIError::NotFoundError(message)),
+        ProviderStatusClass::Retryable => match status {
+            429 | 503 => {
+                ChatError::RateLimited(RateLimitedError::new(status as u16, None, message))
+            }
+            _ => ChatError::Api(APIError::ServerError(message)),
+        },
     }
 }
 
@@ -177,6 +253,14 @@ pub struct NoHooks;
 #[async_trait]
 impl JsonHooks for NoHooks {}
 
+fn timeout_from_secs_str(value: Option<&str>, default: Duration) -> Duration {
+    value
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(default)
+}
+
 /// Flexible chat client
 #[derive(Clone)]
 pub struct ChatClient {
@@ -201,16 +285,105 @@ impl std::fmt::Debug for ChatClient {
     }
 }
 
+/// One parsed SSE data event.
+struct SseStep {
+    item: Result<ChatCompletionChunkResponse, APIError>,
+    /// Finish-reason failures and error-only provider payloads end the stream.
+    /// JSON parse, hook, and chunk-deserialize failures do not.
+    terminal: bool,
+}
+
+/// A parsed SSE payload, before the caller decides whether an error-only
+/// provider body fails the open or is a terminal stream item.
+enum ClassifiedSse {
+    Step(SseStep),
+    ErrorOnly {
+        open_error: ChatError,
+        item: APIError,
+    },
+}
+
+/// Stream state after the HTTP open and the first data event, if any.
+struct OpenedSse {
+    event_source: EventSource,
+    first: Option<SseStep>,
+    /// Leading `[DONE]`, a terminal first event, or a transport failure
+    /// before any further events. The stream must not read past `first`.
+    finished: bool,
+}
+
 impl ChatClient {
+    /// Default time to wait for TCP/TLS connect (override: `SHAI_LLM_CONNECT_TIMEOUT_SECS`).
+    pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Default idle time allowed between successive body reads; each successful read
+    /// resets the timer (override: `SHAI_LLM_READ_TIMEOUT_SECS`).
+    pub(crate) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
+
     /// Create a new chat client
     pub fn new(api_key: String, base_url: String) -> Self {
         Self {
-            http_client: reqwest::Client::new(),
+            http_client: Self::build_http_client(),
             base_url,
             api_key,
             headers: None,
             organization: None,
             project: None,
+        }
+    }
+
+    pub(crate) fn build_http_client_with(
+        connect_timeout: Duration,
+        read_timeout: Duration,
+    ) -> reqwest::Client {
+        reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .read_timeout(read_timeout)
+            .build()
+            .expect("failed to build HTTP client")
+    }
+
+    fn build_http_client() -> reqwest::Client {
+        Self::build_http_client_with(
+            Self::connect_timeout_from_env(),
+            Self::read_timeout_from_env(),
+        )
+    }
+
+    fn connect_timeout_from_env() -> Duration {
+        Self::timeout_from_env(
+            "SHAI_LLM_CONNECT_TIMEOUT_SECS",
+            Self::DEFAULT_CONNECT_TIMEOUT,
+        )
+    }
+
+    fn read_timeout_from_env() -> Duration {
+        Self::timeout_from_env("SHAI_LLM_READ_TIMEOUT_SECS", Self::DEFAULT_READ_TIMEOUT)
+    }
+
+    fn timeout_from_env(var: &str, default: Duration) -> Duration {
+        timeout_from_secs_str(std::env::var(var).ok().as_deref(), default)
+    }
+
+    /// Map a transport-layer failure to a [`ChatError`] that the retry layer can classify.
+    pub(crate) fn chat_error_from_reqwest(error: reqwest::Error) -> ChatError {
+        if error.is_timeout() || error.is_connect() {
+            ChatError::Api(APIError::ServerError(format!("HTTP client error: {error}")))
+        } else {
+            ChatError::Api(APIError::ParseError(error.to_string()))
+        }
+    }
+
+    fn api_error_from_eventsource(error: reqwest_eventsource::Error) -> APIError {
+        match Self::chat_error_from_eventsource(error) {
+            ChatError::Api(api_error) => api_error,
+            ChatError::RateLimited(e) => APIError::StreamError(e.to_string()),
+        }
+    }
+
+    fn chat_error_from_eventsource(error: reqwest_eventsource::Error) -> ChatError {
+        match error {
+            reqwest_eventsource::Error::Transport(err) => Self::chat_error_from_reqwest(err),
+            other => ChatError::Api(APIError::StreamError(other.to_string())),
         }
     }
 
@@ -282,7 +455,7 @@ impl ChatClient {
                     Err(Self::error_from_status(status, retry_after, error_text))
                 }
             }
-            Err(error) => Err(ChatError::Api(APIError::ParseError(error.to_string()))),
+            Err(error) => Err(Self::chat_error_from_reqwest(error)),
         }
     }
 
@@ -310,7 +483,7 @@ impl ChatClient {
         let response_text = response
             .text()
             .await
-            .map_err(|error| APIError::ParseError(error.to_string()))?;
+            .map_err(Self::chat_error_from_reqwest)?;
 
         let mut response_json: Value = serde_json::from_str(&response_text)
             .map_err(|e| APIError::ParseError(e.to_string()))?;
@@ -325,26 +498,72 @@ impl ChatClient {
         Ok(completion_response)
     }
 
-    /// Chat completion streaming with JSON hooks
-    pub async fn chat_completion_stream<H: JsonHooks + 'static>(
-        &self,
-        parameters: &ChatCompletionParameters,
-        hooks: H,
-    ) -> Result<
-        Pin<Box<dyn Stream<Item = Result<ChatCompletionChunkResponse, APIError>> + Send>>,
-        ChatError,
-    > {
-        // Serialize to JSON and apply before_send hook
-        let mut json =
-            serde_json::to_value(parameters).map_err(|e| APIError::ParseError(e.to_string()))?;
-        json = hooks.before_send(json).await?;
+    fn recoverable(item: Result<ChatCompletionChunkResponse, APIError>) -> ClassifiedSse {
+        ClassifiedSse::Step(SseStep {
+            item,
+            terminal: false,
+        })
+    }
 
-        // Create event source for streaming
+    fn terminal_item(item: APIError) -> ClassifiedSse {
+        ClassifiedSse::Step(SseStep {
+            item: Err(item),
+            terminal: true,
+        })
+    }
+
+    /// Classify one SSE `data` payload.
+    ///
+    /// Only an error-only provider payload is [`ClassifiedSse::ErrorOnly`].
+    /// The first such event fails the open so `LlmClient` can retry it.
+    /// A later one is yielded once and the stream ends. `finish_reason`
+    /// `"error"` is terminal too. Parse, hook, and deserialize failures are
+    /// recoverable stream items.
+    async fn classify_sse_data<H: JsonHooks>(data: String, hooks: &H) -> ClassifiedSse {
+        let json = match serde_json::from_str::<Value>(&data) {
+            Ok(json) => json,
+            Err(e) => return Self::recoverable(Err(APIError::ParseError(e.to_string()))),
+        };
+        let mut modified_json = match hooks.after_receive_stream(json).await {
+            Ok(json) => json,
+            Err(error) => return Self::recoverable(Err(error)),
+        };
+        if is_error_only_payload(&modified_json) {
+            let error = modified_json
+                .get("error")
+                .filter(|e| !e.is_null())
+                .expect("is_error_only_payload implies a non-null error");
+            return ClassifiedSse::ErrorOnly {
+                open_error: chat_error_from_provider_payload(error),
+                item: provider_error("provider returned an error", error),
+            };
+        }
+        if let Err(error) = normalize_finish_reasons(&mut modified_json) {
+            return Self::terminal_item(error);
+        }
+        match serde_json::from_value::<ChatCompletionChunkResponse>(modified_json) {
+            Ok(chunk) => Self::recoverable(Ok(chunk)),
+            Err(e) => Self::recoverable(Err(APIError::ParseError(e.to_string()))),
+        }
+    }
+
+    /// Open an SSE chat stream and read through the first data event, if any.
+    ///
+    /// HTTP status and content-type failures still fail the open, as does an
+    /// error-only first payload ([`ClassifiedSse::ErrorOnly`]). A leading
+    /// `[DONE]` is an empty successful stream. Any other first event is an
+    /// item: terminal ones end the stream, recoverable ones do not.
+    async fn open_chat_sse_stream<H: JsonHooks>(
+        &self,
+        json: &Value,
+        hooks: &H,
+    ) -> Result<OpenedSse, ChatError> {
         let mut event_source = self
             .build_request(Method::POST, "/chat/completions", "application/json")
-            .json(&json)
+            .json(json)
             .eventsource()
             .map_err(|e| APIError::ParseError(e.to_string()))?;
+        event_source.set_retry_policy(Box::new(Never));
 
         // Wait for the connection to be established before returning the
         // stream. A healthy connection emits `Event::Open` first; HTTP errors
@@ -366,7 +585,7 @@ impl ChatClient {
                     content_type, error_text
                 ))));
             }
-            Some(Err(e)) => return Err(ChatError::Api(APIError::StreamError(e.to_string()))),
+            Some(Err(e)) => return Err(Self::chat_error_from_eventsource(e)),
             Some(Ok(_)) => {
                 return Err(ChatError::Api(APIError::StreamError(
                     "unexpected event before stream open".to_string(),
@@ -379,40 +598,115 @@ impl ChatClient {
             }
         }
 
-        // Return stream that processes events
+        loop {
+            match event_source.next().await {
+                Some(Ok(Event::Open)) => continue,
+                Some(Ok(Event::Message(message))) => {
+                    if message.data == "[DONE]" {
+                        return Ok(OpenedSse {
+                            event_source,
+                            first: None,
+                            finished: true,
+                        });
+                    }
+                    match Self::classify_sse_data(message.data, hooks).await {
+                        ClassifiedSse::ErrorOnly { open_error, .. } => return Err(open_error),
+                        ClassifiedSse::Step(step) => {
+                            return Ok(OpenedSse {
+                                finished: step.terminal,
+                                first: Some(step),
+                                event_source,
+                            });
+                        }
+                    }
+                }
+                Some(Err(error)) => {
+                    return Ok(OpenedSse {
+                        event_source,
+                        first: Some(SseStep {
+                            item: Err(Self::api_error_from_eventsource(error)),
+                            terminal: true,
+                        }),
+                        finished: true,
+                    });
+                }
+                None => {
+                    return Ok(OpenedSse {
+                        event_source,
+                        first: Some(SseStep {
+                            item: Err(APIError::StreamError(
+                                "event stream closed before first data event".to_string(),
+                            )),
+                            terminal: true,
+                        }),
+                        finished: true,
+                    });
+                }
+            }
+        }
+    }
+
+    /// `None` means `[DONE]`. Otherwise the step's `terminal` flag says
+    /// whether the stream ends after this item.
+    async fn process_sse_message<H: JsonHooks>(data: String, hooks: &H) -> Option<SseStep> {
+        if data == "[DONE]" {
+            return None;
+        }
+        Some(match Self::classify_sse_data(data, hooks).await {
+            ClassifiedSse::Step(step) => step,
+            ClassifiedSse::ErrorOnly { item, .. } => SseStep {
+                item: Err(item),
+                terminal: true,
+            },
+        })
+    }
+
+    /// Chat completion streaming with JSON hooks
+    pub async fn chat_completion_stream<H: JsonHooks + 'static>(
+        &self,
+        parameters: &ChatCompletionParameters,
+        hooks: H,
+    ) -> Result<
+        Pin<Box<dyn Stream<Item = Result<ChatCompletionChunkResponse, APIError>> + Send>>,
+        ChatError,
+    > {
+        // Serialize to JSON and apply before_send hook
+        let mut json =
+            serde_json::to_value(parameters).map_err(|e| APIError::ParseError(e.to_string()))?;
+        json = hooks.before_send(json).await?;
+
+        let OpenedSse {
+            mut event_source,
+            first,
+            finished,
+        } = self.open_chat_sse_stream(&json, &hooks).await?;
+
         let stream = async_stream::stream! {
-            let mut event_source = event_source;
+            if let Some(step) = first {
+                yield step.item;
+            }
+            if finished {
+                return;
+            }
             while let Some(event) = event_source.next().await {
                 match event {
                     Ok(Event::Open) => {}
                     Ok(Event::Message(message)) => {
-                        if message.data == "[DONE]" {
-                            break;
-                        }
-
-                        // Parse the event data
-                        match serde_json::from_str::<Value>(&message.data) {
-                            Ok(json) => {
-                                // Apply after_receive_stream hook
-                                match hooks.after_receive_stream(json).await {
-                                    Ok(mut modified_json) => {
-                                        if let Err(e) = normalize_finish_reasons(&mut modified_json) {
-                                            yield Err(e);
-                                            break;
-                                        }
-                                        // Deserialize the modified JSON
-                                        match serde_json::from_value::<ChatCompletionChunkResponse>(modified_json) {
-                                            Ok(chunk) => yield Ok(chunk),
-                                            Err(e) => yield Err(APIError::ParseError(e.to_string())),
-                                        }
-                                    }
-                                    Err(e) => yield Err(e),
+                        match Self::process_sse_message(message.data, &hooks).await {
+                            Some(step) => {
+                                let terminal = step.terminal;
+                                yield step.item;
+                                if terminal {
+                                    break;
                                 }
                             }
-                            Err(e) => yield Err(APIError::ParseError(e.to_string())),
+                            None => break,
                         }
                     }
-                    Err(e) => yield Err(APIError::StreamError(e.to_string())),
+                    Err(e) => {
+                        yield Err(Self::api_error_from_eventsource(e));
+                        break;
+                    }
                 }
             }
         };
@@ -686,6 +980,191 @@ mod tests {
         assert!(stream.next().await.is_none(), "stream ends after the error");
     }
 
+    /// Chunks that follow a mid-stream `finish_reason: "error"` must not be
+    /// delivered, and the failure must not open a second POST.
+    #[tokio::test]
+    async fn stream_ends_after_mid_stream_finish_reason_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let ok = |id: &str| {
+            format!(
+                r#"{{"id":"{id}","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{{"index":0,"delta":{{"role":"assistant","content":"x"}},"finish_reason":null}}]}}"#
+            )
+        };
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            ok("gen-ok-1"),
+            OPENROUTER_ERROR_CHUNK,
+            ok("gen-ok-2"),
+            ok("gen-ok-3"),
+        );
+
+        let mut server = mockito::Server::new_async().await;
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_cb = posts.clone();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                posts_cb.fetch_add(1, Ordering::SeqCst);
+                body.clone().into_bytes()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+
+        let client = ChatClient::new("test-key".into(), server.url());
+        let mut stream = client
+            .chat_completion_stream(&sample_params(), NoHooks)
+            .await
+            .expect("stream should open");
+
+        let first = stream.next().await.expect("first item");
+        let Ok(chunk) = first else {
+            panic!("first chunk should be Ok, got {first:?}");
+        };
+        assert_eq!(chunk.id.as_deref(), Some("gen-ok-1"));
+
+        match stream.next().await.expect("error item") {
+            Err(APIError::ServerError(message)) => {
+                assert!(
+                    message.contains("Provider disconnected unexpectedly"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+        assert!(
+            stream.next().await.is_none(),
+            "stream must end after the mid-stream error"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "must not re-POST");
+        mock.assert_async().await;
+    }
+
+    fn sse_chunk(id: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{{"index":0,"delta":{{"role":"assistant","content":"x"}},"finish_reason":null}}]}}"#
+        )
+    }
+
+    async fn sse_posts(
+        body: String,
+    ) -> (
+        mockito::ServerGuard,
+        ChatClient,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        mockito::Mock,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut server = mockito::Server::new_async().await;
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_cb = posts.clone();
+        let mock = server
+            .mock("POST", "/chat/completions")
+            .with_status(200)
+            .with_header("content-type", "text/event-stream")
+            .with_body_from_request(move |_| {
+                posts_cb.fetch_add(1, Ordering::SeqCst);
+                body.clone().into_bytes()
+            })
+            .expect(1)
+            .create_async()
+            .await;
+        let client = ChatClient::new("test-key".into(), server.url());
+        (server, client, posts, mock)
+    }
+
+    #[tokio::test]
+    async fn leading_done_is_an_empty_stream() {
+        use std::sync::atomic::Ordering;
+
+        let (_server, client, posts, mock) = sse_posts("data: [DONE]\n\n".to_string()).await;
+        let mut stream = client
+            .chat_completion_stream(&sample_params(), NoHooks)
+            .await
+            .expect("leading [DONE] is a normal completion");
+        assert!(stream.next().await.is_none(), "stream should be empty");
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn mid_stream_parse_error_does_not_end_the_stream() {
+        use std::sync::atomic::Ordering;
+
+        let body = format!(
+            "data: {}\n\ndata: not-json\n\ndata: {}\n\ndata: [DONE]\n\n",
+            sse_chunk("gen-ok-1"),
+            sse_chunk("gen-ok-2"),
+        );
+        let (_server, client, posts, mock) = sse_posts(body).await;
+        let mut stream = client
+            .chat_completion_stream(&sample_params(), NoHooks)
+            .await
+            .expect("stream should open");
+
+        let first = stream.next().await.expect("first chunk");
+        let Ok(chunk) = first else {
+            panic!("expected Ok chunk, got {first:?}");
+        };
+        assert_eq!(chunk.id.as_deref(), Some("gen-ok-1"));
+
+        match stream.next().await.expect("parse error") {
+            Err(APIError::ParseError(_)) => {}
+            other => panic!("expected ParseError, got {other:?}"),
+        }
+
+        let third = stream.next().await.expect("chunk after parse error");
+        let Ok(chunk) = third else {
+            panic!("parse error must not end the stream, got {third:?}");
+        };
+        assert_eq!(chunk.id.as_deref(), Some("gen-ok-2"));
+        assert!(stream.next().await.is_none());
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        mock.assert_async().await;
+    }
+
+    /// N3: a first event with `finish_reason: "error"` is a terminal stream
+    /// item, not an open failure. #52 retries only an error-only payload
+    /// (no choices). Later chunks in the same response are not delivered.
+    #[tokio::test]
+    async fn first_event_finish_reason_error_ends_the_stream() {
+        use std::sync::atomic::Ordering;
+
+        let body = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+            OPENROUTER_ERROR_CHUNK,
+            sse_chunk("gen-ok-2"),
+            sse_chunk("gen-ok-3"),
+        );
+        let (_server, client, posts, mock) = sse_posts(body).await;
+        let mut stream = client
+            .chat_completion_stream(&sample_params(), NoHooks)
+            .await
+            .expect("finish_reason error must not fail the open");
+
+        match stream.next().await.expect("terminal error item") {
+            Err(APIError::ServerError(message)) => {
+                assert!(
+                    message.contains("Provider disconnected unexpectedly"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected ServerError, got {other:?}"),
+        }
+        assert!(
+            stream.next().await.is_none(),
+            "stream must end on the first-event finish_reason error"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        mock.assert_async().await;
+    }
+
     #[tokio::test]
     async fn stream_success_yields_chunks() {
         let chunk_json = r#"{"id":"chatcmpl-test","object":"chat.completion.chunk","created":1700000000,"model":"test-model","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}"#;
@@ -744,7 +1223,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_error_only_event_keeps_provider_message() {
+    async fn stream_error_only_first_event_fails_before_stream() {
         let body = "data: {\"error\":{\"code\":429,\"message\":\"Rate limit exceeded\"}}\n\ndata: [DONE]\n\n";
         let mut server = mockito::Server::new_async().await;
         server
@@ -756,16 +1235,127 @@ mod tests {
             .await;
 
         let client = ChatClient::new("test-key".into(), server.url());
-        let mut stream = client
+        let err = match client
             .chat_completion_stream(&sample_params(), NoHooks)
             .await
-            .expect("stream should open");
-        match stream.next().await.expect("first item") {
-            Err(APIError::ServerError(message)) => {
-                assert!(message.contains("Rate limit exceeded"), "{}", message)
+        {
+            Err(err) => err,
+            Ok(_) => panic!("error-only first event should fail before returning the stream"),
+        };
+        match err {
+            ChatError::RateLimited(rate_limited) => {
+                assert_eq!(rate_limited.status, 429);
+                assert!(rate_limited.message.contains("Rate limit exceeded"));
             }
-            other => panic!("expected ServerError, got {:?}", other),
+            other => panic!("expected RateLimited, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn error_only_provider_payload_classifies_status_codes() {
+        fn error_value(code: Option<serde_json::Value>) -> Value {
+            let mut error = serde_json::json!({"message": "nope"});
+            if let Some(code) = code {
+                error["code"] = code;
+            }
+            error
+        }
+        fn sse(code: Option<serde_json::Value>) -> ChatError {
+            chat_error_from_provider_payload(&error_value(code))
+        }
+        fn non_stream(code: Option<serde_json::Value>) -> APIError {
+            provider_error("provider returned an error", &error_value(code))
+        }
+
+        for code in [400_u64, 415] {
+            let code = Some(serde_json::json!(code));
+            assert!(matches!(
+                sse(code.clone()),
+                ChatError::Api(APIError::InvalidRequestError(_))
+            ));
+            assert!(matches!(non_stream(code), APIError::InvalidRequestError(_)));
+        }
+        assert!(matches!(
+            sse(Some(serde_json::json!(401))),
+            ChatError::Api(APIError::AuthenticationError(_))
+        ));
+        assert!(matches!(
+            non_stream(Some(serde_json::json!(401))),
+            APIError::AuthenticationError(_)
+        ));
+        for code in [402_u64, 403] {
+            let code = Some(serde_json::json!(code));
+            assert!(matches!(
+                sse(code.clone()),
+                ChatError::Api(APIError::PermissionError(_))
+            ));
+            assert!(matches!(non_stream(code), APIError::PermissionError(_)));
+        }
+        assert!(matches!(
+            sse(Some(serde_json::json!(404))),
+            ChatError::Api(APIError::NotFoundError(_))
+        ));
+        assert!(matches!(
+            non_stream(Some(serde_json::json!(404))),
+            APIError::NotFoundError(_)
+        ));
+        assert!(matches!(
+            sse(Some(serde_json::json!(408))),
+            ChatError::Api(APIError::ServerError(_))
+        ));
+        assert!(matches!(
+            non_stream(Some(serde_json::json!(408))),
+            APIError::ServerError(_)
+        ));
+        match sse(Some(serde_json::json!(429))) {
+            ChatError::RateLimited(rate_limited) => assert_eq!(rate_limited.status, 429),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        assert!(matches!(
+            non_stream(Some(serde_json::json!(429))),
+            APIError::ServerError(_)
+        ));
+        assert!(matches!(
+            sse(Some(serde_json::json!(500))),
+            ChatError::Api(APIError::ServerError(_))
+        ));
+        assert!(matches!(
+            non_stream(Some(serde_json::json!(500))),
+            APIError::ServerError(_)
+        ));
+        match sse(Some(serde_json::json!(503))) {
+            ChatError::RateLimited(rate_limited) => assert_eq!(rate_limited.status, 503),
+            other => panic!("expected RateLimited, got {other:?}"),
+        }
+        assert!(matches!(
+            non_stream(Some(serde_json::json!(503))),
+            APIError::ServerError(_)
+        ));
+        assert!(matches!(
+            sse(Some(serde_json::json!("server_error"))),
+            ChatError::Api(APIError::ServerError(_))
+        ));
+        assert!(matches!(
+            non_stream(Some(serde_json::json!("server_error"))),
+            APIError::ServerError(_)
+        ));
+        assert!(matches!(
+            sse(None),
+            ChatError::Api(APIError::ServerError(_))
+        ));
+        assert!(matches!(non_stream(None), APIError::ServerError(_)));
+    }
+
+    #[test]
+    fn error_only_payload_detection() {
+        let err_only = serde_json::json!({"error": {"code": 429, "message": "nope"}});
+        assert!(is_error_only_payload(&err_only));
+
+        let with_choices = serde_json::json!({
+            "error": {"code": 429, "message": "nope"},
+            "choices": [{"index": 0, "delta": {"content": "x"}}]
+        });
+        assert!(!is_error_only_payload(&with_choices));
     }
 
     #[test]
@@ -824,6 +1414,242 @@ mod tests {
         let mut json = serde_json::json!({"error": {"code": 401, "message": "invalid key"}});
         let err = normalize_finish_reasons(&mut json).unwrap_err();
         assert!(matches!(err, APIError::AuthenticationError(_)), "{:?}", err);
+    }
+
+    #[test]
+    fn timeout_from_secs_str_uses_default_and_parses_override() {
+        assert_eq!(
+            timeout_from_secs_str(None, Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            timeout_from_secs_str(Some("45"), Duration::from_secs(10)),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            timeout_from_secs_str(Some("nope"), Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            timeout_from_secs_str(Some("0"), Duration::from_secs(10)),
+            Duration::from_secs(10)
+        );
+    }
+
+    fn test_chat_client(base_url: String, connect: Duration, read: Duration) -> ChatClient {
+        ChatClient {
+            http_client: ChatClient::build_http_client_with(connect, read),
+            base_url,
+            api_key: "test-key".into(),
+            headers: None,
+            organization: None,
+            project: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_completion_connect_failure_is_server_error() {
+        // Raw listener: need a refused connection; mockito always accepts.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        drop(listener);
+
+        let client = test_chat_client(
+            format!("http://{addr}"),
+            Duration::from_millis(500),
+            Duration::from_millis(500),
+        );
+        let err = client
+            .chat_completion(&sample_params(), &NoHooks)
+            .await
+            .expect_err("expected connect error");
+        assert!(
+            matches!(err, ChatError::Api(APIError::ServerError(_))),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completion_errors_when_response_body_stalls() {
+        use tokio::io::AsyncWriteExt;
+
+        // Raw socket: mockito cannot pause mid-chunked body past a read timeout.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let read_timeout = Duration::from_millis(120);
+        let stall = Duration::from_millis(400);
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            drain_http_headers(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nchunk\r\n",
+                )
+                .await
+                .expect("write first chunk");
+            tokio::time::sleep(stall).await;
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+
+        let client = test_chat_client(
+            format!("http://{addr}"),
+            Duration::from_millis(500),
+            read_timeout,
+        );
+        let err = client
+            .chat_completion(&sample_params(), &NoHooks)
+            .await
+            .expect_err("expected read stall timeout");
+        assert!(
+            matches!(err, ChatError::Api(APIError::ServerError(_))),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_timeout_allows_active_trickle_past_idle_budget() {
+        use tokio::io::AsyncWriteExt;
+
+        // Raw socket: need timed gaps between chunk writes; mockito has no trickle API.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let gap = Duration::from_millis(40);
+        let read_timeout = Duration::from_millis(150);
+        let chunks = 6usize;
+
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            drain_http_headers(&mut socket).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await
+                .expect("write headers");
+            for i in 0..chunks {
+                let payload = format!("{i:05}");
+                let chunk = format!("5\r\n{payload}\r\n");
+                socket
+                    .write_all(chunk.as_bytes())
+                    .await
+                    .expect("write chunk");
+                tokio::time::sleep(gap).await;
+            }
+            socket.write_all(b"0\r\n\r\n").await.expect("write end");
+        });
+
+        let client = test_chat_client(
+            format!("http://{addr}"),
+            Duration::from_millis(500),
+            read_timeout,
+        );
+        let response = client
+            .http_client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect("request should complete");
+        let text = response.text().await.expect("body");
+        assert_eq!(text.len(), chunks * 5);
+    }
+
+    #[tokio::test]
+    async fn sse_stream_idle_stall_errors_without_reposting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncWriteExt;
+
+        // Raw socket: stalled SSE after the first event; mockito cannot hold the stream open.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let posts = Arc::new(AtomicUsize::new(0));
+        let posts_in_server = posts.clone();
+        let read_timeout = Duration::from_millis(120);
+        const SSE_CHUNK: &[u8] = b"data: {\"id\":\"gen-1\",\"object\":\"chat.completion.chunk\",\"created\":1700000000,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"},\"finish_reason\":null}]}\n\n";
+
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let posts = posts_in_server.clone();
+                tokio::spawn(async move {
+                    posts.fetch_add(1, Ordering::SeqCst);
+                    let mut socket = socket;
+                    drain_http_headers(&mut socket).await;
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n",
+                        )
+                        .await
+                        .expect("write sse headers");
+                    socket.write_all(SSE_CHUNK).await.expect("write sse event");
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+
+        let client = test_chat_client(
+            format!("http://{addr}"),
+            Duration::from_millis(500),
+            read_timeout,
+        );
+
+        let first_err = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut stream = client
+                .chat_completion_stream(&sample_params(), NoHooks)
+                .await
+                .expect("stream opens");
+            let mut first_err = None;
+            let observe_until = tokio::time::Instant::now() + Duration::from_millis(900);
+            while tokio::time::Instant::now() < observe_until {
+                let remaining =
+                    observe_until.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, stream.next()).await {
+                    Ok(Some(Err(err))) if first_err.is_none() => first_err = Some(err),
+                    Ok(Some(Err(_))) | Ok(Some(Ok(_))) => {}
+                    Ok(None) => break,
+                    Err(_) => break,
+                }
+            }
+            first_err.expect("expected a stream error before observe window ended")
+        })
+        .await
+        .expect("stall should surface within bounded time");
+
+        assert!(
+            matches!(first_err, APIError::ServerError(_)),
+            "{first_err:?}"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 1, "must not re-POST on stall");
+    }
+
+    async fn drain_http_headers(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let n = socket.read(&mut chunk).await.expect("read request");
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn default_http_timeouts() {
+        assert_eq!(ChatClient::DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(ChatClient::DEFAULT_READ_TIMEOUT, Duration::from_secs(300));
     }
 
     #[test]

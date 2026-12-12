@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{Block, Borders, Padding, Paragraph, Wrap},
     Frame,
 };
-use shai_core::config::config::{ProviderConfig, ShaiConfig};
+use shai_core::config::config::{provider_has_api_key, ProviderConfig, ShaiConfig};
 use std::collections::HashMap;
 use std::io;
 use url::{Host, Url};
@@ -20,9 +20,17 @@ pub struct ModalConfig {
     config: ShaiConfig,
     selected_index: usize,
     error_message: Option<String>,
+    /// Whether this view wrote the config file (selecting a provider or
+    /// deleting one).
+    saved: bool,
 }
 
 impl ModalConfig {
+    /// Whether this view has written the config file.
+    pub fn saved(&self) -> bool {
+        self.saved
+    }
+
     pub fn new() -> Self {
         Self::from_load(None)
     }
@@ -36,6 +44,7 @@ impl ModalConfig {
             config,
             selected_index: 0,
             error_message,
+            saved: false,
         }
     }
 
@@ -205,12 +214,10 @@ fn base_label(provider_config: &ProviderConfig) -> ProviderLabel {
 }
 
 /// Whether an API key is configured. Only this boolean is ever displayed, never
-/// anything derived from the key itself.
+/// anything derived from the key itself. Uses the provider's own declared key
+/// name, so an unrelated `*_API_KEY` is not treated as credentials.
 fn has_api_key(provider_config: &ProviderConfig) -> bool {
-    provider_config
-        .env_vars
-        .iter()
-        .any(|(name, value)| name.ends_with("_API_KEY") && !value.trim().is_empty())
+    provider_has_api_key(provider_config)
 }
 
 /// Labels for all configured providers. Labels that would otherwise be identical
@@ -347,6 +354,7 @@ impl ModalConfig {
                         return NavAction::None;
                     }
 
+                    self.saved = true;
                     self.config.set_env_vars();
                     NavAction::Done
                 }
@@ -370,9 +378,12 @@ impl ModalConfig {
                     }
 
                     // Save config after deletion
-                    if let Err(e) = self.config.save() {
-                        self.error_message =
-                            Some(format!("Error saving config after deletion: {}", e));
+                    match self.config.save() {
+                        Ok(()) => self.saved = true,
+                        Err(e) => {
+                            self.error_message =
+                                Some(format!("Error saving config after deletion: {}", e));
+                        }
                     }
                 }
                 NavAction::None

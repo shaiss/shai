@@ -270,6 +270,270 @@ fn the_flag_is_refused_where_no_session_starts() {
     );
 }
 
+/// Run `shai` with optional `auth.config.json`, optional named agent JSON,
+/// and extra env vars, returning exit status, stdout, stderr, and whether
+/// `auth.config.json` exists afterward.
+fn shai_with_env(
+    auth_config: Option<&str>,
+    agent: Option<(&str, &str)>,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> (Outcome, bool) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let config_home = dir.path().join("config");
+    let shai_dir = config_home.join("shai");
+    std::fs::create_dir_all(&shai_dir).unwrap();
+    if let Some(cfg) = auth_config {
+        std::fs::write(shai_dir.join("auth.config.json"), cfg).unwrap();
+    }
+    if let Some((name, body)) = agent {
+        let agents_dir = shai_dir.join("agents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+        let agent_path = agents_dir.join(format!("{name}.config.json"));
+        std::fs::write(&agent_path, body).unwrap();
+        assert!(
+            agent_path.is_file(),
+            "the fixture must use the loader's {name}.config.json path"
+        );
+    }
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_shai"));
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir.path().join("home"))
+        .env("XDG_CONFIG_HOME", &config_home)
+        .env("NO_COLOR", "1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        .current_dir(&work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd.spawn().expect("the shai binary should start");
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            panic!("shai {args:?} did not exit");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    let has_auth_file = shai_dir.join("auth.config.json").exists();
+    (
+        Outcome {
+            status: output.status.code().expect("an exit status"),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        },
+        has_auth_file,
+    )
+}
+
+#[test]
+fn anonymous_fallback_deny_stops_missing_config_and_headless_agent_without_provider() {
+    // 1) No config + SHAI_ANONYMOUS_FALLBACK=deny -> exit 2, log deny, no auth file written.
+    let (outcome, has_file) = shai_with_env(
+        None,
+        None,
+        &[
+            ("SHAI_ANONYMOUS_FALLBACK", "deny"),
+            ("SHAI_LOG_LEVEL", "info"),
+        ],
+        &["-p", "hello"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(!has_file, "deny must not write auth.config.json");
+    assert!(
+        outcome.stderr.contains("Anonymous fallback is disabled"),
+        "stderr={}",
+        outcome.stderr
+    );
+    assert!(
+        outcome.stdout.contains("anonymous fallback: deny"),
+        "stdout={}",
+        outcome.stdout
+    );
+
+    // 2) Tighten-only: config deny + env prompt -> still deny (exit 2).
+    let anon_deny_cfg = r#"{"providers":[{"provider":"ovhcloud","env_vars":{},"model":"qwen3-32b","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
+    let (outcome, _) = shai_with_env(
+        Some(anon_deny_cfg),
+        None,
+        &[
+            ("SHAI_ANONYMOUS_FALLBACK", "prompt"),
+            ("SHAI_LOG_LEVEL", "info"),
+        ],
+        &["-p", "hello"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(
+        outcome.stdout.contains("anonymous fallback: deny"),
+        "stdout={}",
+        outcome.stdout
+    );
+
+    // 3) Invalid setting fails closed (exit 2) even with a configured provider.
+    let (outcome, _) = shai_with_env(
+        Some(&config("")),
+        None,
+        &[("SHAI_ANONYMOUS_FALLBACK", "bogus")],
+        &["-p", "hello"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains(r#"expected "prompt" or "deny""#),
+        "stderr={}",
+        outcome.stderr
+    );
+
+    // 4) Issue #67: headless `--agent` omitting `llm_provider` with deny and no
+    // primary config must refuse with exit 2 (not exit 0 or 1).
+    let agent_no_provider = r#"{"name":"helper","description":"no provider"}"#;
+    let (outcome, has_file) = shai_with_env(
+        None,
+        Some(("helper", agent_no_provider)),
+        &[("SHAI_ANONYMOUS_FALLBACK", "deny")],
+        &["-p", "hello", "--agent", "helper"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(!has_file, "deny must not write auth.config.json");
+    assert!(
+        outcome.stderr.contains("Anonymous fallback is disabled"),
+        "stderr={}",
+        outcome.stderr
+    );
+
+    // 5) A named agent that declares keyless ovhcloud is not "configured":
+    // deny must still refuse, even though llm_provider is present.
+    let agent_anon_ovh = r#"{"name":"helper","description":"anon","llm_provider":{"provider":"ovhcloud","env_vars":{},"model":"qwen3-32b","tool_method":"FunctionCall"}}"#;
+    let (outcome, has_file) = shai_with_env(
+        None,
+        Some(("helper", agent_anon_ovh)),
+        &[("SHAI_ANONYMOUS_FALLBACK", "deny")],
+        &["-p", "hello", "--agent", "helper"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(!has_file, "deny must not write auth.config.json");
+    assert!(
+        outcome.stderr.contains("Anonymous fallback is disabled"),
+        "stderr={}",
+        outcome.stderr
+    );
+
+    // 6) Config-level anonymous_fallback: "deny" with a non-anonymous primary
+    // must still refuse a named agent that declares keyless ovhcloud (exit 2).
+    let openai_deny_cfg = r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
+    let (outcome, _) = shai_with_env(
+        Some(openai_deny_cfg),
+        Some(("helper", agent_anon_ovh)),
+        &[],
+        &["-p", "hello", "--agent", "helper"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("Anonymous fallback is disabled"),
+        "stderr={}",
+        outcome.stderr
+    );
+}
+
+#[test]
+fn a_broken_named_agent_file_is_reported_even_under_deny() {
+    let openai_deny_cfg = r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"k"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"anonymous_fallback":"deny"}"#;
+    let (outcome, _) = shai_with_env(
+        Some(openai_deny_cfg),
+        Some(("helper", "{ this is not json")),
+        &[],
+        &["-p", "hello", "--agent", "helper"],
+    );
+    assert_eq!(outcome.status, 2, "stderr={}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("could not be loaded")
+            && outcome.stderr.contains("helper.config.json"),
+        "stderr={}",
+        outcome.stderr
+    );
+    assert!(
+        !outcome.stderr.contains("No config found"),
+        "must not mask a broken agent file as a missing primary, stderr={}",
+        outcome.stderr
+    );
+}
+
+#[test]
+fn a_named_agent_file_with_a_malformed_provider_reports_its_load_error_under_deny() {
+    // No primary config and `deny`: an agent read as inheriting would be
+    // refused with "No config found". A malformed `llm_provider` is the
+    // agent file's own load error.
+    for (label, body) in [
+        (
+            "a number",
+            r#"{"name":"helper","description":"d","llm_provider":5}"#,
+        ),
+        (
+            "a provider without a model",
+            r#"{"name":"helper","description":"d","llm_provider":{"provider":"openai","env_vars":{},"tool_method":"FunctionCall"}}"#,
+        ),
+    ] {
+        let (outcome, _) = shai_with_env(
+            None,
+            Some(("helper", body)),
+            &[("SHAI_ANONYMOUS_FALLBACK", "deny")],
+            &["-p", "hello", "--agent", "helper"],
+        );
+        assert_eq!(outcome.status, 2, "{label}: stderr={}", outcome.stderr);
+        assert!(
+            outcome.stderr.contains("could not be loaded")
+                && outcome.stderr.contains("helper.config.json"),
+            "{label}: stderr={}",
+            outcome.stderr
+        );
+        assert!(
+            !outcome.stderr.contains("No config found"),
+            "{label}: must report the agent file, stderr={}",
+            outcome.stderr
+        );
+    }
+}
+
+#[test]
+fn a_config_that_selects_no_provider_stops_the_session_with_status_2() {
+    // An empty providers list is a config file that is there but gives the
+    // session nothing to talk to. It is refused whatever `anonymous_fallback`
+    // says, and the file is left as written.
+    for config in [
+        r#"{"providers": [], "selected_provider": 0}"#,
+        r#"{"providers": [], "selected_provider": 0, "anonymous_fallback": "prompt"}"#,
+        r#"{"providers": [], "selected_provider": 0, "anonymous_fallback": "deny"}"#,
+    ] {
+        {
+            // `serve` is not covered: it starts and refuses each session.
+            let args = &["-p", "hello"][..];
+            let outcome = shai("auth.config.json", config, args);
+            assert_eq!(outcome.status, 2, "{args:?} {config}: {}", outcome.stderr);
+            assert!(
+                outcome.stderr.contains("no provider is selected"),
+                "{args:?} {config}: {}",
+                outcome.stderr
+            );
+            assert!(
+                !outcome.stdout.contains('\u{1b}'),
+                "no terminal escape may reach a pipe: {:?}",
+                outcome.stdout
+            );
+        }
+    }
+}
+
 #[test]
 fn an_advisor_that_cannot_be_set_up_stops_the_session_with_status_2() {
     for (config, args, expected) in [

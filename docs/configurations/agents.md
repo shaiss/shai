@@ -30,7 +30,7 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
       "OVH_API_KEY": "your-api-key"
     },
     "model": "qwen3-32b-instruct",
-    "tool_method": "function_call"
+    "tool_method": "FunctionCall"
   },
   "tools": {
     "builtin": ["read", "write", "bash"],
@@ -78,7 +78,9 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
 | `provider` | string | Provider identifier |
 | `env_vars` | object&lt;string, string&gt; | Environment variables for the provider |
 | `model` | string | Model identifier |
-| `tool_method` | string | Tool call method |
+| `tool_method` | string | Tool call method (`"Auto"`, `"FunctionCall"`, `"FunctionCallRequired"`, `"StructuredOutput"`, or `"Parsing"`) — `"Parsing"` is accepted by the config parser but not implemented, so if it is ever the active method, tool calls fail with `method not supported` |
+
+**Note:** The configured `tool_method` is currently ignored when an agent starts; the runtime defaults to `"FunctionCall"`. You can switch the active method in the TUI with `/tc auto`, `/tc fc`, `/tc fc2`, or `/tc so`.
 
 ### AgentTools
 
@@ -91,6 +93,8 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
 | `task` | object | Subagent limits: `max_running`, the number of subagents (blocking and background) that may run at once, 1 to 16, default 4. Over that a `task` call is refused. See [Subagents](subagents.md#how-many-run-at-once). |
 
 `task` in `builtin` also adds `task_wait` and `task_cancel`, which collect and stop [background subagents](subagents.md#background-subagents); `task` in `builtin_excluded` excludes all three.
+
+Unknown names in `builtin` fail config load (the error cites the list index, not the string from the file). Use `"*"` to enable all built-in tools; an unknown name alongside `"*"` is still an error.
 
 ### AgentVerification
 
