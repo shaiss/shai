@@ -40,3 +40,7 @@ check v0.2.2 '' shai-linux-x86_64
 check v0.2.2-shaiss.1 shaiss/shai shai-linux-x86_64
 # A malformed version is still a named tag; it must not select the untagged asset.
 check v0.2.2-shaiss.x shaiss/shai shai-v0.2.2-shaiss.x-linux-x86_64
+# A named release tag keeps the tag in the asset name.
+check unstable '' shai-unstable-linux-x86_64
+# A partial version is a named tag under the stricter version check.
+check v0.2 '' shai-v0.2-linux-x86_64
