@@ -757,7 +757,10 @@ mod tests {
                 &never,
             )
             .await;
-        while seen.lock().unwrap().is_empty() {
+        for _ in 0..200 {
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(
@@ -824,7 +827,10 @@ mod tests {
                 &never,
             )
             .await;
-        while order.lock().unwrap().len() < 3 {
+        for _ in 0..200 {
+            if order.lock().unwrap().len() >= 3 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(*order.lock().unwrap(), vec!["start bg-1", "run", "end"]);
