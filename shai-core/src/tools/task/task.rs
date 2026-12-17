@@ -336,6 +336,19 @@ impl AgentCore {
 }
 
 impl AgentCore {
+    /// Cancel the token of the tool step in progress, if any, so that a
+    /// `task` call of that step can no longer register a background
+    /// subagent. Called before the background subagents are swept, so the
+    /// sweep misses none, even one launched while it is announcing.
+    pub(crate) fn cancel_turn_token(&self) {
+        if let crate::agent::InternalAgentState::Processing {
+            cancellation_token, ..
+        } = &self.state
+        {
+            cancellation_token.cancel();
+        }
+    }
+
     /// Cancel the background subagents still running, because the turn
     /// that started them ended or was stopped (`why`). Leaves a notice.
     pub(crate) async fn stop_background_subagents(&self, why: &str) {

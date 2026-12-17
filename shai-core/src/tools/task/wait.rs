@@ -175,7 +175,7 @@ impl Tool for TaskWaitTool {
             ));
         };
         if let Err(error) = check_ids(&params.ids) {
-            return ToolResult::error(error);
+            return bounded_error(error, None, limit);
         }
         let timeout = wait_timeout(params.timeout_secs);
         let cancel = cancel_token.unwrap_or_default();
@@ -192,7 +192,9 @@ impl Tool for TaskWaitTool {
                 },
             )
             .await
-            .unwrap_or_else(|| ToolResult::error(format!("{TASK_WAIT_TOOL_NAME} was cancelled")))
+            .unwrap_or_else(|| {
+                bounded_error(format!("{TASK_WAIT_TOOL_NAME} was cancelled"), None, limit)
+            })
     }
 }
 
@@ -273,7 +275,10 @@ pub(super) fn render_wait(
         }
     }
     let mut head = String::new();
-    if timed_out {
+    // A timeout with nothing still running has nothing to announce, and
+    // the header would only take room from a report collected at the
+    // deadline.
+    if timed_out && !running.is_empty() {
         head.push_str(&format!(
             "Stopped waiting after {timeout_secs} s; {} task(s) still running. Wait again or cancel them with {TASK_CANCEL_TOOL_NAME}.\n\n",
             running.len()
@@ -357,9 +362,41 @@ pub(super) fn render_wait(
     metadata.insert("unknown".to_string(), serde_json::json!(unknown));
     metadata.insert("timed_out".to_string(), serde_json::json!(timed_out));
     if finished.is_empty() && running.is_empty() && held_back.is_empty() {
-        ToolResult::error_with_metadata(text, metadata)
+        bounded_error(text, Some(metadata), limit)
     } else {
         ToolResult::success_with_metadata(text, metadata)
+    }
+}
+
+/// The length of the prefix the parent puts in front of an error
+/// ("The tool failed with the following error: ").
+fn display_prefix_len() -> usize {
+    ToolResult::error(String::new()).to_string().len()
+}
+
+/// An error whose displayed text, prefix included, fits `limit`, as for a
+/// blocking `task` error: the text is cut to what is left after the
+/// prefix. A limit not larger than the prefix leaves no room for that, so
+/// the start of the text is returned as a plain result, within the limit.
+/// Successful reports do not go through here.
+fn bounded_error(
+    mut text: String,
+    metadata: Option<HashMap<String, serde_json::Value>>,
+    limit: usize,
+) -> ToolResult {
+    if limit != usize::MAX && limit <= display_prefix_len() {
+        cut(&mut text, limit);
+        return ToolResult::Success {
+            output: text,
+            metadata,
+        };
+    }
+    if limit != usize::MAX {
+        cut(&mut text, limit - display_prefix_len());
+    }
+    match metadata {
+        Some(metadata) => ToolResult::error_with_metadata(text, metadata),
+        None => ToolResult::error(text),
     }
 }
 
