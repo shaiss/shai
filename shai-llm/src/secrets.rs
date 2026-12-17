@@ -993,6 +993,10 @@ struct State {
     /// by its shape is its value with them undone, so that putting it back
     /// (which escapes it) gives the text as it was.
     in_json: bool,
+    /// The text being scrubbed is a string, key or number of tool-call
+    /// arguments, as it is decoded, after the arguments were scrubbed as
+    /// text: a placeholder in it can be one that an earlier pass wrote.
+    decoded_arguments: bool,
 }
 
 impl State {
@@ -1101,7 +1105,36 @@ impl State {
     fn scrub(&mut self, text: &str) -> String {
         self.spots.clear();
         let known = self.scrub_known(text);
+        // A placeholder an earlier pass of this request wrote (in the text
+        // of arguments, before their strings were read decoded) stands for
+        // its value here too, so that a token in a well-known shape that
+        // holds it is still found whole, and kept with the value in it.
+        if self.decoded_arguments {
+            self.note_earlier_placeholders(&known);
+        }
         self.scrub_shapes(known)
+    }
+
+    /// Note, among `spots`, each placeholder in `text` that this request
+    /// wrote and that is still in the text that goes out, and that is not
+    /// already noted. Text that only looks like a placeholder, or a
+    /// placeholder this request no longer has in what it sends, is not.
+    fn note_earlier_placeholders(&mut self, text: &str) {
+        if !text.contains(PLACEHOLDER_PREFIX) {
+            return;
+        }
+        for found in PLACEHOLDER.find_iter(text) {
+            let placeholder = found.as_str();
+            if self
+                .written
+                .get(placeholder)
+                .is_some_and(|count| *count > 0)
+                && self.by_placeholder.contains_key(placeholder)
+                && !self.spots.iter().any(|(at, _)| *at == found.start())
+            {
+                self.spots.push((found.start(), placeholder.to_string()));
+            }
+        }
     }
 
     fn scrub_known(&mut self, text: &str) -> String {
@@ -1717,7 +1750,9 @@ impl State {
             let Ok(decoded) = serde_json::from_str::<String>(&literal) else {
                 continue;
             };
+            self.decoded_arguments = true;
             let scrubbed = self.scrub(&decoded);
+            self.decoded_arguments = false;
             if scrubbed == decoded {
                 continue;
             }
@@ -1740,6 +1775,13 @@ impl State {
 
     /// Scrub the strings, keys and numbers of `value`; true if any changed.
     fn scrub_value(&mut self, value: &mut serde_json::Value) -> bool {
+        let was = std::mem::replace(&mut self.decoded_arguments, true);
+        let changed = self.scrub_value_decoded(value);
+        self.decoded_arguments = was;
+        changed
+    }
+
+    fn scrub_value_decoded(&mut self, value: &mut serde_json::Value) -> bool {
         match value {
             serde_json::Value::String(text) => {
                 let scrubbed = self.scrub(text);

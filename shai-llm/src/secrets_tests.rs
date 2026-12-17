@@ -3208,3 +3208,35 @@ fn a_placeholder_from_an_earlier_message_stays_allowed_when_later_arguments_do_n
     let written = r#"{"command":"echo __SHAI_SECRET_4__"}"#;
     assert_eq!(scrubber.restore_arguments(written, &given), written);
 }
+
+#[test]
+fn a_shaped_token_split_by_an_escape_around_a_known_value_is_replaced_whole_in_arguments() {
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember("Q7RX2MZKP4");
+    let github = format!(
+        "gh{}_Q7RX2MZKP4Ab1{}{}",
+        "p", "\\u0063", "D2eF3cD2eF3cD2eF3cD2eF3cD2eF3"
+    );
+    for arguments in [
+        // Arguments that are not read as JSON, and arguments that are.
+        r#"{"n":1e400,"k":"AKIAQ7RX2MZKP4\u0041BCDEF"}"#.to_string(),
+        r#"{"n":1,"k":"AKIAQ7RX2MZKP4\u0041BCDEF"}"#.to_string(),
+        r#"{"n":1e400,"k":"\u0041KIAQ7RX2MZKP4ABCDEF"}"#.to_string(),
+        r#"{"n":1e400,"k":"AKIAQ7RX2MZKP4\u0041BCDEF"#.to_string(),
+        format!(r#"{{"n":1e400,"k":"{github}"}}"#),
+    ] {
+        let mut sent = request(vec![assistant_call(&arguments)]);
+        let given = scrubber.scrub_request(&mut sent);
+        let scrubbed = sent_arguments(&sent);
+        for piece in ["AKIA", "BCDEF", "KIA", "cD2eF3", "Q7RX"] {
+            assert!(
+                !scrubbed.contains(piece),
+                "{arguments}: {piece} left in {scrubbed}"
+            );
+        }
+        // The token is put back as it was, without a placeholder inside it.
+        let restored = scrubber.restore_arguments(&scrubbed, &given);
+        assert!(!restored.contains("__SHAI_SECRET_"), "{restored}");
+        assert!(restored.contains("Q7RX2MZKP4"), "{restored}");
+    }
+}
