@@ -1521,6 +1521,11 @@ impl State {
         // can be taken back if the text it made is not the one that is sent.
         let before = (self.written.clone(), self.emitted.clone());
         if serde_json::from_str::<serde_json::Value>(arguments).is_err() {
+            // A number written with leading zeros does not parse as JSON,
+            // but it is still a number: one that is a secret is written as
+            // a string, as in arguments that parse.
+            let arguments = self.quote_secret_numbers(arguments);
+            let arguments = arguments.as_str();
             self.in_json = true;
             let raw = self.scrub(arguments);
             self.in_json = false;
@@ -1568,6 +1573,49 @@ impl State {
         scrubbed
     }
 
+    /// The number `token` as it is to be written when it holds a secret:
+    /// as written, or with a trailing exponent and leading zeros (after a
+    /// leading `-`) removed, and, when it had an exponent, its decimal
+    /// point removed and its trailing zeros removed one at a time. `None`
+    /// if none of these holds a secret.
+    fn secret_number_text(&mut self, token: &str) -> Option<String> {
+        let holds = |this: &mut Self, text: &str| {
+            this.holds_secret(&serde_json::Value::String(text.to_string()))
+        };
+        if holds(self, token) {
+            return Some(token.to_string());
+        }
+        let bytes = token.as_bytes();
+        let mantissa_end = bytes
+            .iter()
+            .position(|b| matches!(b, b'e' | b'E'))
+            .unwrap_or(bytes.len());
+        let had_exponent = mantissa_end < bytes.len();
+        let mantissa = &token[..mantissa_end];
+        let (sign, digits) = match mantissa.strip_prefix('-') {
+            Some(digits) => ("-", digits),
+            None => ("", mantissa),
+        };
+        let digits = digits.trim_start_matches('0');
+        let core = format!("{sign}{digits}");
+        if core != token && holds(self, &core) {
+            return Some(core);
+        }
+        if !had_exponent {
+            return None;
+        }
+        let mut joined = format!("{sign}{}", digits.replace('.', ""));
+        loop {
+            if holds(self, &joined) {
+                return Some(joined);
+            }
+            if !(joined.ends_with('0') && joined.len() > sign.len() + 1) {
+                return None;
+            }
+            joined.pop();
+        }
+    }
+
     /// `arguments`, valid JSON, with each number written as a bare value
     /// that is a secret written as a string instead (the same digits, in
     /// quotes). Reading such a number as a number can change it, so it is
@@ -1598,12 +1646,15 @@ impl State {
                         .take_while(|b| matches!(b, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))
                         .count();
                 let token = &arguments[at..end];
-                if token.len() >= MIN_SECRET_LEN
-                    && self.holds_secret(&serde_json::Value::String(token.to_string()))
-                {
+                let written = if token.len() >= MIN_SECRET_LEN {
+                    self.secret_number_text(token)
+                } else {
+                    None
+                };
+                if let Some(written) = written {
                     out.push_str(&arguments[copied..at]);
                     out.push('"');
-                    out.push_str(token);
+                    out.push_str(&written);
                     out.push('"');
                     copied = end;
                 }

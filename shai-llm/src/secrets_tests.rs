@@ -180,6 +180,34 @@ fn a_token_that_holds_a_known_value_is_replaced_whole() {
 }
 
 #[test]
+fn a_key_block_whose_end_marker_is_in_a_known_value_is_replaced_whole() {
+    let scrubber = scrubber_with(&[]);
+    let known = format!("{}Tail9xQ2mZ", pem_end("PRIVATE KEY"));
+    scrubber.remember(&known);
+    let block = format!(
+        "{}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n{known}",
+        pem_begin("PRIVATE KEY")
+    );
+    for (text, expected) in [
+        (
+            format!("before\n{block}\nafter"),
+            "before\n__SHAI_SECRET_2__\nafter",
+        ),
+        (
+            format!("before {block} after"),
+            "before __SHAI_SECRET_2__ after",
+        ),
+    ] {
+        assert_eq!(scrubber.scrub_text(&text), expected);
+    }
+    // The same inside the arguments of a tool call.
+    let arguments = serde_json::json!({ "k": block }).to_string();
+    let mut sent = request(vec![assistant_call(&arguments)]);
+    scrubber.scrub_request(&mut sent);
+    assert_eq!(sent_arguments(&sent), r#"{"k":"__SHAI_SECRET_2__"}"#);
+}
+
+#[test]
 fn names_that_hold_credentials() {
     for name in [
         "OPENAI_API_KEY",
@@ -1836,12 +1864,53 @@ fn a_long_number_written_as_a_bare_value_next_to_a_left_out_entry_is_sent_as_a_s
 }
 
 #[test]
+fn a_number_secret_written_with_an_exponent_or_leading_zeros_is_sent_as_a_string_placeholder() {
+    let scrubber = scrubber_with(&[("PIN_SECRET", LONG_NUMBER)]);
+    scrubber.remember("DemoValue42");
+    let s = LONG_NUMBER;
+    let cases = [
+        format!(r#"{{"n":{s}e0}}"#),
+        format!(r#"{{"n":{s}E0}}"#),
+        format!(r#"{{"n":{s}e+0}}"#),
+        format!(r#"{{"n":{s}E+0}}"#),
+        format!(r#"{{"n":{s}e-0}}"#),
+        format!(r#"{{"n":-{s}e0}}"#),
+        format!(r#"{{"a":[{s}e0]}}"#),
+        format!(r#"{{"o":{{"n":{s}e0}}}}"#),
+        format!(r#"{{"k":{s}e0,"k":"x"}}"#),
+        format!(r#"{{"n":{s}e0,"k":"\u0044emoValue42","k":"x"}}"#),
+        format!(r#"{{"n":{s}0e-1}}"#),
+        format!(r#"{{"n":{}.{}e1}}"#, &s[..s.len() - 1], &s[s.len() - 1..]),
+        format!(r#"{{"n":0{s}}}"#),
+        format!(r#"{{"n":-0{s}}}"#),
+        format!(r#"{{"n":00{s}e0}}"#),
+    ];
+    for arguments in &cases {
+        let mut sent = request(vec![assistant_call(arguments)]);
+        scrubber.scrub_request(&mut sent);
+        let scrubbed = sent_arguments(&sent);
+        assert!(!scrubbed.contains(&s[4..16]), "{arguments}: {scrubbed}");
+        assert!(!scrubbed.contains("e23"), "{arguments}: {scrubbed}");
+        assert!(
+            scrubbed.contains("__SHAI_SECRET_"),
+            "{arguments}: {scrubbed}"
+        );
+    }
+}
+
+#[test]
 fn numbers_that_are_not_secrets_are_sent_as_they_were_written() {
     let scrubber = scrubber_with(&[("PIN_SECRET", LONG_NUMBER)]);
-    let arguments = r#"{"b":123456789012345678901235,"a":1.5e3,"c":-12345678}"#;
-    let mut sent = request(vec![assistant_call(arguments)]);
-    scrubber.scrub_request(&mut sent);
-    assert_eq!(sent_arguments(&sent), arguments);
+    for arguments in [
+        r#"{"b":123456789012345678901235,"a":1.5e3,"c":-12345678}"#,
+        r#"{"a":1.5e10,"b":-2.5E-3,"c":6.02e+23}"#,
+        r#"{"a":1.5e10,"k":"\u0044emoValue42","k":"x"}"#,
+        r#"{"a":0123456789012345678901235}"#,
+    ] {
+        let mut sent = request(vec![assistant_call(arguments)]);
+        scrubber.scrub_request(&mut sent);
+        assert_eq!(sent_arguments(&sent), arguments);
+    }
 }
 
 #[test]
