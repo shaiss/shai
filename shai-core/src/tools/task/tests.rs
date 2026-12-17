@@ -4246,6 +4246,11 @@ async fn a_background_launch_always_returns_its_id_or_does_not_start() {
             shown.starts_with(&format!("[task {id} · finished]")),
             "{limit}: {shown}"
         );
+        // And the report body itself reaches the model, at 72 bytes too.
+        assert!(
+            shown.contains("done"),
+            "{limit}: the report body must reach the model: {shown}"
+        );
         assert_eq!(
             waited.metadata().unwrap()["finished"],
             serde_json::json!([id]),
@@ -4627,12 +4632,31 @@ async fn wait_call_errors_fit_the_limit_too() {
         parent.agent.tool_ctx.compaction_config.max_output_chars = limit;
         parent.agent.attach_task_tools();
         let result = parent.wait(serde_json::json!({"ids": []})).await;
-        assert!(result.to_string().len() <= limit, "{limit}: {result}");
+        let shown = result.to_string();
+        assert!(shown.len() <= limit, "{limit}: {result}");
+        // Still the validation error above the display prefix (42 bytes);
+        // at or below it, the start of the reason as a plain result.
+        let prefix = ToolResult::error(String::new()).to_string().len();
+        let reason = "'ids' must name at least one task id";
+        if limit <= prefix {
+            assert!(result.is_success(), "{limit}: {result:?}");
+            assert!(!shown.is_empty(), "{limit}");
+            assert!(reason.starts_with(&shown), "{limit}: {result:?}");
+        } else {
+            assert!(result.is_error(), "{limit}: {result:?}");
+            let kept = &shown[prefix..];
+            assert!(!kept.is_empty(), "{limit}: {result:?}");
+            assert!(reason.starts_with(kept), "{limit}: {result:?}");
+            if reason.len() <= limit - prefix {
+                assert_eq!(kept, reason, "{limit}: {result:?}");
+            }
+        }
     }
 }
 
 #[tokio::test]
 async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
+    use super::background::SweepPause;
     for command in ["input", "trace", "regenerate"] {
         let held = Arc::new(AtomicBool::new(false));
         let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
@@ -4660,15 +4684,61 @@ async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
             "trace" => crate::agent::AgentRequest::SendTrace { messages: vec![] },
             _ => crate::agent::AgentRequest::Regenerate,
         };
-        let (backchannel, _answer) = tokio::sync::oneshot::channel();
-        parent
+        // Stop the new turn between cancelling the step's token and the
+        // sweep, and try a background launch of that step right there.
+        let pause = Arc::new(SweepPause::default());
+        *parent
+            .task_tool()
+            .subagents()
+            .pause_before_sweep
+            .lock()
+            .unwrap() = Some(pause.clone());
+        let tool = parent
             .agent
-            .handle_command(crate::agent::protocol::SentCommand {
-                command: request,
-                backchannel,
-            })
-            .await
+            .tool_ctx
+            .available_tools
+            .iter()
+            .find(|t| t.as_any().is::<TaskTool>())
+            .cloned()
             .unwrap();
+        let subagents = parent.task_tool().subagents().clone();
+        let (backchannel, _answer) = tokio::sync::oneshot::channel();
+        let step = turn.clone();
+        let launch = async {
+            pause.reached.notified().await;
+            let cancelled_between = step.is_cancelled();
+            let result = tool
+                .execute_json(
+                    serde_json::json!({"agent": "slow", "task": "t", "background": true}),
+                    Some(step.clone()),
+                )
+                .await;
+            let launched_between = result.metadata().and_then(|m| m.get("task_id")).is_some();
+            let pending_between = subagents.pending().len();
+            pause.resume.notify_one();
+            (cancelled_between, launched_between, pending_between, result)
+        };
+        let (handled, (cancelled_between, launched_between, pending_between, between)) = tokio::join!(
+            parent
+                .agent
+                .handle_command(crate::agent::protocol::SentCommand {
+                    command: request,
+                    backchannel,
+                }),
+            launch
+        );
+        handled.unwrap();
+        // Between the cancel and the sweep, the step is already closed: a
+        // launch of that step is refused and registers nothing.
+        assert!(
+            cancelled_between,
+            "{command}: the step's token is cancelled before the sweep"
+        );
+        assert!(
+            !launched_between,
+            "{command}: a launch between the cancel and the sweep was accepted: {between:?}"
+        );
+        assert_eq!(pending_between, 0, "{command}: {between:?}");
         assert!(turn.is_cancelled(), "{command}: the step's token");
         // A launch of that step is refused after it.
         let params: TaskParams = serde_json::from_value(
@@ -4681,5 +4751,70 @@ async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
             "{command}: {result:?}"
         );
         assert!(parent.task_tool().subagents().pending().is_empty());
+        assert_eq!(parent.task_tool().subagents().running(), 0, "{command}");
+    }
+}
+
+// A cancel that lands after the first check and the spawn, before the
+// subagent is released: the second check sees it and the subagent is
+// dropped unstarted, so it never asks its model. The test-only seam cancels
+// the token right after the spawn and holds the parent briefly after the
+// release, so a subagent that was released would get to ask.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_right_after_the_spawn_never_lets_the_child_ask() {
+    for _ in 0..20 {
+        let child = Script::new(vec![text("done")]);
+        let parent = Parent::new(
+            &Script::new(vec![]),
+            vec![def("w", "model: child\n", "w")],
+            models_on(&[("child", &child)]),
+            WITH_WAIT,
+            ClaimManager::new(),
+        );
+        parent.agent.attach_task_tools();
+        parent
+            .task_tool()
+            .cancel_after_spawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let params: TaskParams =
+            serde_json::from_value(serde_json::json!({"agent": "w", "task": "t"})).unwrap();
+        let result = parent
+            .task_tool()
+            .execute(params, Some(CancellationToken::new()))
+            .await;
+        assert!(result.to_string().contains("was cancelled"), "{result}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(child.served().is_empty(), "the subagent asked its model");
+        assert_eq!(parent.task_tool().subagents().running(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_between_the_check_and_the_release_never_lets_the_child_ask() {
+    for _ in 0..20 {
+        let child = Script::new(vec![text("done")]);
+        let parent = Parent::new(
+            &Script::new(vec![]),
+            vec![def("w", "model: child\n", "w")],
+            models_on(&[("child", &child)]),
+            WITH_WAIT,
+            ClaimManager::new(),
+        );
+        parent.agent.attach_task_tools();
+        parent
+            .task_tool()
+            .cancel_before_release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let params: TaskParams =
+            serde_json::from_value(serde_json::json!({"agent": "w", "task": "t"})).unwrap();
+        let result = parent
+            .task_tool()
+            .execute(params, Some(CancellationToken::new()))
+            .await;
+        assert!(result.to_string().contains("was cancelled"), "{result}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(child.served().is_empty(), "the subagent asked its model");
+        assert_eq!(parent.task_tool().subagents().running(), 0);
     }
 }

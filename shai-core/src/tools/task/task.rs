@@ -142,6 +142,8 @@ pub(crate) struct ChildHooks {
     events: Arc<Mutex<Option<broadcast::Sender<AgentEvent>>>>,
     internal: Arc<Mutex<Option<broadcast::Sender<InternalAgentEvent>>>>,
     controller: Arc<Mutex<Option<AgentController>>>,
+    pub(crate) cancel_after_spawn: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) cancel_before_release: Arc<std::sync::atomic::AtomicBool>,
 }
 #[cfg(not(test))]
 #[derive(Clone, Default)]
@@ -166,6 +168,10 @@ pub struct TaskTool {
     pub(crate) last_child_internal: Arc<Mutex<Option<broadcast::Sender<InternalAgentEvent>>>>,
     #[cfg(test)]
     pub(crate) last_child_controller: Arc<Mutex<Option<AgentController>>>,
+    #[cfg(test)]
+    pub(crate) cancel_after_spawn: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) cancel_before_release: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for TaskTool {
@@ -197,6 +203,10 @@ impl TaskTool {
             last_child_internal: Default::default(),
             #[cfg(test)]
             last_child_controller: Default::default(),
+            #[cfg(test)]
+            cancel_after_spawn: Default::default(),
+            #[cfg(test)]
+            cancel_before_release: Default::default(),
         }
     }
 
@@ -223,6 +233,8 @@ impl TaskTool {
                 events: self.last_child_events.clone(),
                 internal: self.last_child_internal.clone(),
                 controller: self.last_child_controller.clone(),
+                cancel_after_spawn: self.cancel_after_spawn.clone(),
+                cancel_before_release: self.cancel_before_release.clone(),
             }
         }
         #[cfg(not(test))]
@@ -336,6 +348,17 @@ impl AgentCore {
 }
 
 impl AgentCore {
+    /// Test only: stop between cancelling the tool step's token and
+    /// sweeping the background subagents, when a test asked for it.
+    #[cfg(test)]
+    pub(crate) async fn pause_before_sweep(&self) {
+        for tool in &self.tool_ctx.available_tools {
+            if let Some(task) = tool.as_any().downcast_ref::<TaskTool>() {
+                task.subagents().wait_at_sweep_pause().await;
+            }
+        }
+    }
+
     /// Cancel the token of the tool step in progress, if any, so that a
     /// `task` call of that step can no longer register a background
     /// subagent. Called before the background subagents are swept, so the
@@ -1263,8 +1286,9 @@ async fn run_subagent(
     // a cancel between the check above and the spawn finds it not yet
     // released and drops it unstarted.
     let (release, start_gate) = tokio::sync::oneshot::channel::<()>();
+    let started = cancel.clone();
     let run = tokio::spawn(async move {
-        if start_gate.await.is_err() {
+        if start_gate.await.is_err() || started.is_cancelled() {
             return Err(crate::agent::AgentError::ExecutionError(
                 "subagent cancelled before it started".to_string(),
             ));
@@ -1272,13 +1296,41 @@ async fn run_subagent(
         child.run().await
     });
     tokio::pin!(run);
+    #[cfg(test)]
+    if hooks
+        .cancel_after_spawn
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        cancel.cancel();
+    }
     if cancel.is_cancelled() {
         drop(release);
         let _ = (&mut run).await;
         guard.disarm();
         return Outcome::Error(format!("subagent '{}' was cancelled", def.name));
     }
+    #[cfg(test)]
+    if hooks
+        .cancel_before_release
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        cancel.cancel();
+    }
     let _ = release.send(());
+    #[cfg(test)]
+    if hooks
+        .cancel_before_release
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+    #[cfg(test)]
+    if hooks
+        .cancel_after_spawn
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
     tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), model = %label, "subagent started");
 
     let mut gate = PromptGate::new(forward_prompts);
