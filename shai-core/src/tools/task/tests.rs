@@ -4627,11 +4627,7 @@ async fn wait_call_errors_fit_the_limit_too() {
         parent.agent.tool_ctx.compaction_config.max_output_chars = limit;
         parent.agent.attach_task_tools();
         let result = parent.wait(serde_json::json!({"ids": []})).await;
-        assert!(
-            result.to_string().len() <= limit,
-            "{limit}: {}",
-            result.to_string()
-        );
+        assert!(result.to_string().len() <= limit, "{limit}: {result}");
     }
 }
 
