@@ -5,6 +5,7 @@ pub mod config;
 pub mod lenient;
 pub mod prewalk;
 pub mod roles;
+pub mod secrets;
 pub(crate) mod section;
 pub mod tui;
 mod user_env;

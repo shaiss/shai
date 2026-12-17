@@ -1293,6 +1293,7 @@ mod tests {
             prewalk: Default::default(),
             anonymous_fallback: None,
             advisor: Default::default(),
+            secrets: Default::default(),
         }
     }
 
