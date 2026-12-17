@@ -143,6 +143,7 @@ pub(crate) struct ChildHooks {
     internal: Arc<Mutex<Option<broadcast::Sender<InternalAgentEvent>>>>,
     controller: Arc<Mutex<Option<AgentController>>>,
     pub(crate) cancel_after_spawn: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) cancel_before_release: Arc<std::sync::atomic::AtomicBool>,
 }
 #[cfg(not(test))]
 #[derive(Clone, Default)]
@@ -169,6 +170,8 @@ pub struct TaskTool {
     pub(crate) last_child_controller: Arc<Mutex<Option<AgentController>>>,
     #[cfg(test)]
     pub(crate) cancel_after_spawn: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) cancel_before_release: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Default for TaskTool {
@@ -202,6 +205,8 @@ impl TaskTool {
             last_child_controller: Default::default(),
             #[cfg(test)]
             cancel_after_spawn: Default::default(),
+            #[cfg(test)]
+            cancel_before_release: Default::default(),
         }
     }
 
@@ -229,6 +234,7 @@ impl TaskTool {
                 internal: self.last_child_internal.clone(),
                 controller: self.last_child_controller.clone(),
                 cancel_after_spawn: self.cancel_after_spawn.clone(),
+                cancel_before_release: self.cancel_before_release.clone(),
             }
         }
         #[cfg(not(test))]
@@ -1266,8 +1272,9 @@ async fn run_subagent(
     // a cancel between the check above and the spawn finds it not yet
     // released and drops it unstarted.
     let (release, start_gate) = tokio::sync::oneshot::channel::<()>();
+    let started = cancel.clone();
     let run = tokio::spawn(async move {
-        if start_gate.await.is_err() {
+        if start_gate.await.is_err() || started.is_cancelled() {
             return Err(crate::agent::AgentError::ExecutionError(
                 "subagent cancelled before it started".to_string(),
             ));
@@ -1288,7 +1295,21 @@ async fn run_subagent(
         guard.disarm();
         return Outcome::Error(format!("subagent '{}' was cancelled", def.name));
     }
+    #[cfg(test)]
+    if hooks
+        .cancel_before_release
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        cancel.cancel();
+    }
     let _ = release.send(());
+    #[cfg(test)]
+    if hooks
+        .cancel_before_release
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
     #[cfg(test)]
     if hooks
         .cancel_after_spawn

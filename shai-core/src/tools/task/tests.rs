@@ -4413,3 +4413,32 @@ async fn a_cancel_right_after_the_spawn_never_lets_the_child_ask() {
         assert_eq!(parent.task_tool().subagents().running(), 0);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_between_the_check_and_the_release_never_lets_the_child_ask() {
+    for _ in 0..20 {
+        let child = Script::new(vec![text("done")]);
+        let parent = Parent::new(
+            &Script::new(vec![]),
+            vec![def("w", "model: child\n", "w")],
+            models_on(&[("child", &child)]),
+            WITH_WAIT,
+            ClaimManager::new(),
+        );
+        parent.agent.attach_task_tools();
+        parent
+            .task_tool()
+            .cancel_before_release
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let params: TaskParams =
+            serde_json::from_value(serde_json::json!({"agent": "w", "task": "t"})).unwrap();
+        let result = parent
+            .task_tool()
+            .execute(params, Some(CancellationToken::new()))
+            .await;
+        assert!(result.to_string().contains("was cancelled"), "{result}");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(child.served().is_empty(), "the subagent asked its model");
+        assert_eq!(parent.task_tool().subagents().running(), 0);
+    }
+}
