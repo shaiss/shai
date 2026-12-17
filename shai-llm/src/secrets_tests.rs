@@ -3280,3 +3280,37 @@ fn a_shaped_token_holding_two_known_values_after_an_earlier_placeholder_is_put_b
         assert!(restored.contains(whole), "{arguments}: {restored}");
     }
 }
+
+#[test]
+fn a_taken_back_placeholder_inside_a_shaped_token_is_not_read_as_its_value() {
+    // The known value is replaced in the first pass, and the token that
+    // holds it is then replaced whole, so the placeholder of the known
+    // value is no longer in what is sent and is not allowed back. Another
+    // entry quotes that placeholder inside a token in a well-known shape.
+    // The quote is not read as the value: the token stays as it was
+    // written, and the value is not put back there.
+    for arguments in [
+        r#"{"a":"AKIAQ7RX2MZKP4ABCDEF","j":"AKIA__SHAI_SECRET_1__ABCDEF"}"#,
+        r#"{"a":"AKIAQ7RX2MZKP4ABCDEF","j":"AKIA\u005f_SHAI_SECRET_1__ABCDEF"}"#,
+    ] {
+        let scrubber = scrubber_with(&[]);
+        scrubber.remember("Q7RX2MZKP4");
+        let mut sent = request(vec![assistant_call(arguments)]);
+        let given = scrubber.scrub_request(&mut sent);
+        let scrubbed = sent_arguments(&sent);
+        let sent_value: serde_json::Value = serde_json::from_str(&scrubbed).expect("sent parses");
+        assert_eq!(
+            sent_value["j"], "AKIA__SHAI_SECRET_1__ABCDEF",
+            "{arguments}: {scrubbed}"
+        );
+        assert!(!scrubbed.contains("Q7RX"), "{arguments}: {scrubbed}");
+        let restored = scrubber.restore_arguments(&scrubbed, &given);
+        let restored_value: serde_json::Value =
+            serde_json::from_str(&restored).expect("restored parses");
+        assert_eq!(restored_value["a"], "AKIAQ7RX2MZKP4ABCDEF", "{restored}");
+        assert_eq!(
+            restored_value["j"], "AKIA__SHAI_SECRET_1__ABCDEF",
+            "{arguments}: {restored}"
+        );
+    }
+}
