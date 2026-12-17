@@ -1244,9 +1244,28 @@ async fn run_subagent(
         controller: Some(controller.clone()),
     };
 
-    tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), model = %label, "subagent started");
-    let run = tokio::spawn(async move { child.run().await });
+    // The child waits until it is released, so it cannot start, and so
+    // cannot ask its model, before the token has been checked once more:
+    // a cancel between the check above and the spawn finds it not yet
+    // released and drops it unstarted.
+    let (release, start_gate) = tokio::sync::oneshot::channel::<()>();
+    let run = tokio::spawn(async move {
+        if start_gate.await.is_err() {
+            return Err(crate::agent::AgentError::ExecutionError(
+                "subagent cancelled before it started".to_string(),
+            ));
+        }
+        child.run().await
+    });
     tokio::pin!(run);
+    if cancel.is_cancelled() {
+        drop(release);
+        let _ = (&mut run).await;
+        guard.disarm();
+        return Outcome::Error(format!("subagent '{}' was cancelled", def.name));
+    }
+    let _ = release.send(());
+    tracing::info!(target: "agent::subagent", agent = %super::catalog::notice_safe(&def.name), model = %label, "subagent started");
 
     let mut gate = PromptGate::new(forward_prompts);
     let mut model_error: Option<String> = None;
