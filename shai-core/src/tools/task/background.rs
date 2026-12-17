@@ -89,6 +89,37 @@ pub struct Subagents {
     running: AtomicUsize,
     state: Mutex<State>,
     changed: Notify,
+    /// Test only: when set, a new turn (new input, a trace, regenerate)
+    /// stops between cancelling the tool step's token and sweeping the
+    /// background subagents, so a test can try a launch of that step there.
+    #[cfg(test)]
+    pub(crate) pause_before_sweep: Mutex<Option<Arc<SweepPause>>>,
+}
+
+/// Test only: see the pause_before_sweep field of Subagents.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct SweepPause {
+    /// Notified when the new turn reaches the pause.
+    pub(crate) reached: Notify,
+    /// Notified by the test to let the new turn go on.
+    pub(crate) resume: Notify,
+}
+
+#[cfg(test)]
+impl Subagents {
+    /// Wait at the test pause, if one is set.
+    pub(crate) async fn wait_at_sweep_pause(&self) {
+        let pause = self
+            .pause_before_sweep
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.resume.notified().await;
+        }
+    }
 }
 
 impl Default for Subagents {
@@ -176,6 +207,8 @@ impl Subagents {
             running: AtomicUsize::new(0),
             state: Mutex::new(State::default()),
             changed: Notify::new(),
+            #[cfg(test)]
+            pause_before_sweep: Mutex::new(None),
         }
     }
 

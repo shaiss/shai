@@ -726,6 +726,8 @@ impl AgentCore {
                 }),
             AgentRequest::Regenerate => {
                 self.cancel_turn_token();
+                #[cfg(test)]
+                self.pause_before_sweep().await;
                 self.stop_background_subagents("the turn was regenerated")
                     .await;
                 self.handle_event(InternalAgentEvent::CancelTask)
@@ -769,6 +771,8 @@ impl AgentCore {
                 // even when the agent is between steps (Running), where
                 // `CancelTask` does nothing.
                 self.cancel_turn_token();
+                #[cfg(test)]
+                self.pause_before_sweep().await;
                 self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
@@ -794,6 +798,8 @@ impl AgentCore {
             }
             AgentRequest::SendTrace { messages } => {
                 self.cancel_turn_token();
+                #[cfg(test)]
+                self.pause_before_sweep().await;
                 self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
