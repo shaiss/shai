@@ -1215,9 +1215,17 @@ impl State {
                         }
                     }
                 };
-                if start < last {
-                    continue;
-                }
+                // A match that starts inside what an earlier match of this
+                // shape replaced, and goes on past it, is replaced from
+                // there on.
+                let start = if start < last {
+                    if end <= last {
+                        continue;
+                    }
+                    last
+                } else {
+                    start
+                };
                 out.push_str(&text[last..start]);
                 // A secret found by its shape can hold a known one that was
                 // already replaced: it stands for the whole, with the real
@@ -1574,10 +1582,10 @@ impl State {
     }
 
     /// The number `token` as it is to be written when it holds a secret:
-    /// as written, or with a trailing exponent and leading zeros (after a
-    /// leading `-`) removed, and, when it had an exponent, its decimal
-    /// point removed and its trailing zeros removed one at a time. `None`
-    /// if none of these holds a secret.
+    /// as written, or with its trailing exponent, its decimal point and
+    /// its leading zeros (after a leading `-`) removed, and then with its
+    /// trailing zeros removed one at a time. `None` if none of these holds
+    /// a secret.
     fn secret_number_text(&mut self, token: &str) -> Option<String> {
         let holds = |this: &mut Self, text: &str| {
             this.holds_secret(&serde_json::Value::String(text.to_string()))
@@ -1590,7 +1598,6 @@ impl State {
             .iter()
             .position(|b| matches!(b, b'e' | b'E'))
             .unwrap_or(bytes.len());
-        let had_exponent = mantissa_end < bytes.len();
         let mantissa = &token[..mantissa_end];
         let (sign, digits) = match mantissa.strip_prefix('-') {
             Some(digits) => ("-", digits),
@@ -1601,12 +1608,9 @@ impl State {
         if core != token && holds(self, &core) {
             return Some(core);
         }
-        if !had_exponent {
-            return None;
-        }
         let mut joined = format!("{sign}{}", digits.replace('.', ""));
         loop {
-            if holds(self, &joined) {
+            if joined != core && joined != token && holds(self, &joined) {
                 return Some(joined);
             }
             if !(joined.ends_with('0') && joined.len() > sign.len() + 1) {
@@ -2155,15 +2159,22 @@ fn map_content(content: &mut ChatMessageContent, map: &mut dyn FnMut(&str) -> St
             for part in parts {
                 match part {
                     ChatMessageContentPart::Text(part) => part.text = map(&part.text),
-                    // The address of a remote image is text like any other;
-                    // inline image data (`data:`) is left as it is.
+                    // The address of a remote image is text like any other.
+                    // Inline image data (`data:image/`) is left as it is,
+                    // unless it is SVG, which is text.
                     ChatMessageContentPart::Image(part)
                         if !part
                             .image_url
                             .url
                             .trim_start()
                             .to_ascii_lowercase()
-                            .starts_with("data:") =>
+                            .starts_with("data:image/")
+                            || part
+                                .image_url
+                                .url
+                                .trim_start()
+                                .to_ascii_lowercase()
+                                .starts_with("data:image/svg") =>
                     {
                         part.image_url.url = map(&part.image_url.url);
                     }

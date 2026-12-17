@@ -208,6 +208,82 @@ fn a_key_block_whose_end_marker_is_in_a_known_value_is_replaced_whole() {
 }
 
 #[test]
+fn a_tail_after_a_known_value_that_overlaps_an_earlier_match_is_replaced_too() {
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember("1234 Bearer abcdefghij");
+    let text = "x Bearer abcdefghijklmnopqrstuvwxyz1234 Bearer abcdefghijklmnopqrstuvwxyz5678 y";
+    let scrubbed = scrubber.scrub_text(text);
+    assert!(!scrubbed.contains("klmnopqrst"), "{scrubbed}");
+    assert!(!scrubbed.contains("5678"), "{scrubbed}");
+    assert!(!scrubbed.contains("uvwxyz1234"), "{scrubbed}");
+    // The same inside the arguments of a tool call.
+    let arguments = serde_json::json!({ "h": text }).to_string();
+    let mut sent = request(vec![assistant_call(&arguments)]);
+    scrubber.scrub_request(&mut sent);
+    let scrubbed = sent_arguments(&sent);
+    assert!(!scrubbed.contains("klmnopqrst"), "{scrubbed}");
+    assert!(!scrubbed.contains("5678"), "{scrubbed}");
+}
+
+#[test]
+fn an_escaped_quote_in_a_string_does_not_hide_a_number_secret_after_it() {
+    let scrubber = scrubber_with(&[("PIN_SECRET", LONG_NUMBER)]);
+    let s = LONG_NUMBER;
+    for (arguments, expected) in [
+        (
+            format!(r#"{{"a":"say \"hi\"","n":{s}}}"#),
+            r#"{"a":"say \"hi\"","n":"__SHAI_SECRET_1__"}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"a":"\\","b":"\"","n":{s}e0}}"#),
+            r#"{"a":"\\","b":"\"","n":"__SHAI_SECRET_1__"}"#.to_string(),
+        ),
+        (
+            format!(r#"{{"a":"x\" y \"","n":{s}}}"#),
+            r#"{"a":"x\" y \"","n":"__SHAI_SECRET_1__"}"#.to_string(),
+        ),
+    ] {
+        let mut sent = request(vec![assistant_call(&arguments)]);
+        scrubber.scrub_request(&mut sent);
+        assert_eq!(sent_arguments(&sent), expected, "{arguments}");
+    }
+}
+
+#[test]
+fn an_svg_data_url_and_other_data_urls_of_an_image_are_scrubbed() {
+    let key = fake_env_key();
+    let scrubber = scrubber_with(&[("SERVICE_API_KEY", &key)]);
+    let image = |url: String| {
+        ChatMessageContentPart::Image(ChatMessageImageContentPart {
+            r#type: "image_url".to_string(),
+            image_url: ImageUrlType { url, detail: None },
+        })
+    };
+    let png = format!("data:image/png;base64,{key}");
+    let jpeg = format!("DATA:IMAGE/JPEG;base64,{key}");
+    let svg = format!("data:image/svg+xml,<svg>{key}</svg>");
+    let plain = format!("data:text/plain,{key}");
+    let mut sent = request(vec![ChatMessage::User {
+        content: ChatMessageContent::ContentPart(vec![
+            image(png.clone()),
+            image(jpeg.clone()),
+            image(svg.clone()),
+            image(plain.clone()),
+        ]),
+        name: None,
+    }]);
+    scrubber.scrub_request(&mut sent);
+    let body = body_of(&sent);
+    assert!(body.contains(&png), "{body}");
+    assert!(body.contains(&jpeg), "{body}");
+    assert!(
+        body.contains("data:image/svg+xml,<svg>__SHAI_SECRET_1__</svg>"),
+        "{body}"
+    );
+    assert!(body.contains("data:text/plain,__SHAI_SECRET_1__"), "{body}");
+}
+
+#[test]
 fn names_that_hold_credentials() {
     for name in [
         "OPENAI_API_KEY",
@@ -1895,6 +1971,42 @@ fn a_number_secret_written_with_an_exponent_or_leading_zeros_is_sent_as_a_string
             scrubbed.contains("__SHAI_SECRET_"),
             "{arguments}: {scrubbed}"
         );
+    }
+}
+
+#[test]
+fn a_number_secret_written_with_trailing_zeros_or_a_decimal_point_is_sent_as_a_string_placeholder()
+{
+    let scrubber = scrubber_with(&[("PIN_SECRET", LONG_NUMBER)]);
+    scrubber.remember("DemoValue42");
+    let s = LONG_NUMBER;
+    let d = format!("{}.{}", &s[..s.len() - 1], &s[s.len() - 1..]);
+    let cases = [
+        format!(r#"{{"n":{s}00}}"#),
+        format!(r#"{{"n":-{s}00}}"#),
+        format!(r#"{{"n":{d}00}}"#),
+        format!(r#"{{"n":{d}}}"#),
+        format!(r#"{{"n":0{d}00}}"#),
+        format!(r#"{{"a":[{s}00]}}"#),
+        format!(r#"{{"n":{s}00,"k":"\u0044emoValue42","k":"x"}}"#),
+        format!(r#"{{"n":0{s}00}}"#),
+    ];
+    for arguments in &cases {
+        let mut sent = request(vec![assistant_call(arguments)]);
+        scrubber.scrub_request(&mut sent);
+        let scrubbed = sent_arguments(&sent);
+        assert!(!scrubbed.contains(&s[4..16]), "{arguments}: {scrubbed}");
+        assert!(
+            scrubbed.contains("__SHAI_SECRET_"),
+            "{arguments}: {scrubbed}"
+        );
+    }
+    // Spellings whose digits are already replaced, with the rest kept.
+    for arguments in [format!(r#"{{"n":{s}.0e0}}"#), format!(r#"{{"n":{s}.00}}"#)] {
+        let mut sent = request(vec![assistant_call(&arguments)]);
+        scrubber.scrub_request(&mut sent);
+        let scrubbed = sent_arguments(&sent);
+        assert!(!scrubbed.contains(&s[4..16]), "{arguments}: {scrubbed}");
     }
 }
 
