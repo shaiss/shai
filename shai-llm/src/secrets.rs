@@ -1135,6 +1135,9 @@ impl State {
                 self.spots.push((found.start(), placeholder.to_string()));
             }
         }
+        // In the order they are in the text, as the ones this pass wrote
+        // are, so that putting them back reads them from left to right.
+        self.spots.sort_by_key(|(at, _)| *at);
     }
 
     fn scrub_known(&mut self, text: &str) -> String {

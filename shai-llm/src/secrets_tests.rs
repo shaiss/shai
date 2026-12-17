@@ -3240,3 +3240,43 @@ fn a_shaped_token_split_by_an_escape_around_a_known_value_is_replaced_whole_in_a
         assert!(restored.contains("Q7RX2MZKP4"), "{restored}");
     }
 }
+
+#[test]
+fn a_shaped_token_holding_two_known_values_after_an_earlier_placeholder_is_put_back_whole() {
+    let scrubber = scrubber_with(&[]);
+    scrubber.remember("Q7RX2MZK");
+    scrubber.remember("P4ABCDEF");
+    for arguments in [
+        // The escape splits the second known value, so the first pass
+        // replaces only the first one, and its placeholder comes first.
+        r#"{"n":1,"k":"AKIAQ7RX2MZK\u0050\u0034ABCDEF"}"#.to_string(),
+        r#"{"n":1e400,"k":"AKIAQ7RX2MZK\u0050\u0034ABCDEF"}"#.to_string(),
+        // Both known values written as they are.
+        r#"{"n":1,"k":"AKIAQ7RX2MZKP4ABCDEF"}"#.to_string(),
+        // The order of the two known values swapped.
+        r#"{"n":1,"k":"AKIAP4ABCDEF\u0051\u0037RX2MZK"}"#.to_string(),
+    ] {
+        let mut sent = request(vec![assistant_call(&arguments)]);
+        let given = scrubber.scrub_request(&mut sent);
+        let scrubbed = sent_arguments(&sent);
+        for piece in ["AKIA", "Q7RX", "P4AB", "BCDEF", "MZK"] {
+            assert!(
+                !scrubbed.contains(piece),
+                "{arguments}: {piece} left in {scrubbed}"
+            );
+        }
+        // The token is put back as it was, without a placeholder inside it.
+        let restored = scrubber.restore_arguments(&scrubbed, &given);
+        assert!(
+            !restored.contains("__SHAI_SECRET_"),
+            "{arguments}: {restored}"
+        );
+        // The whole token, with both known values, is in what is put back.
+        let whole = if arguments.contains("AKIAP4") {
+            "AKIAP4ABCDEFQ7RX2MZK"
+        } else {
+            "AKIAQ7RX2MZKP4ABCDEF"
+        };
+        assert!(restored.contains(whole), "{arguments}: {restored}");
+    }
+}
