@@ -4031,7 +4031,9 @@ fn short_reports_that_do_not_fit_are_held_back_not_cut() {
         .map(|n| Waited::Finished(info(n), ToolResult::success(format!("r{n}")).into()))
         .collect();
     let mut restored = Vec::new();
-    let result = super::wait::render_wait(items, false, 600, 60, |info, _| restored.push(info.id));
+    let result = super::wait::render_wait(items, false, 600, 60, |info, ended| {
+        restored.push((info.id, ended))
+    });
     let out = output(&result);
     assert!(out.len() <= 60, "{} bytes: {out}", out.len());
     let meta = result.metadata().unwrap();
@@ -4045,7 +4047,18 @@ fn short_reports_that_do_not_fit_are_held_back_not_cut() {
             "{id} is listed as shown but is not whole in: {out}"
         );
     }
-    assert_eq!(held, restored, "{out}");
+    let restored_ids: Vec<String> = restored.iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(held, restored_ids, "{out}");
+    // Each held report is put back as it was, not empty or changed.
+    for (id, ended) in &restored {
+        let n = id.trim_start_matches("bg-");
+        assert_eq!(
+            ended.result,
+            ToolResult::success(format!("r{n}")),
+            "{id} was put back changed"
+        );
+        assert_eq!(ended.status, super::background::EndStatus::Finished);
+    }
     let mut all = [finished, held].concat();
     all.sort();
     assert_eq!(all, (1..=5).map(|n| format!("bg-{n}")).collect::<Vec<_>>());
@@ -4125,4 +4138,176 @@ fn an_agent_gets_one_task_tool_and_one_of_each_companion() {
         .map(|t| t.name())
         .collect();
     assert_eq!(names, vec!["task", "task_wait", "read", "task_cancel"]);
+}
+
+// ---- review round 6 ----
+
+fn render_ids(items: Vec<super::background::Waited>, timed_out: bool, limit: usize) -> ToolResult {
+    super::wait::render_wait(items, timed_out, 5, limit, |_, _| {})
+}
+
+#[test]
+fn a_timeout_that_collected_everything_adds_no_header() {
+    use super::background::{TaskInfo, Waited};
+    let info = TaskInfo {
+        id: "bg-1".into(),
+        agent: "a".into(),
+        model: "m".into(),
+    };
+    // The task finished just as the wait timed out: nothing is still
+    // running, so at 72 bytes the report gets the room, not the header.
+    let result = render_ids(
+        vec![Waited::Finished(
+            info,
+            ToolResult::success("the report".to_string()).into(),
+        )],
+        true,
+        72,
+    );
+    let out = output(&result);
+    assert_eq!(out, "[task bg-1 · finished]\nthe report");
+    assert_eq!(
+        result.metadata().unwrap()["finished"],
+        serde_json::json!(["bg-1"])
+    );
+    // With a task still running the header stays.
+    let items = vec![
+        Waited::Finished(
+            TaskInfo {
+                id: "bg-1".into(),
+                agent: "a".into(),
+                model: "m".into(),
+            },
+            ToolResult::success("r".to_string()).into(),
+        ),
+        Waited::Running(TaskInfo {
+            id: "bg-2".into(),
+            agent: "a".into(),
+            model: "m".into(),
+        }),
+    ];
+    let out = output(&render_ids(items, true, 400));
+    assert!(
+        out.starts_with("Stopped waiting after 5 s; 1 task(s)"),
+        "{out}"
+    );
+}
+
+#[test]
+fn wait_errors_fit_the_limit_with_their_display_prefix() {
+    use super::background::Waited;
+    let prefix = ToolResult::error(String::new()).to_string().len();
+    assert_eq!(prefix, 42);
+    for limit in [20, 41, 42, 43, 72, 100] {
+        // Every id unknown: an error.
+        let result = render_ids(
+            vec![
+                Waited::Unknown("bg-1".into()),
+                Waited::Unknown("bg-2".into()),
+            ],
+            false,
+            limit,
+        );
+        assert!(
+            result.to_string().len() <= limit,
+            "{limit}: {} bytes: {}",
+            result.to_string().len(),
+            result
+        );
+        if limit <= prefix {
+            assert!(result.is_success(), "{limit}: {result:?}");
+        } else {
+            assert!(!result.is_success(), "{limit}: {result:?}");
+        }
+        assert_eq!(
+            result.metadata().unwrap()["unknown"],
+            serde_json::json!(["bg-1", "bg-2"])
+        );
+    }
+    // A successful report's budget is not reduced by the prefix.
+    let items = vec![super::background::Waited::Finished(
+        super::background::TaskInfo {
+            id: "bg-1".into(),
+            agent: "a".into(),
+            model: "m".into(),
+        },
+        ToolResult::success("x".repeat(300)).into(),
+    )];
+    let out = output(&render_ids(items, false, 200));
+    assert_eq!(out.len(), 200, "{out}");
+}
+
+#[tokio::test]
+async fn wait_call_errors_fit_the_limit_too() {
+    let mut parent = Parent::new(
+        &Script::new(vec![]),
+        vec![def("w", "model: child\n", "w")],
+        no_models(),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    for limit in [20, 42, 43, 72] {
+        parent.agent.tool_ctx.compaction_config.max_output_chars = limit;
+        parent.agent.attach_task_tools();
+        let result = parent.wait(serde_json::json!({"ids": []})).await;
+        assert!(
+            result.to_string().len() <= limit,
+            "{limit}: {}",
+            result.to_string()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
+    for command in ["input", "trace", "regenerate"] {
+        let held = Arc::new(AtomicBool::new(false));
+        let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+        let mut parent = Parent::new(
+            &Script::new(vec![]),
+            vec![def("slow", "model: slow\n", "s")],
+            models_on(&[("slow", &child)]),
+            WITH_WAIT,
+            ClaimManager::new(),
+        );
+        parent.agent.attach_task_tools();
+        let turn = CancellationToken::new();
+        parent
+            .agent
+            .set_state(InternalAgentState::Processing {
+                task_name: "tools".to_string(),
+                tools_exec_at: chrono::Utc::now(),
+                cancellation_token: turn.clone(),
+            })
+            .await;
+        let request = match command {
+            "input" => crate::agent::AgentRequest::SendUserInput {
+                input: "next".to_string(),
+            },
+            "trace" => crate::agent::AgentRequest::SendTrace { messages: vec![] },
+            _ => crate::agent::AgentRequest::Regenerate,
+        };
+        let (backchannel, _answer) = tokio::sync::oneshot::channel();
+        parent
+            .agent
+            .handle_command(crate::agent::protocol::SentCommand {
+                command: request,
+                backchannel,
+            })
+            .await
+            .unwrap();
+        assert!(turn.is_cancelled(), "{command}: the step's token");
+        // A launch of that step is refused after it.
+        let params: TaskParams = serde_json::from_value(
+            serde_json::json!({"agent": "slow", "task": "t", "background": true}),
+        )
+        .unwrap();
+        let result = parent.task_tool().execute(params, Some(turn.clone())).await;
+        assert!(
+            result.metadata().and_then(|m| m.get("task_id")).is_none(),
+            "{command}: {result:?}"
+        );
+        assert!(parent.task_tool().subagents().pending().is_empty());
+    }
 }

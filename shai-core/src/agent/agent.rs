@@ -725,6 +725,7 @@ impl AgentCore {
                     Ok(AgentResponse::Ack)
                 }),
             AgentRequest::Regenerate => {
+                self.cancel_turn_token();
                 self.stop_background_subagents("the turn was regenerated")
                     .await;
                 self.handle_event(InternalAgentEvent::CancelTask)
@@ -767,6 +768,7 @@ impl AgentCore {
                 // A new turn: the background subagents of the one before go,
                 // even when the agent is between steps (Running), where
                 // `CancelTask` does nothing.
+                self.cancel_turn_token();
                 self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
@@ -791,6 +793,7 @@ impl AgentCore {
                     })
             }
             AgentRequest::SendTrace { messages } => {
+                self.cancel_turn_token();
                 self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
@@ -887,6 +890,7 @@ impl AgentCore {
                 | InternalAgentState::Completed { .. }
                 | InternalAgentState::Failed { .. }
         ) {
+            self.cancel_turn_token();
             self.stop_background_subagents("the turn ended").await;
         }
         let old_state = self.state.to_public();
