@@ -89,6 +89,13 @@ pub struct Subagents {
     running: AtomicUsize,
     state: Mutex<State>,
     changed: Notify,
+    /// Held from storing a finished result until its `on_end` has returned,
+    /// and by `cancel_all` while it empties the registry: a turn cleanup
+    /// either runs before the result is stored, and the end notice then
+    /// finds it not kept, or waits until the notice is out, so a notice
+    /// never offers a report that cleanup has already discarded. `on_end`
+    /// runs under this lock, never under the registry lock.
+    notices: Mutex<()>,
     /// Test only: when set, a new turn (new input, a trace, regenerate)
     /// stops between cancelling the tool step's token and sweeping the
     /// background subagents, so a test can try a launch of that step there.
@@ -207,6 +214,7 @@ impl Subagents {
             running: AtomicUsize::new(0),
             state: Mutex::new(State::default()),
             changed: Notify::new(),
+            notices: Mutex::new(()),
             #[cfg(test)]
             pause_before_sweep: Mutex::new(None),
         }
@@ -266,7 +274,9 @@ impl Subagents {
     /// called once the id exists and before the task can run, so that what
     /// it announces comes before anything the task does. `on_end` is called
     /// with the result once it has ended, and whether the result was kept
-    /// for `task_wait`: it is not when a cancel removed the task first.
+    /// for `task_wait` when the notice goes out: it is not when a cancel or
+    /// the turn cleanup removed the task first. The notice goes out before
+    /// turn cleanup can remove a kept result.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn<F, Fut>(
         self: &Arc<Self>,
@@ -312,6 +322,7 @@ impl Subagents {
         // The task does not keep the session alive: when the session goes,
         // `Drop` below cancels it and its result has nowhere to go.
         let owner = Arc::downgrade(self);
+        let notices_owner = Arc::downgrade(self);
         let future = run(cancel);
         let ended = info.clone();
         tokio::spawn(async move {
@@ -321,6 +332,16 @@ impl Subagents {
             // it for `task_wait` instead of dropping it. A cancel that came
             // before has removed the task: the cancel won, and the result is
             // not kept (nor offered).
+            //
+            // Held through the end notice, so turn cleanup (`cancel_all`)
+            // cannot discard a kept result between storing it and the
+            // notice that offers it: cleanup that gets here first has
+            // removed the task, and the result is not kept; cleanup that
+            // comes later waits until the notice is out.
+            let notices = notices_owner.upgrade();
+            let _ordered = notices
+                .as_ref()
+                .map(|owner| owner.notices.lock().unwrap_or_else(|p| p.into_inner()));
             let retained = owner
                 .upgrade()
                 .is_some_and(|owner| owner.finish(key, result.clone()));
@@ -495,6 +516,8 @@ impl Subagents {
     /// Cancel every task still running and forget every result not
     /// collected. Returns the tasks that were still running.
     pub fn cancel_all(&self) -> Vec<TaskInfo> {
+        // Ordered with storing a result and its end notice (see `notices`).
+        let _ordered = self.notices.lock().unwrap_or_else(|p| p.into_inner());
         let tasks = {
             let mut state = self.lock();
             std::mem::take(&mut state.tasks)
@@ -1353,5 +1376,103 @@ mod tests {
             );
             subagents.cancel_all();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn turn_cleanup_waits_until_the_end_notice_is_out() {
+        // The result is stored, and its end notice is held back until the
+        // test lets it go. Turn cleanup meanwhile must not discard the
+        // report before the notice that offers it is out.
+        let subagents = Arc::new(Subagents::new(4));
+        let slot = subagents.try_acquire().unwrap();
+        let seen = Arc::new(Mutex::new(None));
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let resume_rx = Mutex::new(resume_rx);
+        let log = seen.clone();
+        subagents
+            .spawn(
+                "a",
+                "m",
+                slot,
+                &CancellationToken::new(),
+                |_| {},
+                |_| async move { ok("done") },
+                move |_, _, retained| {
+                    *log.lock().unwrap() = Some(retained);
+                    reached_tx.send(()).unwrap();
+                    let _ = resume_rx.lock().unwrap().recv();
+                },
+            )
+            .unwrap();
+        tokio::task::spawn_blocking(move || reached_rx.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the end notice was not reached");
+        let cleanup = {
+            let subagents = subagents.clone();
+            tokio::task::spawn_blocking(move || subagents.cancel_all())
+        };
+        // Cleanup cannot get past the notice: the report is still there.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !cleanup.is_finished(),
+            "turn cleanup ran while the end notice was held back"
+        );
+        assert_eq!(subagents.pending().len(), 1, "the report was discarded");
+        resume_tx.send(()).unwrap();
+        let stopped = tokio::time::timeout(Duration::from_secs(5), cleanup)
+            .await
+            .expect("turn cleanup did not finish after the notice")
+            .unwrap();
+        // It had ended already, so cleanup reports nothing stopped, and the
+        // uncollected report goes with the turn.
+        assert!(stopped.is_empty(), "{stopped:?}");
+        assert!(subagents.pending().is_empty());
+        assert_eq!(*seen.lock().unwrap(), Some(true), "the notice offers it");
+    }
+
+    #[tokio::test]
+    async fn turn_cleanup_before_the_result_is_stored_leaves_nothing_to_offer() {
+        let subagents = Arc::new(Subagents::new(4));
+        let slot = subagents.try_acquire().unwrap();
+        let ends = Arc::new(Mutex::new(Vec::new()));
+        let (log, hooked) = (ends.clone(), subagents.clone());
+        let (go, gone) = tokio::sync::oneshot::channel::<()>();
+        subagents
+            .spawn(
+                "a",
+                "m",
+                slot,
+                &CancellationToken::new(),
+                |_| {},
+                move |_| async move {
+                    let _ = gone.await;
+                    EndedAfter {
+                        result: ok("late"),
+                        // Turn cleanup runs after the subagent has returned
+                        // and before its result is stored.
+                        hook: Box::new(move || {
+                            hooked.cancel_all();
+                        }),
+                    }
+                },
+                move |_, _, retained| log.lock().unwrap().push(retained),
+            )
+            .unwrap();
+        go.send(()).unwrap();
+        for _ in 0..200 {
+            if !ends.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            *ends.lock().unwrap(),
+            vec![false],
+            "the notice offers nothing"
+        );
+        assert!(subagents.pending().is_empty());
+        assert_eq!(subagents.running(), 0);
     }
 }

@@ -4660,14 +4660,37 @@ async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
     for command in ["input", "trace", "regenerate"] {
         let held = Arc::new(AtomicBool::new(false));
         let child = Script::with_replies(vec![Reply::HoldUntilDropped(held.clone())]);
+        let quick = Script::new(vec![text("done")]);
         let mut parent = Parent::new(
             &Script::new(vec![]),
-            vec![def("slow", "model: slow\n", "s")],
-            models_on(&[("slow", &child)]),
+            vec![
+                def("slow", "model: slow\n", "s"),
+                def("quick", "model: quick\n", "q"),
+            ],
+            models_on(&[("slow", &child), ("quick", &quick)]),
             WITH_WAIT,
             ClaimManager::new(),
         );
         parent.agent.attach_task_tools();
+        // A finished report nobody collected yet, from before the new turn:
+        // the sweep at the end of the new turn's start removes it, so it
+        // shows whether the sweep has run.
+        let seeded = task_id(
+            &parent
+                .spawn(serde_json::json!({"agent": "quick", "task": "t", "background": true}))
+                .await,
+        );
+        let subagents = parent.task_tool().subagents().clone();
+        wait_for(|| subagents.running() == 0).await;
+        assert_eq!(
+            subagents
+                .pending()
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            vec![seeded.clone()],
+            "{command}: the seeded report"
+        );
         let turn = CancellationToken::new();
         parent
             .agent
@@ -4701,7 +4724,6 @@ async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
             .find(|t| t.as_any().is::<TaskTool>())
             .cloned()
             .unwrap();
-        let subagents = parent.task_tool().subagents().clone();
         let (backchannel, _answer) = tokio::sync::oneshot::channel();
         let step = turn.clone();
         let launch = async {
@@ -4714,7 +4736,11 @@ async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
                 )
                 .await;
             let launched_between = result.metadata().and_then(|m| m.get("task_id")).is_some();
-            let pending_between = subagents.pending().len();
+            let pending_between = subagents
+                .pending()
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>();
             pause.resume.notify_one();
             (cancelled_between, launched_between, pending_between, result)
         };
@@ -4738,7 +4764,14 @@ async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
             !launched_between,
             "{command}: a launch between the cancel and the sweep was accepted: {between:?}"
         );
-        assert_eq!(pending_between, 0, "{command}: {between:?}");
+        // The sweep has not run yet: the seeded report is still there, and
+        // the refused launch added nothing. A sweep before the cancel would
+        // have removed it.
+        assert_eq!(
+            pending_between,
+            vec![seeded.clone()],
+            "{command}: {between:?}"
+        );
         assert!(turn.is_cancelled(), "{command}: the step's token");
         // A launch of that step is refused after it.
         let params: TaskParams = serde_json::from_value(
@@ -4750,9 +4783,79 @@ async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
             result.metadata().and_then(|m| m.get("task_id")).is_none(),
             "{command}: {result:?}"
         );
+        // The sweep ran: the seeded report is gone.
         assert!(parent.task_tool().subagents().pending().is_empty());
         assert_eq!(parent.task_tool().subagents().running(), 0, "{command}");
     }
+}
+
+// At a limit of one, dropping a blocking `task` call asks its subagent to
+// stop but does not wait for it: the subagent keeps its place in the
+// running count until it has exited, so the next call is refused while it
+// is still running, and goes through once it has exited.
+#[tokio::test]
+async fn a_dropped_blocking_call_keeps_its_slot_until_the_child_exits() {
+    let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let slow = Script::with_replies(vec![Reply::HoldUntilDropped(dropped.clone())]);
+    let quick = Script::new(vec![text("done")]);
+    let parent = Parent::new(
+        &Script::new(vec![]),
+        vec![
+            def("slow", "model: slow\n", "s"),
+            def("quick", "model: quick\n", "q"),
+        ],
+        models_on(&[("slow", &slow), ("quick", &quick)]),
+        WITH_WAIT,
+        ClaimManager::new(),
+    );
+    parent.agent.attach_task_tools();
+    parent.task_tool().set_max_running(1);
+    let subagents = parent.task_tool().subagents().clone();
+    let params: TaskParams =
+        serde_json::from_value(serde_json::json!({"agent": "slow", "task": "t"})).unwrap();
+    {
+        let call = parent.task_tool().execute(params, None);
+        tokio::pin!(call);
+        tokio::select! {
+            _ = &mut call => panic!("the held subagent finished"),
+            _ = async {
+                wait_for(|| !slow.served().is_empty()).await;
+            } => {}
+        }
+        assert_eq!(subagents.running(), 1);
+        // `call` is dropped here, as when the parent's tool call is dropped.
+    }
+    // Right after the drop, before the subagent has exited: its place is
+    // still taken, and another call is refused.
+    assert!(
+        !dropped.load(std::sync::atomic::Ordering::SeqCst),
+        "the subagent exited before the check"
+    );
+    assert_eq!(
+        subagents.running(),
+        1,
+        "the slot was released before the child exited"
+    );
+    let params: TaskParams =
+        serde_json::from_value(serde_json::json!({"agent": "quick", "task": "t"})).unwrap();
+    let refused = parent.task_tool().execute(params, None).await;
+    assert!(
+        refused
+            .to_string()
+            .contains("subagent limit reached: 1 subagent"),
+        "{refused:?}"
+    );
+    assert!(quick.served().is_empty(), "the second call started a child");
+    // Once the subagent has exited, its place is free again.
+    wait_for(|| dropped.load(std::sync::atomic::Ordering::SeqCst)).await;
+    wait_for(|| subagents.running() == 0).await;
+    output(
+        &parent
+            .spawn(serde_json::json!({"agent": "quick", "task": "t"}))
+            .await,
+    );
+    assert_eq!(quick.served().len(), 1);
+    assert_eq!(subagents.running(), 0);
 }
 
 // A cancel that lands after the first check and the spawn, before the
