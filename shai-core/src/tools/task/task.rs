@@ -144,6 +144,8 @@ pub(crate) struct ChildHooks {
     controller: Arc<Mutex<Option<AgentController>>>,
     pub(crate) cancel_after_spawn: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) cancel_before_release: Arc<std::sync::atomic::AtomicBool>,
+    /// How many times the parent released a subagent to start.
+    pub(crate) releases_sent: Arc<std::sync::atomic::AtomicUsize>,
 }
 #[cfg(not(test))]
 #[derive(Clone, Default)]
@@ -172,6 +174,10 @@ pub struct TaskTool {
     pub(crate) cancel_after_spawn: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     pub(crate) cancel_before_release: Arc<std::sync::atomic::AtomicBool>,
+    /// How many times the parent released a subagent to start, so a test can
+    /// see whether a cancelled subagent was released.
+    #[cfg(test)]
+    pub(crate) releases_sent: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for TaskTool {
@@ -207,6 +213,8 @@ impl TaskTool {
             cancel_after_spawn: Default::default(),
             #[cfg(test)]
             cancel_before_release: Default::default(),
+            #[cfg(test)]
+            releases_sent: Default::default(),
         }
     }
 
@@ -235,6 +243,7 @@ impl TaskTool {
                 controller: self.last_child_controller.clone(),
                 cancel_after_spawn: self.cancel_after_spawn.clone(),
                 cancel_before_release: self.cancel_before_release.clone(),
+                releases_sent: self.releases_sent.clone(),
             }
         }
         #[cfg(not(test))]
@@ -1317,6 +1326,10 @@ async fn run_subagent(
         cancel.cancel();
     }
     let _ = release.send(());
+    #[cfg(test)]
+    hooks
+        .releases_sent
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(test)]
     if hooks
         .cancel_before_release

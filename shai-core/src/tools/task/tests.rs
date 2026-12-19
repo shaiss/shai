@@ -4759,7 +4759,10 @@ async fn a_new_turn_closes_the_tool_step_before_sweeping_it() {
 // subagent is released: the second check sees it and the subagent is
 // dropped unstarted, so it never asks its model. The test-only seam cancels
 // the token right after the spawn and holds the parent briefly after the
-// release, so a subagent that was released would get to ask.
+// release, so a subagent that was released would get to ask. The subagent
+// also checks the token itself once released, so "never asked" alone would
+// hold even if the parent released it; the test also counts the releases
+// the parent sent and checks that none was sent.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_right_after_the_spawn_never_lets_the_child_ask() {
@@ -4786,6 +4789,14 @@ async fn a_cancel_right_after_the_spawn_never_lets_the_child_ask() {
         assert!(result.to_string().contains("was cancelled"), "{result}");
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(child.served().is_empty(), "the subagent asked its model");
+        assert_eq!(
+            parent
+                .task_tool()
+                .releases_sent
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the parent released the subagent"
+        );
         assert_eq!(parent.task_tool().subagents().running(), 0);
     }
 }
