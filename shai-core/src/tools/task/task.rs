@@ -779,6 +779,8 @@ impl TaskTool {
         // Invalidated however the call ends: before it returns, or when it
         // is dropped (cancelled).
         let reset = ReadCacheReset::new(link);
+        // The slot goes with the subagent: it is given back when the
+        // subagent exits, even if this call is dropped before that.
         let outcome = run_subagent(
             &self.hooks(),
             def,
@@ -788,9 +790,9 @@ impl TaskTool {
             first_message(&params),
             cancel.clone(),
             false,
+            Some(slot),
         )
         .await;
-        drop(slot);
         // Done before the result reaches the parent, so its next `read`
         // cannot be served from before the subagent's edits.
         reset.reset().await;
@@ -865,6 +867,8 @@ impl TaskTool {
                     goal,
                     cancel.clone(),
                     true,
+                    // Held by the background task until it ends.
+                    None,
                 )
                 .await;
                 reset.reset().await;
@@ -1199,11 +1203,13 @@ async fn run_subagent(
     goal: String,
     cancel: CancellationToken,
     background: bool,
+    slot: Option<super::background::Slot>,
 ) -> Outcome {
     let label = chosen.label();
     // Stopped before it could start (a background task whose turn ended
     // before its worker ran): no subagent is built, nothing is asked.
     if cancel.is_cancelled() {
+        // No subagent is started: its place is free again (`slot` dropped).
         return Outcome::Error(format!("subagent '{}' was cancelled", def.name));
     }
 
@@ -1282,7 +1288,12 @@ async fn run_subagent(
     // released and drops it unstarted.
     let (release, start_gate) = tokio::sync::oneshot::channel::<()>();
     let started = cancel.clone();
+    // For a blocking call, the subagent holds the place in the running
+    // count until it exits, even if the caller is dropped first (which
+    // only asks the subagent to stop). A background call's place is held
+    // by its background task instead (`slot` is `None` here).
     let run = tokio::spawn(async move {
+        let _slot = slot;
         if start_gate.await.is_err() || started.is_cancelled() {
             return Err(crate::agent::AgentError::ExecutionError(
                 "subagent cancelled before it started".to_string(),
