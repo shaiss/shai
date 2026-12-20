@@ -25,12 +25,9 @@ pub struct CoderBrain {
     pub system_prompt_template: String,
     pub temperature: f32,
     pub cached_prompt: Option<String>,
-    /// Sent as `reasoning_effort` on every request when set.
+    /// Sent as `reasoning_effort` on every request when set. When `None`,
+    /// the session level from `--effort` or `/effort` is sent instead.
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// When true, [`Self::reasoning_effort`] is used as-is (including `None`)
-    /// and the session level from [`ThinkerContext`] is ignored. Subagents
-    /// pin this so they do not inherit the parent session's `/effort`.
-    reasoning_effort_pinned: bool,
 }
 
 impl CoderBrain {
@@ -43,7 +40,6 @@ impl CoderBrain {
             temperature: 0.0,
             cached_prompt: None,
             reasoning_effort: None,
-            reasoning_effort_pinned: false,
         }
     }
 
@@ -61,30 +57,29 @@ impl CoderBrain {
             temperature,
             cached_prompt: None,
             reasoning_effort: None,
-            reasoning_effort_pinned: false,
         }
     }
 
     /// Ask the model for this reasoning effort (`None`: do not ask).
     ///
-    /// Pins the value: a later session `/effort` does not override it.
+    /// Sets [`Self::reasoning_effort`]. A `Some` value is sent as-is and is
+    /// not overridden by the session `/effort`; `None` lets the session
+    /// level apply.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = effort;
-        self.reasoning_effort_pinned = true;
         self
     }
 
-    /// Effort sent on the next request: a pinned brain value wins, otherwise
-    /// the session level from the thinker context.
+    /// Effort sent on the next request: the brain's own
+    /// [`Self::reasoning_effort`] wins when set, otherwise the session level
+    /// from the thinker context.
     pub(crate) fn effective_reasoning_effort(
         &self,
         session: Option<ThinkingLevel>,
     ) -> Option<ReasoningEffort> {
-        if self.reasoning_effort_pinned {
-            self.reasoning_effort.clone()
-        } else {
-            session.map(ThinkingLevel::reasoning_effort)
-        }
+        self.reasoning_effort
+            .clone()
+            .or_else(|| session.map(ThinkingLevel::reasoning_effort))
     }
 }
 

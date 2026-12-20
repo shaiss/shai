@@ -759,6 +759,8 @@ mod tests {
 
         assert_eq!(ThinkingLevel::Off.as_str(), "off");
         assert_eq!(ThinkingLevel::Minimal.as_str(), "minimal");
+        assert_eq!(ThinkingLevel::Off.to_string(), "off");
+        assert_eq!(ThinkingLevel::Minimal.to_string(), "minimal");
         assert_eq!(ThinkingLevel::Low.to_string(), "low");
         assert_eq!(ThinkingLevel::Medium.to_string(), "medium");
         assert_eq!(ThinkingLevel::High.to_string(), "high");

@@ -318,7 +318,7 @@ if __name__ == "__main__":
 }
 
 #[test]
-fn session_effort_applies_unless_the_brain_pins_one() {
+fn session_effort_applies_unless_the_brain_sets_one() {
     use crate::tools::task::ThinkingLevel;
     use openai_dive::v1::resources::shared::ReasoningEffort;
 
@@ -334,18 +334,56 @@ fn session_effort_applies_unless_the_brain_pins_one() {
         Some(ReasoningEffort::None)
     );
 
-    let pinned = CoderBrain::new(llm.clone(), "m".to_string())
+    let set = CoderBrain::new(llm.clone(), "m".to_string())
         .with_reasoning_effort(Some(ReasoningEffort::Low));
     assert_eq!(
-        pinned.effective_reasoning_effort(Some(ThinkingLevel::High)),
+        set.effective_reasoning_effort(Some(ThinkingLevel::High)),
         Some(ReasoningEffort::Low)
     );
 
-    let pinned_unset = CoderBrain::new(llm, "m".to_string()).with_reasoning_effort(None);
+    // `with_reasoning_effort(None)` leaves the field unset, so the session
+    // level applies.
+    let unset = CoderBrain::new(llm, "m".to_string()).with_reasoning_effort(None);
     assert_eq!(
-        pinned_unset.effective_reasoning_effort(Some(ThinkingLevel::High)),
-        None
+        unset.effective_reasoning_effort(Some(ThinkingLevel::High)),
+        Some(ReasoningEffort::High)
     );
+}
+
+#[test]
+fn directly_set_reasoning_effort_wins_and_is_sent_without_session_effort() {
+    use crate::tools::task::ThinkingLevel;
+    use openai_dive::v1::resources::shared::ReasoningEffort;
+
+    let llm = Arc::new(LlmClient::ollama("http://127.0.0.1:9/v1".to_string()));
+    let mut brain = CoderBrain::new(llm, "m".to_string());
+    brain.reasoning_effort = Some(ReasoningEffort::Low);
+
+    assert_eq!(
+        brain.effective_reasoning_effort(Some(ThinkingLevel::High)),
+        Some(ReasoningEffort::Low)
+    );
+    assert_eq!(
+        brain.effective_reasoning_effort(None),
+        Some(ReasoningEffort::Low)
+    );
+}
+
+#[test]
+fn coder_brain_can_be_built_with_a_struct_literal() {
+    let llm = Arc::new(LlmClient::ollama("http://127.0.0.1:9/v1".to_string()));
+    // Every field is public, so callers outside the crate can still build a
+    // `CoderBrain` with a struct literal.
+    let brain = CoderBrain {
+        llm,
+        model: "m".to_string(),
+        system_prompt_template: "{{CODER_BASE_PROMPT}}".to_string(),
+        temperature: 0.0,
+        cached_prompt: None,
+        reasoning_effort: None,
+    };
+    assert_eq!(brain.model, "m");
+    assert_eq!(brain.reasoning_effort, None);
 }
 
 #[tokio::test]
