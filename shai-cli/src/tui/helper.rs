@@ -32,6 +32,14 @@ fn format_binding(binding: &KeyBinding) -> String {
 
 impl HelpArea {
     fn helper_msg(&self) -> String {
+        let catalog = CommandRegistry::discover_custom_commands();
+        self.helper_msg_with_catalog(&catalog)
+    }
+
+    fn helper_msg_with_catalog(
+        &self,
+        catalog: &shai_core::tools::prompts::commands::SlashCommandCatalog,
+    ) -> String {
         let mut lines: Vec<String> = vec![
             "  ? to print help      tap esc twice to clear input".to_string(),
             "  / for commands       tap esc while agent is running to cancel".to_string(),
@@ -51,6 +59,23 @@ impl HelpArea {
                 format!("{}{}", cmd.name, args_suffix),
                 cmd.description
             ));
+        }
+
+        if !catalog.commands().is_empty() {
+            lines.push(String::new());
+            lines.push("  Custom commands:".to_string());
+            for cmd in catalog.commands() {
+                let hint_suffix = match &cmd.argument_hint {
+                    Some(hint) if !hint.is_empty() => format!(" {hint}"),
+                    _ => String::new(),
+                };
+                let left = format!("/{}{} ({})", cmd.name, hint_suffix, cmd.source.label());
+                if cmd.description.is_empty() {
+                    lines.push(format!("  {left}"));
+                } else {
+                    lines.push(format!("  {:<24} {}", left, cmd.description));
+                }
+            }
         }
 
         lines.push(String::new());
@@ -107,5 +132,40 @@ impl HelpArea {
         let x = helper_text.into_text().unwrap();
         let x = x.style(Style::default().fg(palette.input_text));
         f.render_widget(x, area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_renders_custom_commands_section() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let user = tmp.path().join("user");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            user.join("review.md"),
+            "---\ndescription: Review code changes\nargument-hint: <file>\n---\nReview $1\n",
+        )
+        .unwrap();
+        std::fs::write(project.join("deploy.md"), "Deploy checklist").unwrap();
+
+        let builtins: Vec<&str> = CommandRegistry::commands().iter().map(|c| c.name).collect();
+        let catalog = shai_core::tools::prompts::commands::SlashCommandCatalog::discover_in(
+            Some(&user),
+            Some(&project),
+            &builtins,
+        );
+
+        let help = HelpArea::new();
+        let msg = help.helper_msg_with_catalog(&catalog);
+        assert!(msg.contains("Available Commands:"));
+        assert!(msg.contains("Custom commands:"));
+        assert!(msg.contains("/review <file> (user)"));
+        assert!(msg.contains("Review code changes"));
+        assert!(msg.contains("/deploy (project)"));
     }
 }
