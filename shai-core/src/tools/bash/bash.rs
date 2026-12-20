@@ -1,8 +1,10 @@
+use super::shell::{missing_shell_error, resolve_shell};
 use super::structs::{resolve_timeout_secs, BashToolConfig, BashToolParams};
 use crate::tools::env_scrub::secret_env_names;
 use crate::tools::{tool, ToolResult};
 use serde_json::json;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,7 +38,8 @@ const DROP_KILL_GRACE: Duration = Duration::from_millis(100);
 /// the same grace period as its descendants and can run its TERM and EXIT
 /// traps. `kill_on_drop` is deliberately not set on unix: it would SIGKILL
 /// bash as soon as `child` drops, right after this guard fires, and skip that
-/// grace period. It is only set on non-unix targets, which have no guard.
+/// grace period. Windows uses [`super::job::WindowsJobGuard`] the same way
+/// (no `kill_on_drop` while the job is armed).
 /// Drop is synchronous, so SIGTERM is sent immediately and
 /// the SIGKILL follows from a short-lived thread, which works even if the
 /// runtime is already shutting down.
@@ -138,7 +141,10 @@ impl BashTool {
         &self.config
     }
 
-    async fn kill_process_group(child: &mut tokio::process::Child) {
+    async fn kill_process_group(
+        child: &mut tokio::process::Child,
+        #[cfg(windows)] job: &super::job::WindowsJobGuard,
+    ) {
         #[cfg(unix)]
         {
             if let Some(pid) = child.id() {
@@ -148,6 +154,13 @@ impl BashTool {
                     libc::kill(-(pid as i32), libc::SIGKILL);
                 }
             }
+        }
+
+        #[cfg(windows)]
+        {
+            // Terminate the whole Job Object tree so descendants holding pipes
+            // die immediately; then reap the direct child.
+            job.terminate();
         }
 
         let _ = child.kill().await;
@@ -276,8 +289,10 @@ impl BashTool {
 
         let effective_timeout = resolve_timeout_secs(params.timeout, &self.config);
 
-        let mut cmd = Command::new("bash");
-        cmd.args(["-c", &params.command]);
+        let shell = resolve_shell()
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        let mut cmd = Command::new(shell.program());
+        shell.apply_args(&mut cmd, &params.command);
 
         if let Some(working_dir) = &params.working_dir {
             cmd.current_dir(working_dir);
@@ -296,16 +311,25 @@ impl BashTool {
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
 
-        // Unix relies on `ProcessGroupGuard` (see its docs); elsewhere this is
-        // the only cleanup when the future is dropped.
-        #[cfg(not(unix))]
+        // Unix: `ProcessGroupGuard`. Windows: `WindowsJobGuard`. Neither sets
+        // `kill_on_drop` while the guard is armed — that would race the
+        // group/job cleanup. Other targets keep kill_on_drop as the only
+        // abandoned-future cleanup.
+        #[cfg(not(any(unix, windows)))]
         cmd.kill_on_drop(true);
 
         #[cfg(unix)]
         cmd.process_group(0);
 
-        let mut child = cmd.spawn()?;
-        // Declared after `child` so it drops first and signals the whole group.
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(missing_shell_error().into());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        // Declared after `child` so the guard drops first and tears down the
+        // whole process group / job before `child` is dropped.
         #[cfg(unix)]
         let mut group_guard = ProcessGroupGuard::new(child.id());
         #[cfg(unix)]
@@ -315,6 +339,11 @@ impl BashTool {
             // anything on drop, so make sure bash itself is killed.
             let _ = child.start_kill();
         }
+        // Declared after `child` so it drops first and closes the job (killing
+        // the tree while still armed). Assignment failure leaves the guard
+        // disarmed; kill_process_group then falls back to `child.kill()`.
+        #[cfg(windows)]
+        let mut job_guard = super::job::WindowsJobGuard::attach(&child);
 
         // Test hook: simulate an error on one of the `?` paths after spawn.
         #[cfg(all(test, unix))]
@@ -360,6 +389,8 @@ impl BashTool {
                 // Normal exit: leave any intentionally backgrounded children alone.
                 #[cfg(unix)]
                 group_guard.disarm();
+                #[cfg(windows)]
+                job_guard.disarm();
                 // Process exited: wait for readers to finish draining the pipes.
                 // Still bound the wait so a leaked descendant cannot hang us forever.
                 Self::finish_readers(&mut stdout_task, &mut stderr_task, Duration::from_millis(200)).await;
@@ -367,17 +398,31 @@ impl BashTool {
                 Ok((Self::snapshot(&stdout_buf), Self::snapshot(&stderr_buf), exit_code))
             }
             _ = cancel_future => {
-                Self::kill_process_group(&mut child).await;
+                Self::kill_process_group(
+                    &mut child,
+                    #[cfg(windows)]
+                    &job_guard,
+                )
+                .await;
                 #[cfg(unix)]
                 group_guard.disarm();
+                #[cfg(windows)]
+                job_guard.disarm();
                 Self::finish_readers(&mut stdout_task, &mut stderr_task, Duration::from_millis(200)).await;
                 Err("Command was cancelled by user".into())
             }
             timed_out = timeout_future => {
                 let timeout_secs = timed_out.expect("timeout_future only completes with Some");
-                Self::kill_process_group(&mut child).await;
+                Self::kill_process_group(
+                    &mut child,
+                    #[cfg(windows)]
+                    &job_guard,
+                )
+                .await;
                 #[cfg(unix)]
                 group_guard.disarm();
+                #[cfg(windows)]
+                job_guard.disarm();
                 Self::finish_readers(&mut stdout_task, &mut stderr_task, Duration::from_millis(200)).await;
                 let stdout_output = Self::snapshot(&stdout_buf);
                 let stderr_output = Self::snapshot(&stderr_buf);
