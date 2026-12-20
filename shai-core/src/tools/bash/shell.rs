@@ -69,10 +69,18 @@ impl ResolvedShell {
 /// Wrap a command so PowerShell reports native and cmdlet failures as its
 /// process exit code. PowerShell otherwise exits 0 after a failed native
 /// program unless the script calls `exit`.
+///
+/// The command is placed on its own line so a trailing `#` comment cannot
+/// comment out the exit-code tail. `$LASTEXITCODE` is cleared first, and a
+/// later successful command is not failed just because an earlier native
+/// command left a nonzero code: only `$?` of the last statement decides
+/// whether to exit. The command stays at top level rather than inside
+/// `& { ... }`, because on pwsh a failing native command inside a script
+/// block leaves `$?` true after the block returns.
 #[cfg(any(windows, test))]
 fn powershell_command(command: &str) -> String {
     format!(
-        "& {{ {command} }}; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }} elseif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}"
+        "$global:LASTEXITCODE = 0\n{command}\nif (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}"
     )
 }
 
@@ -801,9 +809,23 @@ mod tests {
         assert_eq!(args[1], OsStr::new("-NonInteractive"));
         assert_eq!(args[2], OsStr::new("-Command"));
         let script = args[3].to_string_lossy();
-        assert!(script.contains("& { cargo test }"), "{script}");
-        assert!(script.contains("$LASTEXITCODE"), "{script}");
+        assert!(script.starts_with("$global:LASTEXITCODE = 0\n"), "{script}");
+        assert!(script.contains("\ncargo test\n"), "{script}");
+        assert!(script.contains("if (-not $?)"), "{script}");
+        assert!(!script.contains("elseif ($LASTEXITCODE)"), "{script}");
+        assert!(!script.contains("& {"), "{script}");
         assert!(script.contains("exit 1"), "{script}");
+
+        // A trailing comment must stay on the command line, not swallow the
+        // exit-code tail.
+        let mut commented = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut commented, "Write-Output ok # comment");
+        let commented_args: Vec<&OsStr> = commented.as_std().get_args().collect();
+        let commented_script = commented_args[3].to_string_lossy();
+        assert!(
+            commented_script.contains("\nWrite-Output ok # comment\nif (-not $?)"),
+            "{commented_script}"
+        );
     }
 
     #[test]

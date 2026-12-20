@@ -116,45 +116,43 @@ fn set_kill_on_close(job: HANDLE, enabled: bool) -> bool {
 /// RAII Job Object: while armed, dropping closes the handle and Windows
 /// kills every process still assigned to the job.
 pub(crate) struct WindowsJobGuard {
-    /// `Some` while armed (KILL_ON_JOB_CLOSE set). `None` after disarm or
-    /// when create/assign failed.
+    /// `Some` while armed (KILL_ON_JOB_CLOSE set). `None` after disarm.
     handle: Option<HANDLE>,
 }
 
 impl WindowsJobGuard {
     /// Create an anonymous job, enable kill-on-close, and assign `child`.
     ///
-    /// On any failure (including an already-exited child), returns a disarmed
-    /// guard; the caller should fall back to `child.kill()`.
-    pub(crate) fn attach(child: &tokio::process::Child) -> Self {
+    /// The child is still suspended when this runs. Any failure is returned
+    /// so the caller can kill the suspended process instead of resuming an
+    /// untracked tree.
+    pub(crate) fn attach(child: &tokio::process::Child) -> Result<Self, String> {
         let Some(raw) = child.raw_handle() else {
-            return Self { handle: None };
+            return Err("Windows shell exited before Job Object attach".into());
         };
 
         let job: HANDLE = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
         if job.is_null() {
-            return Self { handle: None };
+            return Err("failed to create Windows Job Object".into());
         }
 
         if !set_kill_on_close(job, true) {
             unsafe {
                 CloseHandle(job);
             }
-            return Self { handle: None };
+            return Err("failed to configure Windows Job Object".into());
         }
 
         let process = raw as HANDLE;
         let assigned: BOOL = unsafe { AssignProcessToJobObject(job, process) };
         if assigned == 0 {
-            // Child may have already exited, or the process is already in a
-            // job that forbids nesting. Do not panic — fall back to kill().
             unsafe {
                 CloseHandle(job);
             }
-            return Self { handle: None };
+            return Err("failed to assign Windows shell to Job Object".into());
         }
 
-        Self { handle: Some(job) }
+        Ok(Self { handle: Some(job) })
     }
 
     /// Immediately terminate every process in the job (timeout / cancel).

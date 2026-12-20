@@ -838,6 +838,52 @@ mod windows_job_object {
         );
     }
 
+    fn windows_powershell_shell() -> crate::tools::bash::shell::ResolvedShell {
+        crate::tools::bash::shell::ResolvedShell::PowerShell(
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        )
+    }
+
+    #[tokio::test]
+    async fn powershell_wrapper_success_after_native_failure_is_success() {
+        let shell = windows_powershell_shell();
+        let mut cmd = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut cmd, "cmd.exe /c exit 7; Write-Output ok");
+        let output = cmd.output().await.expect("powershell.exe should spawn");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "a successful cmdlet after a native failure must exit 0, got {:?} stdout={stdout} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.to_ascii_lowercase().contains("ok"), "{stdout}");
+    }
+
+    #[tokio::test]
+    async fn powershell_wrapper_allows_trailing_comment() {
+        let shell = windows_powershell_shell();
+        let mut cmd = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut cmd, "Write-Output ok # comment");
+        let output = cmd.output().await.expect("powershell.exe should spawn");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "trailing comment must not break the wrapper, got {:?} stdout={stdout} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(stdout.to_ascii_lowercase().contains("ok"), "{stdout}");
+    }
+
     #[tokio::test]
     async fn windows_basic_command_execution() {
         let (_wd_guard, wd) = isolated_dir();

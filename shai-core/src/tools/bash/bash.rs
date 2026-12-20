@@ -297,6 +297,12 @@ impl BashTool {
         shell.apply_args(&mut cmd, &params.command);
 
         if let Some(working_dir) = &params.working_dir {
+            // Check before spawn. On Windows a missing cwd makes CreateProcess
+            // fail with ERROR_DIRECTORY (os error 267, ErrorKind::NotADirectory),
+            // which must not be reported as a missing shell.
+            if !Path::new(working_dir).is_dir() {
+                return Err(format!("working directory does not exist: {working_dir}").into());
+            }
             cmd.current_dir(working_dir);
         }
 
@@ -315,7 +321,8 @@ impl BashTool {
 
         // Unix: `ProcessGroupGuard` (no `kill_on_drop`, so bash can run its
         // TERM trap). Windows keeps `kill_on_drop` so a dropped future still
-        // kills the direct child if Job Object attach fails. Other targets
+        // kills the direct child. Attach failure kills the suspended child
+        // immediately rather than resuming it. Other targets
         // use kill_on_drop as the only abandoned-future cleanup.
         #[cfg(not(unix))]
         cmd.kill_on_drop(true);
@@ -330,15 +337,20 @@ impl BashTool {
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
+            Err(err) => {
+                // A missing cwd can surface as NotFound on Unix or
+                // NotADirectory (ERROR_DIRECTORY) on Windows. Only a missing
+                // shell executable should become missing_shell_error().
                 if let Some(dir) = params.working_dir.as_deref() {
-                    if !Path::new(dir).exists() {
+                    if !Path::new(dir).is_dir() {
                         return Err(format!("working directory does not exist: {dir}").into());
                     }
                 }
-                return Err(missing_shell_error().into());
+                if err.kind() == ErrorKind::NotFound {
+                    return Err(missing_shell_error().into());
+                }
+                return Err(err.into());
             }
-            Err(err) => return Err(err.into()),
         };
         // Declared after `child` so the guard drops first and tears down the
         // whole process group / job before `child` is dropped.
@@ -352,10 +364,18 @@ impl BashTool {
             let _ = child.start_kill();
         }
         // Declared after `child` so it drops first and closes the job (killing
-        // the tree while still armed). Assignment failure leaves the guard
-        // disarmed; `kill_on_drop` and `child.kill()` still cover the direct child.
+        // the tree while still armed). The child is still suspended here: if
+        // attach fails, kill it instead of resuming an untracked process.
+        // `kill_on_drop` remains a backstop if this future is dropped.
         #[cfg(windows)]
-        let mut job_guard = super::job::WindowsJobGuard::attach(&child);
+        let mut job_guard = match super::job::WindowsJobGuard::attach(&child) {
+            Ok(guard) => guard,
+            Err(err) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err(err.into());
+            }
+        };
         #[cfg(windows)]
         {
             let resumed = child.id().is_some_and(super::job::resume_suspended_threads);
