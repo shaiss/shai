@@ -12,7 +12,7 @@ pub mod task;
 pub mod todo;
 pub mod types;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod test_proc;
 
 #[cfg(test)]
