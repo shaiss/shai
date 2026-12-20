@@ -562,10 +562,21 @@ impl AgentCore {
                         // stop. The channel itself is not waited on: the agent and
                         // its tools keep sender clones, so it does not close when
                         // the run ends.
-                        loop {
+                        // Only the events queued when the request arrived are
+                        // delivered. Events sent after that are not waited
+                        // for, so a sender that keeps going cannot keep this
+                        // loop from ending.
+                        let mut queued = rx.len();
+                        while queued > 0 {
                             match rx.try_recv() {
-                                Ok(event) => handler.handle_event(event).await,
-                                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                                Ok(event) => {
+                                    queued -= 1;
+                                    handler.handle_event(event).await;
+                                }
+                                // The missed events were part of the backlog.
+                                Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                                    queued = queued.saturating_sub(missed as usize);
+                                }
                                 Err(broadcast::error::TryRecvError::Empty)
                                 | Err(broadcast::error::TryRecvError::Closed) => break,
                             }

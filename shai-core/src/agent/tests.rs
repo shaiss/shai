@@ -531,29 +531,44 @@ mod event_drain {
         seen.lock().unwrap().clone()
     }
 
-    fn has_final_answer(events: &[AgentEvent]) -> bool {
-        events.iter().any(|e| {
-            matches!(e, AgentEvent::BrainResult { thought: Ok(m), .. }
+    fn count_final_answers(events: &[AgentEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(e, AgentEvent::BrainResult { thought: Ok(m), .. }
                 if matches!(m, ChatMessage::Assistant { content: Some(ChatMessageContent::Text(t)), .. } if t == "FINAL-ANSWER"))
-        })
+            })
+            .count()
     }
 
-    fn ended_completed(events: &[AgentEvent]) -> bool {
-        events.iter().any(|e| {
-            matches!(
-                e,
-                AgentEvent::StatusChanged {
-                    new_status: PublicAgentState::Completed { .. },
-                    ..
-                }
-            )
-        })
+    fn has_final_answer(events: &[AgentEvent]) -> bool {
+        count_final_answers(events) > 0
+    }
+
+    fn count_completed(events: &[AgentEvent]) -> usize {
+        events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    AgentEvent::StatusChanged {
+                        new_status: PublicAgentState::Completed { .. },
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    fn count_notices(events: &[AgentEvent], text: &str) -> usize {
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::SubagentsNotice { notice } if notice == text))
+            .count()
     }
 
     fn has_notice(events: &[AgentEvent], text: &str) -> bool {
-        events
-            .iter()
-            .any(|e| matches!(e, AgentEvent::SubagentsNotice { notice } if notice == text))
+        count_notices(events, text) > 0
     }
 
     const TURN_END_NOTICE: &str =
@@ -584,14 +599,20 @@ mod event_drain {
 
         // Checked without yielding: everything must be delivered by now.
         let events = snapshot(&seen);
-        assert!(has_final_answer(&events), "final answer lost: {events:?}");
-        assert!(
-            has_notice(&events, TURN_END_NOTICE),
-            "turn-end notice lost: {events:?}"
+        assert_eq!(
+            count_final_answers(&events),
+            1,
+            "final answer not delivered exactly once: {events:?}"
         );
-        assert!(
-            ended_completed(&events),
-            "completed status lost: {events:?}"
+        assert_eq!(
+            count_notices(&events, TURN_END_NOTICE),
+            1,
+            "turn-end notice not delivered exactly once: {events:?}"
+        );
+        assert_eq!(
+            count_completed(&events),
+            1,
+            "completed status not delivered exactly once: {events:?}"
         );
     }
 
@@ -648,6 +669,58 @@ mod event_drain {
         assert!(has_notice(&snapshot(&seen), "early"));
         drop(extra);
         drop(sender_clone);
+    }
+
+    #[tokio::test]
+    async fn drain_returns_while_a_sender_keeps_sending() {
+        let (seen, handler) = recorder();
+        let (agent, printer) = AgentBuilder::with_brain(Box::new(FinalBrain))
+            .build()
+            .spawn_event_handler(crate::agent::closure_handler(move |e| {
+                handler(e);
+                // Slower than the sender below, so the queue never runs dry.
+                Box::pin(tokio::time::sleep(Duration::from_millis(1)))
+            }));
+        for text in ["before-1", "before-2"] {
+            agent
+                .emit_event(AgentEvent::SubagentsNotice {
+                    notice: text.to_string(),
+                })
+                .await
+                .unwrap();
+        }
+        // Let the handler deliver both before the flood starts, so the flood
+        // cannot push them out of the channel.
+        for _ in 0..100 {
+            if count_notices(&snapshot(&seen), "before-2") == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A sender that keeps publishing while the drain runs.
+        let tx = agent.tool_ctx.public_event_tx.clone().unwrap();
+        let flood = tokio::spawn(async move {
+            loop {
+                for _ in 0..16 {
+                    let _ = tx.send(AgentEvent::SubagentsNotice {
+                        notice: "flood".to_string(),
+                    });
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), printer.drain())
+            .await
+            .expect("drain hung while a sender kept sending");
+        flood.abort();
+        let events = snapshot(&seen);
+        for text in ["before-1", "before-2"] {
+            assert_eq!(
+                count_notices(&events, text),
+                1,
+                "{text} not delivered exactly once: {events:?}"
+            );
+        }
     }
 
     #[tokio::test]
