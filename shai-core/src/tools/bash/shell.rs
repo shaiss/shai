@@ -4,9 +4,12 @@
 //! Resolve which shell runs `bash` tool commands.
 //!
 //! On Unix the tool always uses `bash -c`. On Windows it prefers a real
-//! `bash` (PATH, then common Git for Windows locations), then falls back to
-//! PowerShell or `cmd.exe` at absolute paths so CWD hijacking via a relative
-//! PATH entry cannot substitute a fake shell.
+//! `bash` (PATH, skipping the WSL launcher under `SystemRoot`, then common
+//! Git for Windows locations). When bash is unavailable it falls back to
+//! `pwsh` (PowerShell 7+, which supports `&&`), then `cmd.exe` (which also
+//! supports `&&` and native exit codes), then Windows PowerShell 5.1
+//! `powershell.exe` as a last resort. All fallbacks use absolute paths so
+//! CWD hijacking via a relative PATH entry cannot substitute a fake shell.
 //!
 //! The Windows resolver is also compiled under `cfg(test)` so its precedence
 //! and PATH-safety rules can be unit-tested on Linux.
@@ -48,14 +51,46 @@ impl ResolvedShell {
             }
             #[cfg(any(windows, test))]
             Self::PowerShell(_) => {
-                cmd.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+                cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &powershell_command(command),
+                ]);
             }
             #[cfg(any(windows, test))]
             Self::Cmd(_) => {
-                // `/D` disables registry AutoRun (like PowerShell `-NoProfile`).
-                cmd.args(["/D", "/C", command]);
+                apply_cmd_args(cmd, command);
             }
         }
+    }
+}
+
+/// Wrap a command so PowerShell reports native and cmdlet failures as its
+/// process exit code. PowerShell otherwise exits 0 after a failed native
+/// program unless the script calls `exit`.
+#[cfg(any(windows, test))]
+fn powershell_command(command: &str) -> String {
+    format!(
+        "& {{ {command} }}; if (-not $?) {{ if ($LASTEXITCODE) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }} elseif ($LASTEXITCODE) {{ exit $LASTEXITCODE }}"
+    )
+}
+
+/// `/D` disables AutoRun. `/S` plus a quoted `raw_arg` keeps `cmd.exe /C`
+/// from applying `CommandLineToArgvW` escaping to embedded double quotes.
+#[cfg(any(windows, test))]
+fn apply_cmd_args(cmd: &mut tokio::process::Command, command: &str) {
+    // `/D` disables registry AutoRun (like PowerShell `-NoProfile`).
+    #[cfg(windows)]
+    {
+        cmd.args(["/D", "/S", "/C"]);
+        cmd.raw_arg(format!("\"{command}\""));
+    }
+    #[cfg(not(windows))]
+    {
+        // Unit tests also compile this module on Unix, where `raw_arg` does
+        // not exist. The Windows build is the one that must preserve quotes.
+        cmd.args(["/D", "/S", "/C", command]);
     }
 }
 
@@ -195,15 +230,50 @@ mod windows_resolve {
     where
         F: Fn(&Path) -> bool,
     {
+        find_on_path_where(dirs, names, exists, |_| true)
+    }
+
+    fn find_on_path_where<F, S>(
+        dirs: &[PathBuf],
+        names: &[&str],
+        exists: &F,
+        accept: S,
+    ) -> Option<PathBuf>
+    where
+        F: Fn(&Path) -> bool,
+        S: Fn(&Path) -> bool,
+    {
         for dir in dirs {
             for name in names {
                 let candidate = dir.join(name);
-                if exists(&candidate) {
+                if exists(&candidate) && accept(&candidate) {
                     return Some(candidate);
                 }
             }
         }
         None
+    }
+
+    fn normalize_win_path(path: &str) -> String {
+        path.replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+
+    /// `System32\bash.exe` (also Sysnative / SysWOW64) is the WSL launcher when
+    /// WSL is enabled. It is not Git Bash and must not win a PATH scan.
+    fn is_wsl_bash_launcher(candidate: &Path, system_root: Option<&Path>) -> bool {
+        let Some(root) = system_root else {
+            return false;
+        };
+        if !is_safe_path_entry(&root.to_string_lossy()) {
+            return false;
+        }
+        let cand = normalize_win_path(&candidate.to_string_lossy());
+        let root = normalize_win_path(&root.to_string_lossy());
+        ["system32", "sysnative", "syswow64"].iter().any(|dir| {
+            cand == format!("{root}\\{dir}\\bash.exe") || cand == format!("{root}\\{dir}\\bash")
+        })
     }
 
     /// Resolve a Windows shell using injectable existence checks.
@@ -216,8 +286,12 @@ mod windows_resolve {
     {
         let path_dirs = absolute_path_entries(&env.path_var, env.path_sep);
 
-        // 1) bash on PATH (absolute, non-UNC entries only)
-        if let Some(bash) = find_on_path(&path_dirs, &["bash.exe", "bash"], &exists) {
+        // 1) bash on PATH (absolute, non-UNC entries only). Skip the WSL
+        // launcher so a default PATH cannot hide Git Bash.
+        let system_root = safe_base_dir(env.system_root.as_ref());
+        if let Some(bash) = find_on_path_where(&path_dirs, &["bash.exe", "bash"], &exists, |p| {
+            !is_wsl_bash_launcher(p, system_root)
+        }) {
             return Ok(ResolvedShell::Bash(bash));
         }
 
@@ -245,16 +319,30 @@ mod windows_resolve {
             }
         }
 
-        // 3) pwsh.exe on PATH
+        // 3) pwsh.exe on PATH (PowerShell 7+ supports `&&`)
         if let Some(pwsh) = find_on_path(&path_dirs, &["pwsh.exe"], &exists) {
             return Ok(ResolvedShell::PowerShell(pwsh));
         }
 
-        // 4) powershell.exe on PATH, then under SystemRoot
+        // 4) ComSpec, then SystemRoot\System32\cmd.exe (`&&` and native exit codes)
+        if let Some(comspec) = &env.comspec {
+            let as_str = comspec.to_string_lossy();
+            if is_safe_path_entry(&as_str) && exists(comspec) {
+                return Ok(ResolvedShell::Cmd(comspec.clone()));
+            }
+        }
+        if let Some(root) = system_root {
+            let candidate = root.join("System32").join("cmd.exe");
+            if exists(&candidate) {
+                return Ok(ResolvedShell::Cmd(candidate));
+            }
+        }
+
+        // 5) Windows PowerShell 5.1 last: it rejects `&&`.
         if let Some(ps) = find_on_path(&path_dirs, &["powershell.exe"], &exists) {
             return Ok(ResolvedShell::PowerShell(ps));
         }
-        if let Some(root) = safe_base_dir(env.system_root.as_ref()) {
+        if let Some(root) = system_root {
             let candidate = root
                 .join("System32")
                 .join("WindowsPowerShell")
@@ -262,20 +350,6 @@ mod windows_resolve {
                 .join("powershell.exe");
             if exists(&candidate) {
                 return Ok(ResolvedShell::PowerShell(candidate));
-            }
-        }
-
-        // 5) ComSpec, then SystemRoot\System32\cmd.exe
-        if let Some(comspec) = &env.comspec {
-            let as_str = comspec.to_string_lossy();
-            if is_safe_path_entry(&as_str) && exists(comspec) {
-                return Ok(ResolvedShell::Cmd(comspec.clone()));
-            }
-        }
-        if let Some(root) = safe_base_dir(env.system_root.as_ref()) {
-            let candidate = root.join("System32").join("cmd.exe");
-            if exists(&candidate) {
-                return Ok(ResolvedShell::Cmd(candidate));
             }
         }
 
@@ -294,14 +368,56 @@ mod tests {
     use std::collections::HashSet;
     use std::ffi::OsStr;
 
-    fn exists_set<'a>(paths: &'a [&str]) -> impl Fn(&Path) -> bool + 'a {
-        let set: HashSet<PathBuf> = paths.iter().map(PathBuf::from).collect();
+    /// POSIX-absolute fixture path. On Windows, `/abs/bin` is not a local
+    /// absolute path, so the same tests use a drive-letter form there.
+    fn fake_abs(path: &str) -> String {
+        #[cfg(windows)]
+        {
+            let bytes = path.as_bytes();
+            let posix_abs =
+                bytes.first() == Some(&b'/') && !matches!(bytes.get(1), Some(b'/') | Some(b'\\'));
+            if posix_abs {
+                return format!("C:{}", path.replace('/', "\\"));
+            }
+            path.to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            path.to_string()
+        }
+    }
+
+    fn fake_path(path: &str) -> PathBuf {
+        PathBuf::from(fake_abs(path))
+    }
+
+    /// Rewrite POSIX-absolute PATH entries for the host running the test.
+    /// Quoted entries, relative entries, and UNC-shaped entries are preserved.
+    fn fake_path_var(path_var: &str) -> String {
+        path_var
+            .split(';')
+            .map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+                    format!("\"{}\"", fake_abs(&trimmed[1..trimmed.len() - 1]))
+                } else if raw.is_empty() {
+                    String::new()
+                } else {
+                    fake_abs(trimmed)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    fn exists_set(paths: &[&str]) -> impl Fn(&Path) -> bool {
+        let set: HashSet<PathBuf> = paths.iter().map(|p| fake_path(p)).collect();
         move |p: &Path| set.contains(p)
     }
 
     fn env_with_path(path_var: &str) -> WindowsShellEnv {
         WindowsShellEnv {
-            path_var: path_var.to_string(),
+            path_var: fake_path_var(path_var),
             path_sep: ';',
             ..WindowsShellEnv::default()
         }
@@ -309,28 +425,26 @@ mod tests {
 
     #[test]
     fn path_skips_empty_dot_and_relative_entries() {
-        // `/abs/bin` is absolute; `rel/bin` and `rel2` are relative (no leading `/`).
-        let entries = absolute_path_entries(";rel/bin;.;/abs/bin;;rel2;", ';');
-        assert_eq!(entries, vec![PathBuf::from("/abs/bin")]);
+        // The absolute fixture is host-absolute; `rel/bin` and `rel2` are relative.
+        let abs = fake_abs("/abs/bin");
+        let entries = absolute_path_entries(&format!(";rel/bin;.;{abs};;rel2;"), ';');
+        assert_eq!(entries, vec![PathBuf::from(abs)]);
     }
 
     #[test]
     fn strips_balanced_quotes_on_path_entries() {
         // Balanced quotes around a path with spaces are stripped.
-        let entries = absolute_path_entries(r#""/Program Files/Git/bin";/abs/bin"#, ';');
-        assert_eq!(
-            entries,
-            vec![
-                PathBuf::from("/Program Files/Git/bin"),
-                PathBuf::from("/abs/bin"),
-            ]
-        );
+        let git = fake_abs("/Program Files/Git/bin");
+        let abs = fake_abs("/abs/bin");
+        let entries = absolute_path_entries(&format!(r#""{git}";{abs}"#), ';');
+        assert_eq!(entries, vec![PathBuf::from(&git), PathBuf::from(&abs)]);
         // Opening quote without a closing quote: fail closed (drop the entry).
-        let entries = absolute_path_entries(r#"/ok;"no-close"#, ';');
-        assert_eq!(entries, vec![PathBuf::from("/ok")]);
+        let ok = fake_abs("/ok");
+        let entries = absolute_path_entries(&format!(r#"{ok};"no-close"#), ';');
+        assert_eq!(entries, vec![PathBuf::from(&ok)]);
         // Closing quote without an opening quote: fail closed.
-        let entries = absolute_path_entries("/ok;rel\"", ';');
-        assert_eq!(entries, vec![PathBuf::from("/ok")]);
+        let entries = absolute_path_entries(&format!(r#"{ok};rel""#), ';');
+        assert_eq!(entries, vec![PathBuf::from(ok)]);
     }
 
     #[test]
@@ -352,16 +466,20 @@ mod tests {
         // After quote stripping, mixed UNC prefixes must still fail closed.
         assert!(!is_safe_path_entry(r#"/\evil\share\bin"#));
         assert!(!is_safe_path_entry(r#"\/evil/share/bin"#));
-        let entries =
-            absolute_path_entries(r#""/\evil\share\bin";"\/evil/share/bin";/abs/bin"#, ';');
-        assert_eq!(entries, vec![PathBuf::from("/abs/bin")]);
+        let abs_bin = fake_abs("/abs/bin");
+        let entries = absolute_path_entries(
+            &format!(r#""/\evil\share\bin";"\/evil/share/bin";{abs_bin}"#),
+            ';',
+        );
+        assert_eq!(entries, vec![PathBuf::from(&abs_bin)]);
 
         let env = WindowsShellEnv {
-            path_var: r#""/\evil\share\bin";"\/evil/share/bin";/\evil\share\bin;\/evil/share/bin;/abs/bin"#
-                .into(),
+            path_var: fake_path_var(
+                r#""/\evil\share\bin";"\/evil/share/bin";/\evil\share\bin;\/evil/share/bin;/abs/bin"#,
+            ),
             path_sep: ';',
             comspec: Some(PathBuf::from(r"/\evil\share\cmd.exe")),
-            system_root: Some(PathBuf::from("/win")),
+            system_root: Some(fake_path("/win")),
             ..WindowsShellEnv::default()
         };
         let exists = exists_set(&[
@@ -373,7 +491,7 @@ mod tests {
         ]);
         assert_eq!(
             resolve_windows_shell(&env, exists).unwrap(),
-            ResolvedShell::PowerShell(PathBuf::from("/abs/bin/pwsh.exe"))
+            ResolvedShell::PowerShell(fake_path("/abs/bin/pwsh.exe"))
         );
 
         // Mixed-separator ComSpec must not win over SystemRoot cmd.
@@ -381,23 +499,23 @@ mod tests {
             path_var: String::new(),
             path_sep: ';',
             comspec: Some(PathBuf::from(r"\/evil/share/cmd.exe")),
-            system_root: Some(PathBuf::from("/win")),
+            system_root: Some(fake_path("/win")),
             ..WindowsShellEnv::default()
         };
         let exists = exists_set(&[r"\/evil/share/cmd.exe", "/win/System32/cmd.exe"]);
         assert_eq!(
             resolve_windows_shell(&env, exists).unwrap(),
-            ResolvedShell::Cmd(PathBuf::from("/win/System32/cmd.exe"))
+            ResolvedShell::Cmd(fake_path("/win/System32/cmd.exe"))
         );
     }
 
     #[test]
     fn unc_path_and_comspec_are_rejected() {
         let env = WindowsShellEnv {
-            path_var: r"\\evil\share\bin;//evil/share/bin;/abs/bin".into(),
+            path_var: fake_path_var(r"\\evil\share\bin;//evil/share/bin;/abs/bin"),
             path_sep: ';',
             comspec: Some(PathBuf::from(r"\\evil\share\cmd.exe")),
-            system_root: Some(PathBuf::from("/win")),
+            system_root: Some(fake_path("/win")),
             ..WindowsShellEnv::default()
         };
         let exists = exists_set(&[
@@ -410,7 +528,7 @@ mod tests {
         // UNC PATH entries skipped; falls through to absolute pwsh on PATH.
         assert_eq!(
             resolve_windows_shell(&env, exists).unwrap(),
-            ResolvedShell::PowerShell(PathBuf::from("/abs/bin/pwsh.exe"))
+            ResolvedShell::PowerShell(fake_path("/abs/bin/pwsh.exe"))
         );
 
         // UNC ComSpec alone must not win; SystemRoot cmd is used instead.
@@ -418,13 +536,13 @@ mod tests {
             path_var: String::new(),
             path_sep: ';',
             comspec: Some(PathBuf::from(r"\\evil\share\cmd.exe")),
-            system_root: Some(PathBuf::from("/win")),
+            system_root: Some(fake_path("/win")),
             ..WindowsShellEnv::default()
         };
         let exists = exists_set(&[r"\\evil\share\cmd.exe", "/win/System32/cmd.exe"]);
         assert_eq!(
             resolve_windows_shell(&env, exists).unwrap(),
-            ResolvedShell::Cmd(PathBuf::from("/win/System32/cmd.exe"))
+            ResolvedShell::Cmd(fake_path("/win/System32/cmd.exe"))
         );
     }
 
@@ -451,7 +569,7 @@ mod tests {
 
         // A safe SystemRoot still works when others are poisoned.
         let env = WindowsShellEnv {
-            system_root: Some(PathBuf::from("/win")),
+            system_root: Some(fake_path("/win")),
             program_files: Some(PathBuf::from(r"\\evil\pf")),
             local_app_data: Some(PathBuf::from("rel")),
             ..env
@@ -459,17 +577,17 @@ mod tests {
         let exists = exists_set(&[r"\\evil\pf\Git\bin\bash.exe", "/win/System32/cmd.exe"]);
         assert_eq!(
             resolve_windows_shell(&env, exists).unwrap(),
-            ResolvedShell::Cmd(PathBuf::from("/win/System32/cmd.exe"))
+            ResolvedShell::Cmd(fake_path("/win/System32/cmd.exe"))
         );
     }
 
     #[test]
     fn prefers_bash_on_path_over_git_and_powershell() {
         let env = WindowsShellEnv {
-            path_var: "/abs/bin;/other".into(),
+            path_var: fake_path_var("/abs/bin;/other"),
             path_sep: ';',
-            program_files: Some(PathBuf::from("/pf")),
-            system_root: Some(PathBuf::from("/win")),
+            program_files: Some(fake_path("/pf")),
+            system_root: Some(fake_path("/win")),
             ..WindowsShellEnv::default()
         };
         let exists = exists_set(&[
@@ -480,7 +598,7 @@ mod tests {
         ]);
         assert_eq!(
             resolve_windows_shell(&env, exists).unwrap(),
-            ResolvedShell::Bash(PathBuf::from("/abs/bin/bash.exe"))
+            ResolvedShell::Bash(fake_path("/abs/bin/bash.exe"))
         );
     }
 
@@ -492,7 +610,7 @@ mod tests {
         let exists = exists_set(&["rel/bin/bash.exe", "/abs/bin/pwsh.exe"]);
         assert_eq!(
             resolve_windows_shell(&env, exists).unwrap(),
-            ResolvedShell::PowerShell(PathBuf::from("/abs/bin/pwsh.exe"))
+            ResolvedShell::PowerShell(fake_path("/abs/bin/pwsh.exe"))
         );
     }
 
@@ -501,9 +619,9 @@ mod tests {
         let env = WindowsShellEnv {
             path_var: String::new(),
             path_sep: ';',
-            program_files: Some(PathBuf::from("/pf")),
-            program_files_x86: Some(PathBuf::from("/pf86")),
-            local_app_data: Some(PathBuf::from("/local")),
+            program_files: Some(fake_path("/pf")),
+            program_files_x86: Some(fake_path("/pf86")),
+            local_app_data: Some(fake_path("/local")),
             ..WindowsShellEnv::default()
         };
         // Prefer ProgramFiles\Git\bin over usr\bin / x86 / LocalAppData.
@@ -515,44 +633,56 @@ mod tests {
         ]);
         assert_eq!(
             resolve_windows_shell(&env, exists).unwrap(),
-            ResolvedShell::Bash(PathBuf::from("/pf/Git/bin/bash.exe"))
+            ResolvedShell::Bash(fake_path("/pf/Git/bin/bash.exe"))
         );
 
         let exists_usr = exists_set(&["/pf/Git/usr/bin/bash.exe"]);
         assert_eq!(
             resolve_windows_shell(&env, exists_usr).unwrap(),
-            ResolvedShell::Bash(PathBuf::from("/pf/Git/usr/bin/bash.exe"))
+            ResolvedShell::Bash(fake_path("/pf/Git/usr/bin/bash.exe"))
         );
 
         let exists_x86 = exists_set(&["/pf86/Git/bin/bash.exe"]);
         assert_eq!(
             resolve_windows_shell(&env, exists_x86).unwrap(),
-            ResolvedShell::Bash(PathBuf::from("/pf86/Git/bin/bash.exe"))
+            ResolvedShell::Bash(fake_path("/pf86/Git/bin/bash.exe"))
         );
 
         let exists_local = exists_set(&["/local/Programs/Git/bin/bash.exe"]);
         assert_eq!(
             resolve_windows_shell(&env, exists_local).unwrap(),
-            ResolvedShell::Bash(PathBuf::from("/local/Programs/Git/bin/bash.exe"))
+            ResolvedShell::Bash(fake_path("/local/Programs/Git/bin/bash.exe"))
         );
     }
 
     #[test]
-    fn powershell_fallback_prefers_pwsh_then_path_then_systemroot() {
+    fn fallback_prefers_pwsh_then_cmd_then_powershell() {
         let env = WindowsShellEnv {
-            path_var: "/abs/bin".into(),
+            path_var: fake_path_var("/abs/bin"),
             path_sep: ';',
-            system_root: Some(PathBuf::from("/win")),
+            system_root: Some(fake_path("/win")),
             ..WindowsShellEnv::default()
         };
         let exists_pwsh = exists_set(&[
             "/abs/bin/pwsh.exe",
             "/abs/bin/powershell.exe",
+            "/win/System32/cmd.exe",
             "/win/System32/WindowsPowerShell/v1.0/powershell.exe",
         ]);
         assert_eq!(
             resolve_windows_shell(&env, exists_pwsh).unwrap(),
-            ResolvedShell::PowerShell(PathBuf::from("/abs/bin/pwsh.exe"))
+            ResolvedShell::PowerShell(fake_path("/abs/bin/pwsh.exe"))
+        );
+
+        // cmd.exe supports `&&`; Windows PowerShell 5.1 does not.
+        let exists_cmd = exists_set(&[
+            "/abs/bin/powershell.exe",
+            "/win/System32/cmd.exe",
+            "/win/System32/WindowsPowerShell/v1.0/powershell.exe",
+        ]);
+        assert_eq!(
+            resolve_windows_shell(&env, exists_cmd).unwrap(),
+            ResolvedShell::Cmd(fake_path("/win/System32/cmd.exe"))
         );
 
         let exists_ps = exists_set(&[
@@ -561,15 +691,49 @@ mod tests {
         ]);
         assert_eq!(
             resolve_windows_shell(&env, exists_ps).unwrap(),
-            ResolvedShell::PowerShell(PathBuf::from("/abs/bin/powershell.exe"))
+            ResolvedShell::PowerShell(fake_path("/abs/bin/powershell.exe"))
         );
 
         let exists_sys = exists_set(&["/win/System32/WindowsPowerShell/v1.0/powershell.exe"]);
         assert_eq!(
             resolve_windows_shell(&env, exists_sys).unwrap(),
-            ResolvedShell::PowerShell(PathBuf::from(
+            ResolvedShell::PowerShell(fake_path(
                 "/win/System32/WindowsPowerShell/v1.0/powershell.exe"
             ))
+        );
+    }
+
+    #[test]
+    fn path_skips_wsl_bash_launcher_and_uses_git_bash() {
+        let env = WindowsShellEnv {
+            path_var: fake_path_var("/win/System32"),
+            path_sep: ';',
+            program_files: Some(fake_path("/pf")),
+            system_root: Some(fake_path("/win")),
+            ..WindowsShellEnv::default()
+        };
+        let exists = exists_set(&[
+            "/win/System32/bash.exe",
+            "/win/Sysnative/bash.exe",
+            "/win/SysWOW64/bash.exe",
+            "/pf/Git/bin/bash.exe",
+        ]);
+        assert_eq!(
+            resolve_windows_shell(&env, &exists).unwrap(),
+            ResolvedShell::Bash(fake_path("/pf/Git/bin/bash.exe"))
+        );
+
+        // Case-insensitive SystemRoot match, including SysWOW64.
+        let env_wow = WindowsShellEnv {
+            path_var: fake_path_var("/WIN/SysWOW64"),
+            path_sep: ';',
+            program_files: Some(fake_path("/pf")),
+            system_root: Some(fake_path("/win")),
+            ..WindowsShellEnv::default()
+        };
+        assert_eq!(
+            resolve_windows_shell(&env_wow, &exists).unwrap(),
+            ResolvedShell::Bash(fake_path("/pf/Git/bin/bash.exe"))
         );
     }
 
@@ -578,14 +742,14 @@ mod tests {
         let env = WindowsShellEnv {
             path_var: String::new(),
             path_sep: ';',
-            system_root: Some(PathBuf::from("/win")),
-            comspec: Some(PathBuf::from("/win/System32/cmd.exe")),
+            system_root: Some(fake_path("/win")),
+            comspec: Some(fake_path("/win/System32/cmd.exe")),
             ..WindowsShellEnv::default()
         };
         let exists = exists_set(&["/win/System32/cmd.exe"]);
         assert_eq!(
             resolve_windows_shell(&env, exists).unwrap(),
-            ResolvedShell::Cmd(PathBuf::from("/win/System32/cmd.exe"))
+            ResolvedShell::Cmd(fake_path("/win/System32/cmd.exe"))
         );
 
         let env_no_comspec = WindowsShellEnv {
@@ -595,20 +759,51 @@ mod tests {
         let exists = exists_set(&["cmd.exe", "/win/System32/cmd.exe"]);
         assert_eq!(
             resolve_windows_shell(&env_no_comspec, exists).unwrap(),
-            ResolvedShell::Cmd(PathBuf::from("/win/System32/cmd.exe"))
+            ResolvedShell::Cmd(fake_path("/win/System32/cmd.exe"))
         );
     }
 
     #[test]
     fn cmd_apply_args_includes_d_flag() {
-        let shell = ResolvedShell::Cmd(PathBuf::from("/win/System32/cmd.exe"));
+        let shell = ResolvedShell::Cmd(fake_path("/win/System32/cmd.exe"));
         let mut cmd = tokio::process::Command::new(shell.program());
         shell.apply_args(&mut cmd, "echo hi");
         let args: Vec<&OsStr> = cmd.as_std().get_args().collect();
+        #[cfg(windows)]
         assert_eq!(
             args,
-            [OsStr::new("/D"), OsStr::new("/C"), OsStr::new("echo hi")]
+            [
+                OsStr::new("/D"),
+                OsStr::new("/S"),
+                OsStr::new("/C"),
+                OsStr::new("\"echo hi\""),
+            ]
         );
+        #[cfg(not(windows))]
+        assert_eq!(
+            args,
+            [
+                OsStr::new("/D"),
+                OsStr::new("/S"),
+                OsStr::new("/C"),
+                OsStr::new("echo hi"),
+            ]
+        );
+    }
+
+    #[test]
+    fn powershell_apply_args_propagates_exit_codes() {
+        let shell = ResolvedShell::PowerShell(fake_path("/abs/bin/pwsh.exe"));
+        let mut cmd = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut cmd, "cargo test");
+        let args: Vec<&OsStr> = cmd.as_std().get_args().collect();
+        assert_eq!(args[0], OsStr::new("-NoProfile"));
+        assert_eq!(args[1], OsStr::new("-NonInteractive"));
+        assert_eq!(args[2], OsStr::new("-Command"));
+        let script = args[3].to_string_lossy();
+        assert!(script.contains("& { cargo test }"), "{script}");
+        assert!(script.contains("$LASTEXITCODE"), "{script}");
+        assert!(script.contains("exit 1"), "{script}");
     }
 
     #[test]

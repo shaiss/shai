@@ -12,13 +12,67 @@
 
 use std::mem::MaybeUninit;
 use std::ptr;
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows_sys::Win32::System::Threading::IO_COUNTERS;
+use windows_sys::Win32::System::Threading::{
+    OpenThread, ResumeThread, IO_COUNTERS, THREAD_SUSPEND_RESUME,
+};
+
+/// `CREATE_SUSPENDED`: the child must not run user code until it is in the job.
+pub(crate) const CREATE_SUSPENDED: u32 = 0x0000_0004;
+
+/// Resume every thread of a process created with [`CREATE_SUSPENDED`].
+///
+/// Returns false if the snapshot fails, a thread cannot be opened, or
+/// `ResumeThread` fails. The caller must kill the child in that case so a
+/// suspended process cannot leak.
+pub(crate) fn resume_suspended_threads(pid: u32) -> bool {
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return false;
+        }
+
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            cntUsage: 0,
+            th32ThreadID: 0,
+            th32OwnerProcessID: 0,
+            tpBasePri: 0,
+            tpDeltaPri: 0,
+            dwFlags: 0,
+        };
+
+        let mut resumed_any = false;
+        let mut ok = Thread32First(snapshot, &mut entry) != 0;
+        while ok {
+            if entry.th32OwnerProcessID == pid {
+                let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                if thread.is_null() {
+                    CloseHandle(snapshot);
+                    return false;
+                }
+                let previous = ResumeThread(thread);
+                CloseHandle(thread);
+                if previous == u32::MAX {
+                    CloseHandle(snapshot);
+                    return false;
+                }
+                resumed_any = true;
+            }
+            ok = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        resumed_any
+    }
+}
 
 fn zeroed_extended_limit(limit_flags: u32) -> JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION {

@@ -5,6 +5,7 @@ use crate::tools::{tool, ToolResult};
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,8 +39,9 @@ const DROP_KILL_GRACE: Duration = Duration::from_millis(100);
 /// the same grace period as its descendants and can run its TERM and EXIT
 /// traps. `kill_on_drop` is deliberately not set on unix: it would SIGKILL
 /// bash as soon as `child` drops, right after this guard fires, and skip that
-/// grace period. Windows uses [`super::job::WindowsJobGuard`] the same way
-/// (no `kill_on_drop` while the job is armed).
+/// grace period. Windows uses [`super::job::WindowsJobGuard`] and also keeps
+/// `kill_on_drop` so a dropped future still kills the direct child if job
+/// attach fails.
 /// Drop is synchronous, so SIGTERM is sent immediately and
 /// the SIGKILL follows from a short-lived thread, which works even if the
 /// runtime is already shutting down.
@@ -311,19 +313,29 @@ impl BashTool {
             .stderr(Stdio::piped())
             .stdin(Stdio::null());
 
-        // Unix: `ProcessGroupGuard`. Windows: `WindowsJobGuard`. Neither sets
-        // `kill_on_drop` while the guard is armed — that would race the
-        // group/job cleanup. Other targets keep kill_on_drop as the only
-        // abandoned-future cleanup.
-        #[cfg(not(any(unix, windows)))]
+        // Unix: `ProcessGroupGuard` (no `kill_on_drop`, so bash can run its
+        // TERM trap). Windows keeps `kill_on_drop` so a dropped future still
+        // kills the direct child if Job Object attach fails. Other targets
+        // use kill_on_drop as the only abandoned-future cleanup.
+        #[cfg(not(unix))]
         cmd.kill_on_drop(true);
 
         #[cfg(unix)]
         cmd.process_group(0);
 
+        // Start suspended so the shell cannot spawn descendants before it is
+        // assigned to the Job Object.
+        #[cfg(windows)]
+        cmd.creation_flags(super::job::CREATE_SUSPENDED);
+
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) if err.kind() == ErrorKind::NotFound => {
+                if let Some(dir) = params.working_dir.as_deref() {
+                    if !Path::new(dir).exists() {
+                        return Err(format!("working directory does not exist: {dir}").into());
+                    }
+                }
                 return Err(missing_shell_error().into());
             }
             Err(err) => return Err(err.into()),
@@ -341,9 +353,19 @@ impl BashTool {
         }
         // Declared after `child` so it drops first and closes the job (killing
         // the tree while still armed). Assignment failure leaves the guard
-        // disarmed; kill_process_group then falls back to `child.kill()`.
+        // disarmed; `kill_on_drop` and `child.kill()` still cover the direct child.
         #[cfg(windows)]
         let mut job_guard = super::job::WindowsJobGuard::attach(&child);
+        #[cfg(windows)]
+        {
+            let resumed = child.id().is_some_and(super::job::resume_suspended_threads);
+            if !resumed {
+                job_guard.terminate();
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                return Err("failed to resume suspended Windows shell".into());
+            }
+        }
 
         // Test hook: simulate an error on one of the `?` paths after spawn.
         #[cfg(all(test, unix))]

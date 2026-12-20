@@ -26,6 +26,7 @@ fn isolated_dir() -> (tempfile::TempDir, Option<String>) {
 }
 
 /// Char-boundary-safe excerpt around stderr pollution (usually appended at the end).
+#[cfg(unix)]
 fn deleted_cwd_pollution_snippet(output: &str) -> String {
     const RADIUS: usize = 120;
     const NEEDLES: [&str; 2] = [
@@ -58,6 +59,7 @@ fn deleted_cwd_pollution_snippet(output: &str) -> String {
 
 /// These commands are stdout-only; stderr appended by the tool means the child
 /// inherited a bad cwd (see `isolated_dir`).
+#[cfg(unix)]
 fn assert_no_deleted_cwd_pollution(output: &str) {
     assert!(
         !output.contains("shell-init: error retrieving current directory"),
@@ -86,6 +88,30 @@ async fn test_bash_tool_creation() {
     let tool = BashTool::new();
     assert_eq!(&tool.name(), "bash");
     assert!(!tool.description().is_empty());
+}
+
+#[tokio::test]
+async fn missing_working_dir_is_not_reported_as_missing_shell() {
+    let tool = BashTool::new();
+    let missing = std::env::temp_dir().join("shai-bash-missing-working-dir-9f3c2a");
+    let _ = std::fs::remove_dir_all(&missing);
+    assert!(!missing.exists());
+    let params = BashToolParams {
+        command: "echo hello".to_string(),
+        timeout: Some(10),
+        working_dir: Some(missing.to_string_lossy().into_owned()),
+        env: HashMap::new(),
+    };
+    let result = Tool::execute(&tool, params, None).await;
+    let err = error_text(&result);
+    assert!(
+        !err.contains("No supported shell"),
+        "missing working_dir was reported as a missing shell: {err}"
+    );
+    assert!(
+        err.contains("working directory does not exist"),
+        "expected a working-directory error, got: {err}"
+    );
 }
 
 #[tokio::test]
@@ -757,6 +783,58 @@ mod windows_job_object {
             is_alive(pid),
             "recorded PID {pid} is not a live Win32 process before teardown \
              (MSYS2 POSIX ids from $$/$! are not valid here)"
+        );
+    }
+
+    #[tokio::test]
+    async fn cmd_preserves_embedded_double_quotes() {
+        use crate::tools::bash::shell::ResolvedShell;
+        let shell = ResolvedShell::Cmd(
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+                .join("System32")
+                .join("cmd.exe"),
+        );
+        let mut cmd = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut cmd, r#"echo "quoted-ok""#);
+        let output = cmd.output().await.expect("cmd.exe should spawn");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "cmd failed: status={:?} stdout={stdout} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("\"quoted-ok\""),
+            "cmd did not receive the quoted argument intact: {stdout:?}"
+        );
+        assert!(
+            !stdout.contains(r#"\"quoted-ok\""#),
+            "cmd saw backslash-escaped quotes: {stdout:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn powershell_wrapper_propagates_native_exit_code() {
+        use crate::tools::bash::shell::ResolvedShell;
+        let shell = ResolvedShell::PowerShell(
+            std::env::var_os("SystemRoot")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"),
+        );
+        let mut cmd = tokio::process::Command::new(shell.program());
+        shell.apply_args(&mut cmd, "cmd.exe /c exit 7");
+        let status = cmd.status().await.expect("powershell.exe should spawn");
+        assert_eq!(
+            status.code(),
+            Some(7),
+            "PowerShell wrapper must surface the native exit code, got {status:?}"
         );
     }
 
