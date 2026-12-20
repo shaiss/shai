@@ -245,15 +245,29 @@ impl SlashCommandCatalog {
         };
 
         let root = std::fs::canonicalize(dir).ok();
+        // Keep the MAX_DIR_ENTRIES lexicographically smallest names, so the
+        // loaded set does not depend on the order read_dir returns entries.
+        // Only names are held while scanning; file contents are read later.
         let mut paths: Vec<PathBuf> = Vec::new();
-        let mut truncated = false;
-        for (collected, entry) in entries.enumerate() {
-            if collected >= MAX_DIR_ENTRIES {
-                truncated = true;
-                break;
-            }
+        let mut seen_entries = 0usize;
+        for entry in entries {
+            seen_entries += 1;
             match entry {
-                Ok(e) => paths.push(e.path()),
+                Ok(e) => {
+                    let path = e.path();
+                    if paths.len() < MAX_DIR_ENTRIES {
+                        paths.push(path);
+                    } else {
+                        let (idx, largest) = paths
+                            .iter()
+                            .enumerate()
+                            .max_by(|a, b| a.1.file_name().cmp(&b.1.file_name()))
+                            .expect("paths is full");
+                        if path.file_name() < largest.file_name() {
+                            paths[idx] = path;
+                        }
+                    }
+                }
                 Err(e) => {
                     self.push_notice(&format!(
                         "commands: error reading entry in {}: {e}",
@@ -262,9 +276,9 @@ impl SlashCommandCatalog {
                 }
             }
         }
-        if truncated {
+        if seen_entries > MAX_DIR_ENTRIES {
             self.push_notice(&format!(
-                "commands: {} prompts folder {} has more than {MAX_DIR_ENTRIES} entries; extra entries are ignored",
+                "commands: {} prompts folder {} has more than {MAX_DIR_ENTRIES} entries; only the first {MAX_DIR_ENTRIES} names in filename order are considered",
                 source.label(),
                 dir.display()
             ));
@@ -443,6 +457,7 @@ fn linked_elsewhere(dir: &Path) -> Option<PathBuf> {
 /// confinement, and the 64 KiB file size cap.
 fn read_command_file(path: &Path, root: Option<&Path>) -> Result<String, String> {
     let link = std::fs::symlink_metadata(path).map_err(|e| format!("cannot be read: {e}"))?;
+    let mut open_path = path.to_path_buf();
     if link.file_type().is_symlink() {
         let target =
             std::fs::canonicalize(path).map_err(|e| format!("symlink cannot be resolved: {e}"))?;
@@ -458,12 +473,15 @@ fn read_command_file(path: &Path, root: Option<&Path>) -> Result<String, String>
         if !std::fs::metadata(&target).is_ok_and(|m| m.is_file()) {
             return Err("symlink to something that is not a regular file; not read".to_string());
         }
+        // Open the resolved target, not the link, so a link swapped after the
+        // confinement check cannot redirect the read. O_NOFOLLOW then rejects
+        // a target path that has itself become a symlink.
+        open_path = target;
     } else if !link.is_file() {
         return Err("not a regular file".to_string());
     }
 
-    let file = open_command_file(path, link.file_type().is_symlink())
-        .map_err(|e| format!("cannot be read: {e}"))?;
+    let file = open_command_file(&open_path).map_err(|e| format!("cannot be read: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot be read: {e}"))?;
@@ -492,26 +510,38 @@ fn read_command_file(path: &Path, root: Option<&Path>) -> Result<String, String>
 }
 
 /// Open a command file for reading without blocking on a FIFO or other
-/// special file, and without following a symlink that was not already
-/// verified to stay inside the prompts folder.
-fn open_command_file(path: &Path, verified_symlink: bool) -> std::io::Result<std::fs::File> {
+/// special file, and without following a symlink at the opened path.
+/// Callers pass either a non-symlink entry or the resolved target of a
+/// verified symlink.
+fn open_command_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
-        if !verified_symlink {
-            flags |= libc::O_NOFOLLOW;
-        }
         std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(flags)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)
     }
     #[cfg(not(unix))]
     {
-        let _ = verified_symlink;
         std::fs::File::open(path)
     }
+}
+
+/// Drop leading and trailing blank lines from a command body while keeping
+/// the leading indentation of the first content line.
+fn trim_blank_lines(body: &str) -> String {
+    let mut lines: Vec<&str> = body.split('\n').collect();
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let mut out = lines.join("\n");
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out
 }
 
 struct ParsedCommandFile {
@@ -597,9 +627,9 @@ fn parse_command_file(content: &str, stem: &str) -> Result<ParsedCommandFile, St
             }
         }
 
-        lines.collect::<Vec<_>>().join("\n").trim().to_string()
+        trim_blank_lines(&lines.collect::<Vec<_>>().join("\n"))
     } else {
-        content.trim().to_string()
+        trim_blank_lines(content)
     };
 
     if let Some(declared) = declared_name {
@@ -612,7 +642,7 @@ fn parse_command_file(content: &str, stem: &str) -> Result<ParsedCommandFile, St
         }
     }
 
-    if body.is_empty() {
+    if body.trim().is_empty() {
         return Err("empty command body".to_string());
     }
 
@@ -834,8 +864,6 @@ pub fn expand_command_body(body: &str, raw_args: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn write_file(dir: &Path, name: &str, content: &str) {
         std::fs::create_dir_all(dir).unwrap();
@@ -1084,7 +1112,9 @@ mod tests {
 
     #[test]
     fn xdg_config_home_honoured() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", "/tmp/shai-xdg-test-127");
         let dir = user_prompts_dir().unwrap();
@@ -1097,7 +1127,13 @@ mod tests {
 
     #[test]
     fn relative_xdg_config_home_is_ignored() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        // Lock order: XDG_CONFIG_HOME_LOCK before HOME_LOCK.
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _home = crate::config::test_env::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
         let prev_home = std::env::var_os("HOME");
         std::env::set_var("XDG_CONFIG_HOME", "relative-config");
@@ -1135,6 +1171,59 @@ mod tests {
             "{:?}",
             catalog.notices()
         );
+    }
+
+    #[test]
+    fn body_keeps_leading_indentation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let user = tmp.path().join("user");
+        write_file(
+            &user,
+            "code.md",
+            "---\ndescription: code\n---\n\n    fn main() {}\n  - item\n\n",
+        );
+        write_file(&user, "plain.md", "\n    indented first line\n");
+        write_file(&user, "blank.md", "---\ndescription: blank\n---\n  \n\t\n");
+        let catalog = SlashCommandCatalog::discover_in(Some(&user), None, &[]);
+        assert_eq!(
+            catalog.get("code").unwrap().body,
+            "    fn main() {}\n  - item"
+        );
+        assert_eq!(
+            catalog.get("plain").unwrap().body,
+            "    indented first line"
+        );
+        assert!(catalog.get("blank").is_none());
+    }
+
+    #[test]
+    fn directory_entry_cap_keeps_smallest_names() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let user = tmp.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        // Create in reverse name order so creation order differs from name order.
+        for i in (0..(MAX_DIR_ENTRIES + 8)).rev() {
+            std::fs::write(user.join(format!("cmd{i:04}.md")), format!("Body {i}")).unwrap();
+        }
+        let catalog = SlashCommandCatalog::discover_in(Some(&user), None, &[]);
+        assert_eq!(catalog.commands().len(), MAX_DIR_ENTRIES);
+        let mut expected: Vec<String> = std::fs::read_dir(&user)
+            .unwrap()
+            .map(|e| {
+                e.unwrap()
+                    .path()
+                    .file_stem()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        expected.sort_by(|a, b| std::ffi::OsStr::new(a).cmp(std::ffi::OsStr::new(b)));
+        expected.truncate(MAX_DIR_ENTRIES);
+        let mut got: Vec<String> = catalog.commands().iter().map(|c| c.name.clone()).collect();
+        got.sort_by(|a, b| std::ffi::OsStr::new(a).cmp(std::ffi::OsStr::new(b)));
+        assert_eq!(got, expected);
     }
 
     #[cfg(unix)]

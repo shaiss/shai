@@ -283,6 +283,13 @@ impl CommandSuggestion {
         self.selected_index = None;
     }
 
+    /// Drop the cached custom commands after the input is reset without a
+    /// keystroke (submit, double Escape), so the next slash input rescans
+    /// the prompts folders.
+    pub fn invalidate_custom_commands(&mut self) {
+        self.leave_slash_mode();
+    }
+
     fn leave_slash_mode(&mut self) {
         self.clear();
         self.cached_custom_commands = None;
@@ -543,6 +550,23 @@ mod tests {
         cs.update("plain text");
         assert_eq!(cs.discovery_count, 1);
         assert!(cs.cached_custom_commands.is_none());
+
+        cs.update("/");
+        assert_eq!(cs.discovery_count, 2);
+        assert!(cs.cached_custom_commands.is_some());
+    }
+
+    #[test]
+    fn resetting_input_invalidates_cached_custom_commands() {
+        let mut cs = CommandSuggestion::new();
+        cs.update("/");
+        cs.update("/rev");
+        assert_eq!(cs.discovery_count, 1);
+
+        // Submitting or clearing the input resets the cache explicitly.
+        cs.invalidate_custom_commands();
+        assert!(cs.cached_custom_commands.is_none());
+        assert!(!cs.is_active());
 
         cs.update("/");
         assert_eq!(cs.discovery_count, 2);

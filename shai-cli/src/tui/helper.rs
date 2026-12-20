@@ -14,15 +14,22 @@ use shai_core::config::tui::{KeyBinding, TuiConfig};
 
 pub struct HelpArea {
     config: TuiConfig,
+    /// Help text rendered once when the panel opens, so layout and draw do
+    /// not rescan the prompts folders on every redraw.
+    message: String,
 }
 
 impl HelpArea {
     /// Load the active configuration once so the help panel shows the
     /// bindings actually in use (config file / legacy env vars), not defaults.
     pub fn new() -> Self {
-        Self {
+        let mut help = Self {
             config: TuiConfig::load(),
-        }
+            message: String::new(),
+        };
+        let catalog = CommandRegistry::discover_custom_commands();
+        help.message = help.helper_msg_with_catalog(&catalog);
+        help
     }
 }
 
@@ -31,9 +38,8 @@ fn format_binding(binding: &KeyBinding) -> String {
 }
 
 impl HelpArea {
-    fn helper_msg(&self) -> String {
-        let catalog = CommandRegistry::discover_custom_commands();
-        self.helper_msg_with_catalog(&catalog)
+    fn helper_msg(&self) -> &str {
+        &self.message
     }
 
     fn helper_msg_with_catalog(
@@ -128,7 +134,7 @@ impl HelpArea {
     }
 
     pub fn draw(&self, f: &mut Frame, area: Rect, palette: &ThemePalette) {
-        let helper_text = self.helper_msg();
+        let helper_text = self.helper_msg().to_string();
         let x = helper_text.into_text().unwrap();
         let x = x.style(Style::default().fg(palette.input_text));
         f.render_widget(x, area);
@@ -167,5 +173,22 @@ mod tests {
         assert!(msg.contains("/review <file> (user)"));
         assert!(msg.contains("Review code changes"));
         assert!(msg.contains("/deploy (project)"));
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn help_panel_renders_one_snapshot_per_open() {
+        let help = HelpArea::new();
+        let first = help.helper_msg().to_string();
+        assert!(first.contains("Available Commands:"));
+        assert_eq!(help.height() as usize, first.lines().count());
+        // Later layout/draw calls reuse the snapshot taken when the panel opened.
+        assert_eq!(help.helper_msg(), first);
+        let reopened = HelpArea::new();
+        assert_eq!(reopened.helper_msg(), first);
     }
 }
