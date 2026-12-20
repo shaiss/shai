@@ -62,6 +62,7 @@ webbrowser = "1.0"
 libc = "0.2"
 
 [dev-dependencies]
+tokio = { version = "1.0", features = ["test-util"] }
 tempfile = "3.23.0"
 paste = "1.0"
 mockito = "1.4"

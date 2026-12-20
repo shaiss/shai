@@ -3933,28 +3933,47 @@ async fn a_failing_router_falls_back_to_the_parent() {
     assert_eq!(script.served_by(), vec!["router", "parent"]);
 }
 
-#[tokio::test]
+/// Polls `fut` once with a no-op waker, so the paused clock is not
+/// auto-advanced while the test looks at where the future stands.
+fn poll_once<F: std::future::Future>(fut: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    fut.poll(&mut cx)
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_router_is_given_up_on() {
-    use super::model::{route_model_within, Routed};
+    use super::model::{route_model, Routed, ROUTER_TIMEOUT};
+    use std::task::Poll;
+
     let script = Script::with_replies(vec![Reply::Hold]);
     let models = routed_models(&script);
-    let started = std::time::Instant::now();
-    let routed = tokio::time::timeout(
-        Duration::from_secs(5),
-        route_model_within(
-            &def("scout", "", "Scout."),
-            "t",
-            &models,
-            &CancellationToken::new(),
-            Duration::from_millis(100),
-        ),
-    )
-    .await
-    .expect("the router's time must run out");
-    assert!(matches!(routed, Routed::NoSuggestion), "{routed:?}");
-    assert!(started.elapsed() >= Duration::from_millis(100));
+    let cancel = CancellationToken::new();
+    let scout = def("scout", "", "Scout.");
+    let started = tokio::time::Instant::now();
+    let fut = route_model(&scout, "t", &models, &cancel);
+    tokio::pin!(fut);
+
+    // The router request goes out and is left waiting for an answer.
+    assert!(poll_once(fut.as_mut()).is_pending());
     assert_eq!(script.served_by(), vec!["router"]);
-    assert_eq!(super::model::ROUTER_TIMEOUT, Duration::from_secs(10));
+
+    // Just short of the production deadline, the router is still waited on.
+    tokio::time::advance(ROUTER_TIMEOUT - Duration::from_millis(1)).await;
+    assert!(
+        poll_once(fut.as_mut()).is_pending(),
+        "route_model gave the router up before ROUTER_TIMEOUT"
+    );
+
+    // At the production deadline, the router is given up on.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let routed = match poll_once(fut.as_mut()) {
+        Poll::Ready(routed) => routed,
+        Poll::Pending => panic!("route_model did not give the router up at ROUTER_TIMEOUT"),
+    };
+    assert!(matches!(routed, Routed::NoSuggestion), "{routed:?}");
+    assert_eq!(started.elapsed(), ROUTER_TIMEOUT);
+    assert_eq!(script.served_by(), vec!["router"]);
+    assert_eq!(ROUTER_TIMEOUT, Duration::from_secs(10));
 }
 
 #[tokio::test]
