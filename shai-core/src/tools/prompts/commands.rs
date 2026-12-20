@@ -19,6 +19,10 @@ use std::path::{Path, PathBuf};
 /// Maximum command file size read from disk, in bytes (64 KiB).
 pub const MAX_COMMAND_FILE_BYTES: u64 = 64 * 1024;
 
+/// Maximum number of directory entries collected from one prompts folder.
+/// Extra entries are ignored and reported with a truncation notice.
+pub const MAX_DIR_ENTRIES: usize = 256;
+
 /// Maximum command name length, in ASCII bytes.
 pub const MAX_COMMAND_NAME_LEN: usize = 64;
 
@@ -241,18 +245,30 @@ impl SlashCommandCatalog {
         };
 
         let root = std::fs::canonicalize(dir).ok();
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|entry| match entry {
-                Ok(e) => Some(e.path()),
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut truncated = false;
+        for (collected, entry) in entries.enumerate() {
+            if collected >= MAX_DIR_ENTRIES {
+                truncated = true;
+                break;
+            }
+            match entry {
+                Ok(e) => paths.push(e.path()),
                 Err(e) => {
                     self.push_notice(&format!(
                         "commands: error reading entry in {}: {e}",
                         dir.display()
                     ));
-                    None
                 }
-            })
-            .collect();
+            }
+        }
+        if truncated {
+            self.push_notice(&format!(
+                "commands: {} prompts folder {} has more than {MAX_DIR_ENTRIES} entries; extra entries are ignored",
+                source.label(),
+                dir.display()
+            ));
+        }
         paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
         let mut seen_in_dir: HashSet<String> = HashSet::new();
@@ -367,11 +383,13 @@ impl SlashCommandCatalog {
     }
 }
 
-/// `$XDG_CONFIG_HOME/shai/prompts`, or `~/.config/shai/prompts`. Not created.
+/// `$XDG_CONFIG_HOME/shai/prompts` when `XDG_CONFIG_HOME` is an absolute path,
+/// otherwise `~/.config/shai/prompts`. Not created.
 pub fn user_prompts_dir() -> Option<PathBuf> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
@@ -444,11 +462,12 @@ fn read_command_file(path: &Path, root: Option<&Path>) -> Result<String, String>
         return Err("not a regular file".to_string());
     }
 
-    let file = std::fs::File::open(path).map_err(|e| format!("cannot be read: {e}"))?;
+    let file = open_command_file(path, link.file_type().is_symlink())
+        .map_err(|e| format!("cannot be read: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("cannot be read: {e}"))?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err("not a regular file".to_string());
     }
     if meta.len() > MAX_COMMAND_FILE_BYTES {
@@ -470,6 +489,29 @@ fn read_command_file(path: &Path, root: Option<&Path>) -> Result<String, String>
         ));
     }
     Ok(content)
+}
+
+/// Open a command file for reading without blocking on a FIFO or other
+/// special file, and without following a symlink that was not already
+/// verified to stay inside the prompts folder.
+fn open_command_file(path: &Path, verified_symlink: bool) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if !verified_symlink {
+            flags |= libc::O_NOFOLLOW;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = verified_symlink;
+        std::fs::File::open(path)
+    }
 }
 
 struct ParsedCommandFile {
@@ -1046,11 +1088,73 @@ mod tests {
         let prev = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", "/tmp/shai-xdg-test-127");
         let dir = user_prompts_dir().unwrap();
-        match prev {
+        match &prev {
             Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
             None => std::env::remove_var("XDG_CONFIG_HOME"),
         }
         assert_eq!(dir, PathBuf::from("/tmp/shai-xdg-test-127/shai/prompts"));
+    }
+
+    #[test]
+    fn relative_xdg_config_home_is_ignored() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        let prev_home = std::env::var_os("HOME");
+        std::env::set_var("XDG_CONFIG_HOME", "relative-config");
+        std::env::set_var("HOME", "/tmp/shai-home-test-127");
+        let dir = user_prompts_dir().unwrap();
+        match prev_xdg {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        assert_eq!(
+            dir,
+            PathBuf::from("/tmp/shai-home-test-127/.config/shai/prompts")
+        );
+    }
+
+    #[test]
+    fn directory_entry_cap_truncates_with_notice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let user = tmp.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        for i in 0..(MAX_DIR_ENTRIES + 8) {
+            std::fs::write(user.join(format!("cmd{i:04}.md")), format!("Body {i}")).unwrap();
+        }
+        let catalog = SlashCommandCatalog::discover_in(Some(&user), None, &[]);
+        assert_eq!(catalog.commands().len(), MAX_DIR_ENTRIES);
+        assert!(
+            catalog
+                .notices()
+                .iter()
+                .any(|n| n.contains("more than 256 entries")),
+            "{:?}",
+            catalog.notices()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_command_file_is_rejected_without_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let user = tmp.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        let fifo = user.join("pipe.md");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let catalog = SlashCommandCatalog::discover_in(Some(&user), None, &[]);
+        assert!(catalog.get("pipe").is_none());
+        assert!(catalog
+            .notices()
+            .iter()
+            .any(|n| n.contains("not a regular file")));
     }
 
     #[test]

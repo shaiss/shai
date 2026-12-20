@@ -232,6 +232,13 @@ pub struct CommandSuggestion {
     suggestions: Vec<String>,
     display_labels: Vec<String>,
     selected_index: Option<usize>,
+    /// Custom commands discovered when the input entered slash mode. Reused on
+    /// later keystrokes until the input no longer starts a slash command.
+    cached_custom_commands: Option<shai_core::tools::prompts::commands::SlashCommandCatalog>,
+    /// Number of times custom commands were discovered for this suggestion
+    /// state (tests).
+    #[cfg(test)]
+    discovery_count: usize,
 }
 
 impl CommandSuggestion {
@@ -255,6 +262,9 @@ impl CommandSuggestion {
             suggestions: Vec::new(),
             display_labels: Vec::new(),
             selected_index: None,
+            cached_custom_commands: None,
+            #[cfg(test)]
+            discovery_count: 0,
         }
     }
 
@@ -271,6 +281,11 @@ impl CommandSuggestion {
         self.suggestions.clear();
         self.display_labels.clear();
         self.selected_index = None;
+    }
+
+    fn leave_slash_mode(&mut self) {
+        self.clear();
+        self.cached_custom_commands = None;
     }
 
     pub fn next(&mut self) {
@@ -298,7 +313,21 @@ impl CommandSuggestion {
     }
 
     pub fn update(&mut self, input: &str) {
-        let catalog = CommandRegistry::discover_custom_commands();
+        if !input.starts_with('/') {
+            self.leave_slash_mode();
+            return;
+        }
+        if self.cached_custom_commands.is_none() {
+            self.cached_custom_commands = Some(CommandRegistry::discover_custom_commands());
+            #[cfg(test)]
+            {
+                self.discovery_count += 1;
+            }
+        }
+        let catalog = self
+            .cached_custom_commands
+            .clone()
+            .expect("custom command cache is filled on entering slash mode");
         self.update_with_catalog(input, &catalog);
     }
 
@@ -487,5 +516,36 @@ mod tests {
         assert_eq!(cs.suggestions, vec!["/review"]);
         assert_eq!(cs.display_labels, vec!["/review (user)"]);
         assert_eq!(cs.selected(), Some("/review"));
+    }
+
+    #[test]
+    fn non_slash_input_skips_custom_command_discovery() {
+        let mut cs = CommandSuggestion::new();
+        cs.update("hello");
+        assert!(!cs.is_active());
+        assert!(cs.cached_custom_commands.is_none());
+        assert_eq!(cs.discovery_count, 0);
+    }
+
+    #[test]
+    fn slash_mode_caches_discovery_until_leaving_slash_input() {
+        let mut cs = CommandSuggestion::new();
+        cs.update("/");
+        assert_eq!(cs.discovery_count, 1);
+        assert!(cs.cached_custom_commands.is_some());
+
+        cs.update("/e");
+        cs.update("/ex");
+        cs.update("/exit ");
+        assert_eq!(cs.discovery_count, 1);
+        assert!(cs.cached_custom_commands.is_some());
+
+        cs.update("plain text");
+        assert_eq!(cs.discovery_count, 1);
+        assert!(cs.cached_custom_commands.is_none());
+
+        cs.update("/");
+        assert_eq!(cs.discovery_count, 2);
+        assert!(cs.cached_custom_commands.is_some());
     }
 }
