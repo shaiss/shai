@@ -12,6 +12,7 @@ use tracing::debug;
 use crate::agent::brain::ThinkerDecision;
 use crate::agent::brain::ToolBudgetRef;
 use crate::agent::{AgentBuilder, AgentCore, AgentError, Brain, ThinkerContext};
+use crate::tools::task::ThinkingLevel;
 use crate::tools::types::{ContainsAnyTool, IntoToolBox};
 
 use super::prompt::{get_todo_read, render_system_prompt_template, PLAN_MODE_PROMPT};
@@ -26,6 +27,10 @@ pub struct CoderBrain {
     pub cached_prompt: Option<String>,
     /// Sent as `reasoning_effort` on every request when set.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// When true, [`Self::reasoning_effort`] is used as-is (including `None`)
+    /// and the session level from [`ThinkerContext`] is ignored. Subagents
+    /// pin this so they do not inherit the parent session's `/effort`.
+    reasoning_effort_pinned: bool,
 }
 
 impl CoderBrain {
@@ -38,6 +43,7 @@ impl CoderBrain {
             temperature: 0.0,
             cached_prompt: None,
             reasoning_effort: None,
+            reasoning_effort_pinned: false,
         }
     }
 
@@ -55,13 +61,30 @@ impl CoderBrain {
             temperature,
             cached_prompt: None,
             reasoning_effort: None,
+            reasoning_effort_pinned: false,
         }
     }
 
     /// Ask the model for this reasoning effort (`None`: do not ask).
+    ///
+    /// Pins the value: a later session `/effort` does not override it.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
         self.reasoning_effort = effort;
+        self.reasoning_effort_pinned = true;
         self
+    }
+
+    /// Effort sent on the next request: a pinned brain value wins, otherwise
+    /// the session level from the thinker context.
+    pub(crate) fn effective_reasoning_effort(
+        &self,
+        session: Option<ThinkingLevel>,
+    ) -> Option<ReasoningEffort> {
+        if self.reasoning_effort_pinned {
+            self.reasoning_effort.clone()
+        } else {
+            session.map(ThinkingLevel::reasoning_effort)
+        }
     }
 }
 
@@ -180,7 +203,7 @@ impl Brain for CoderBrain {
             .temperature(context.temperature)
             .build()
             .map_err(|e| AgentError::LlmError(e.to_string()))?;
-        request.reasoning_effort = self.reasoning_effort.clone();
+        request.reasoning_effort = self.effective_reasoning_effort(context.reasoning_effort);
 
         let brain_decision = self
             .llm

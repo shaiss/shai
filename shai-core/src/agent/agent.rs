@@ -7,6 +7,8 @@ use async_trait::async_trait;
 use openai_dive::v1::resources::chat::{ChatMessage, ChatMessageContent};
 use serde::{Deserialize, Serialize};
 use shai_llm::ToolCallMethod;
+
+use crate::tools::task::ThinkingLevel;
 use std::boxed::Box;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
@@ -313,6 +315,9 @@ pub struct AgentCore {
     pub brain: Arc<RwLock<Box<dyn Brain>>>,
     pub method: ToolCallMethod,
     pub temperature: Arc<RwLock<f32>>,
+    /// Session reasoning effort. `None` is `auto`: do not send one.
+    /// Not persisted to saved sessions or config files.
+    pub reasoning_effort: Arc<RwLock<Option<ThinkingLevel>>>,
 
     pub state: InternalAgentState,
 
@@ -368,6 +373,7 @@ impl AgentCore {
             brain: Arc::new(RwLock::new(brain)),
             method: ToolCallMethod::FunctionCall,
             temperature: Arc::new(RwLock::new(0.0)),
+            reasoning_effort: Arc::new(RwLock::new(None)),
             state: InternalAgentState::Starting,
             internal_rx,
             tool_ctx: ToolContext {
@@ -765,6 +771,14 @@ impl AgentCore {
             AgentRequest::SetTemperature { temperature } => {
                 *self.temperature.write().await = temperature;
                 Ok(AgentResponse::Temperature { temperature })
+            }
+            AgentRequest::SetReasoningEffort(effort) => {
+                *self.reasoning_effort.write().await = effort;
+                Ok(AgentResponse::ReasoningEffort { effort })
+            }
+            AgentRequest::GetReasoningEffort => {
+                let effort = *self.reasoning_effort.read().await;
+                Ok(AgentResponse::ReasoningEffort { effort })
             }
             AgentRequest::SendUserInput { input } => {
                 // A new turn: the background subagents of the one before go,

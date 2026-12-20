@@ -74,6 +74,7 @@ async fn test_coder_brain_think_simple() {
         method: ToolCallMethod::FunctionCall,
         max_trace_chars: 50000,
         temperature: 0.0,
+        reasoning_effort: None,
         is_plan_mode: false,
         active_prompts: vec![],
         tool_call_metadata: Arc::new(RwLock::new(std::collections::HashMap::new())),
@@ -314,4 +315,87 @@ if __name__ == "__main__":
     );
 
     // Cleanup is automatic when TempDir is dropped
+}
+
+#[test]
+fn session_effort_applies_unless_the_brain_pins_one() {
+    use crate::tools::task::ThinkingLevel;
+    use openai_dive::v1::resources::shared::ReasoningEffort;
+
+    let llm = Arc::new(LlmClient::ollama("http://127.0.0.1:9/v1".to_string()));
+    let brain = CoderBrain::new(llm.clone(), "m".to_string());
+    assert_eq!(brain.effective_reasoning_effort(None), None);
+    assert_eq!(
+        brain.effective_reasoning_effort(Some(ThinkingLevel::High)),
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(
+        brain.effective_reasoning_effort(Some(ThinkingLevel::Off)),
+        Some(ReasoningEffort::None)
+    );
+
+    let pinned = CoderBrain::new(llm.clone(), "m".to_string())
+        .with_reasoning_effort(Some(ReasoningEffort::Low));
+    assert_eq!(
+        pinned.effective_reasoning_effort(Some(ThinkingLevel::High)),
+        Some(ReasoningEffort::Low)
+    );
+
+    let pinned_unset = CoderBrain::new(llm, "m".to_string()).with_reasoning_effort(None);
+    assert_eq!(
+        pinned_unset.effective_reasoning_effort(Some(ThinkingLevel::High)),
+        None
+    );
+}
+
+#[tokio::test]
+async fn session_effort_is_sent_and_auto_clears_it() {
+    use crate::agent::scripted_llm::{text, Script};
+    use crate::agent::{Agent, AgentBuilder};
+    use crate::tools::task::ThinkingLevel;
+    use openai_dive::v1::resources::shared::ReasoningEffort;
+
+    let script = Script::new(vec![text("one"), text("two"), text("three")]);
+    let mut agent = AgentBuilder::with_brain(Box::new(CoderBrain::new(
+        script.client("main"),
+        "main-model".to_string(),
+    )))
+    .goal("first")
+    .sudo()
+    .build();
+    *agent.reasoning_effort.write().await = Some(ThinkingLevel::High);
+
+    let mut controller = agent.controller();
+    let handle = tokio::spawn(async move { agent.run().await });
+    controller.wait_turn(Some(5000)).await.unwrap();
+    assert_eq!(
+        script.served()[0].reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+
+    controller
+        .set_reasoning_effort(Some(ThinkingLevel::Low))
+        .await
+        .unwrap();
+    controller
+        .send_user_input("second".to_string())
+        .await
+        .unwrap();
+    controller.wait_turn(Some(5000)).await.unwrap();
+    assert_eq!(
+        script.served()[1].reasoning_effort,
+        Some(ReasoningEffort::Low)
+    );
+
+    controller.set_reasoning_effort(None).await.unwrap();
+    assert_eq!(controller.reasoning_effort().await.unwrap(), None);
+    controller
+        .send_user_input("third".to_string())
+        .await
+        .unwrap();
+    controller.wait_turn(Some(5000)).await.unwrap();
+    assert_eq!(script.served()[2].reasoning_effort, None);
+
+    controller.drop().await.ok();
+    let _ = handle.await;
 }
