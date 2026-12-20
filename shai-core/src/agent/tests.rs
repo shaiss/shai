@@ -466,3 +466,205 @@ async fn test_agent_with_real_tools() {
         }
     }
 }
+
+mod event_drain {
+    use super::*;
+    use crate::agent::{AgentEvent, EventHandlerTask};
+    use std::sync::Mutex as StdMutex;
+
+    fn assistant(text: &str) -> ChatMessage {
+        ChatMessage::Assistant {
+            content: Some(ChatMessageContent::Text(text.to_string())),
+            reasoning: None,
+            reasoning_content: None,
+            tool_calls: None,
+            name: None,
+            audio: None,
+            refusal: None,
+        }
+    }
+
+    fn user_go() -> Vec<ChatMessage> {
+        vec![ChatMessage::User {
+            content: ChatMessageContent::Text("go".to_string()),
+            name: None,
+        }]
+    }
+
+    /// Answers once with a final message, then pauses.
+    struct FinalBrain;
+
+    #[async_trait]
+    impl Brain for FinalBrain {
+        async fn next_step(
+            &mut self,
+            _: ThinkerContext,
+            _: ToolBudgetRef,
+        ) -> Result<ThinkerDecision, AgentError> {
+            Ok(ThinkerDecision::agent_pause(assistant("FINAL-ANSWER")))
+        }
+    }
+
+    /// Fails on its first step.
+    struct FailingBrain;
+
+    #[async_trait]
+    impl Brain for FailingBrain {
+        async fn next_step(
+            &mut self,
+            _: ThinkerContext,
+            _: ToolBudgetRef,
+        ) -> Result<ThinkerDecision, AgentError> {
+            Err(AgentError::LlmError("model unavailable".to_string()))
+        }
+    }
+
+    type Seen = Arc<StdMutex<Vec<AgentEvent>>>;
+
+    fn recorder() -> (Seen, impl Fn(AgentEvent) + Send + Sync + 'static) {
+        let seen: Seen = Arc::new(StdMutex::new(Vec::new()));
+        let sink = seen.clone();
+        (seen, move |event| sink.lock().unwrap().push(event))
+    }
+
+    fn snapshot(seen: &Seen) -> Vec<AgentEvent> {
+        seen.lock().unwrap().clone()
+    }
+
+    fn has_final_answer(events: &[AgentEvent]) -> bool {
+        events.iter().any(|e| {
+            matches!(e, AgentEvent::BrainResult { thought: Ok(m), .. }
+                if matches!(m, ChatMessage::Assistant { content: Some(ChatMessageContent::Text(t)), .. } if t == "FINAL-ANSWER"))
+        })
+    }
+
+    fn ended_completed(events: &[AgentEvent]) -> bool {
+        events.iter().any(|e| {
+            matches!(
+                e,
+                AgentEvent::StatusChanged {
+                    new_status: PublicAgentState::Completed { .. },
+                    ..
+                }
+            )
+        })
+    }
+
+    fn has_notice(events: &[AgentEvent], text: &str) -> bool {
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SubagentsNotice { notice } if notice == text))
+    }
+
+    const TURN_END_NOTICE: &str =
+        "subagents: cancelled 1 background task still running (bg-1): the turn ended";
+
+    #[tokio::test]
+    async fn late_events_are_delivered_before_drain_returns() {
+        let (seen, handler) = recorder();
+        let (agent, printer) = AgentBuilder::with_brain(Box::new(FinalBrain))
+            .with_traces(user_go())
+            .build()
+            .spawn_event_handler(crate::agent::closure_handler(move |e| {
+                handler(e);
+                Box::pin(async {})
+            }));
+        let mut agent = agent;
+        let result = agent.run().await.expect("run");
+        assert!(result.success);
+        // A turn-end notice sent right before the caller moves on.
+        agent
+            .emit_event(AgentEvent::SubagentsNotice {
+                notice: TURN_END_NOTICE.to_string(),
+            })
+            .await
+            .unwrap();
+
+        printer.drain().await;
+
+        // Checked without yielding: everything must be delivered by now.
+        let events = snapshot(&seen);
+        assert!(has_final_answer(&events), "final answer lost: {events:?}");
+        assert!(
+            has_notice(&events, TURN_END_NOTICE),
+            "turn-end notice lost: {events:?}"
+        );
+        assert!(
+            ended_completed(&events),
+            "completed status lost: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_path_drains_without_hanging() {
+        let (seen, handler) = recorder();
+        let (mut agent, printer) = AgentBuilder::with_brain(Box::new(FailingBrain))
+            .with_traces(user_go())
+            .build()
+            .spawn_event_handler(crate::agent::closure_handler(move |e| {
+                handler(e);
+                Box::pin(async {})
+            }));
+        let _ = tokio::time::timeout(Duration::from_secs(10), agent.run())
+            .await
+            .expect("run hung");
+        tokio::time::timeout(Duration::from_secs(10), printer.drain())
+            .await
+            .expect("drain hung after an error");
+        let events = snapshot(&seen);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::BrainResult {
+                    thought: Err(_),
+                    ..
+                }
+            )),
+            "brain error event lost: {events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_without_a_run_returns_and_extra_sender_clones_do_not_block_it() {
+        let (seen, handler) = recorder();
+        let (mut agent, printer) = AgentBuilder::with_brain(Box::new(FinalBrain))
+            .build()
+            .spawn_event_handler(crate::agent::closure_handler(move |e| {
+                handler(e);
+                Box::pin(async {})
+            }));
+        // Clones like the ones the task tools keep.
+        let extra = agent.watch();
+        let sender_clone = agent.tool_ctx.public_event_tx.clone();
+        agent
+            .emit_event(AgentEvent::SubagentsNotice {
+                notice: "early".to_string(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), printer.drain())
+            .await
+            .expect("drain hung");
+        assert!(has_notice(&snapshot(&seen), "early"));
+        drop(extra);
+        drop(sender_clone);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_handle_keeps_the_handler_running() {
+        let (seen, handler) = recorder();
+        let (agent, printer): (_, EventHandlerTask) =
+            AgentBuilder::with_brain(Box::new(FinalBrain))
+                .with_traces(user_go())
+                .build()
+                .spawn_event_handler(crate::agent::closure_handler(move |e| {
+                    handler(e);
+                    Box::pin(async {})
+                }));
+        drop(printer);
+        let mut agent = agent;
+        let _ = agent.run().await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(has_final_answer(&snapshot(&seen)));
+    }
+}
