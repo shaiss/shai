@@ -176,10 +176,14 @@ impl AppHeadless {
             eprintln!("{}", shai_core::agent::output::notice_line(&notice));
         }
 
-        let result = agent
-            .with_event_handler(StdoutEventManager::new())
-            .run()
-            .await;
+        let (mut agent, printer) = agent.spawn_event_handler(StdoutEventManager::new());
+        let result = agent.run().await;
+
+        // The printer runs in its own task: events sent just before the run
+        // ended (the final answer, the turn-end notice) may still be queued.
+        // Deliver them, on success and on error alike, before returning.
+        printer.drain().await;
+        let _ = std::io::Write::flush(&mut std::io::stderr());
 
         finish_headless_run(result, trace).map_err(|e| SessionStartError::other(e.to_string()))
     }
