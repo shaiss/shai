@@ -12,7 +12,7 @@
 //! the user's own commands.
 
 use crate::tools::task::catalog::{is_spoofing_char, MAX_DESCRIPTION_CHARS};
-use std::collections::HashSet;
+use std::collections::{BinaryHeap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,36 @@ pub const MAX_COMMAND_FILE_BYTES: u64 = 64 * 1024;
 /// Maximum number of directory entries collected from one prompts folder.
 /// Extra entries are ignored and reported with a truncation notice.
 pub const MAX_DIR_ENTRIES: usize = 256;
+
+/// Maximum number of directory entries scanned in one prompts folder.
+/// Scanning stops after this many entries, with a truncation notice.
+pub const MAX_SCANNED_DIR_ENTRIES: usize = 4096;
+
+/// Maximum number of per-entry directory read error notices emitted for one
+/// prompts folder. Further errors are counted in one summary notice.
+pub const MAX_DIR_ERROR_NOTICES: usize = 16;
+
+/// A directory entry ordered by file name, for the bounded max-heap that
+/// retains the `MAX_DIR_ENTRIES` lexicographically smallest names.
+#[derive(Debug, Eq, PartialEq)]
+struct NamedPath {
+    name: std::ffi::OsString,
+    path: PathBuf,
+}
+
+impl Ord for NamedPath {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.name
+            .cmp(&other.name)
+            .then_with(|| self.path.cmp(&other.path))
+    }
+}
+
+impl PartialOrd for NamedPath {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// Maximum command name length, in ASCII bytes.
 pub const MAX_COMMAND_NAME_LEN: usize = 64;
@@ -247,34 +277,58 @@ impl SlashCommandCatalog {
         let root = std::fs::canonicalize(dir).ok();
         // Keep the MAX_DIR_ENTRIES lexicographically smallest names, so the
         // loaded set does not depend on the order read_dir returns entries.
-        // Only names are held while scanning; file contents are read later.
-        let mut paths: Vec<PathBuf> = Vec::new();
-        let mut seen_entries = 0usize;
-        for entry in entries {
-            seen_entries += 1;
+        // A max-heap of at most MAX_DIR_ENTRIES names makes each entry
+        // O(log MAX_DIR_ENTRIES), and scanning stops after
+        // MAX_SCANNED_DIR_ENTRIES entries. Only names are held while
+        // scanning; file contents are read later.
+        let mut kept: BinaryHeap<NamedPath> = BinaryHeap::new();
+        let mut scan_capped = false;
+        let mut entry_errors = 0usize;
+        // At most MAX_SCANNED_DIR_ENTRIES + 1 entries are pulled, so a folder
+        // with more entries is detected without scanning it in full.
+        let scanned: Vec<_> = entries.take(MAX_SCANNED_DIR_ENTRIES + 1).collect();
+        let seen_entries = scanned.len().min(MAX_SCANNED_DIR_ENTRIES);
+        if scanned.len() > MAX_SCANNED_DIR_ENTRIES {
+            scan_capped = true;
+        }
+        for entry in scanned.into_iter().take(MAX_SCANNED_DIR_ENTRIES) {
             match entry {
                 Ok(e) => {
-                    let path = e.path();
-                    if paths.len() < MAX_DIR_ENTRIES {
-                        paths.push(path);
-                    } else {
-                        let (idx, largest) = paths
-                            .iter()
-                            .enumerate()
-                            .max_by(|a, b| a.1.file_name().cmp(&b.1.file_name()))
-                            .expect("paths is full");
-                        if path.file_name() < largest.file_name() {
-                            paths[idx] = path;
-                        }
+                    let named = NamedPath {
+                        name: e.file_name(),
+                        path: e.path(),
+                    };
+                    if kept.len() < MAX_DIR_ENTRIES {
+                        kept.push(named);
+                    } else if kept.peek().is_some_and(|largest| named < *largest) {
+                        kept.pop();
+                        kept.push(named);
                     }
                 }
                 Err(e) => {
-                    self.push_notice(&format!(
-                        "commands: error reading entry in {}: {e}",
-                        dir.display()
-                    ));
+                    entry_errors += 1;
+                    if entry_errors <= MAX_DIR_ERROR_NOTICES {
+                        self.push_notice(&format!(
+                            "commands: error reading entry in {}: {e}",
+                            dir.display()
+                        ));
+                    }
                 }
             }
+        }
+        if entry_errors > MAX_DIR_ERROR_NOTICES {
+            self.push_notice(&format!(
+                "commands: {} more entries in {} could not be read",
+                entry_errors - MAX_DIR_ERROR_NOTICES,
+                dir.display()
+            ));
+        }
+        if scan_capped {
+            self.push_notice(&format!(
+                "commands: {} prompts folder {} has more than {MAX_SCANNED_DIR_ENTRIES} entries; only the first {MAX_SCANNED_DIR_ENTRIES} entries scanned are considered",
+                source.label(),
+                dir.display()
+            ));
         }
         if seen_entries > MAX_DIR_ENTRIES {
             self.push_notice(&format!(
@@ -283,6 +337,7 @@ impl SlashCommandCatalog {
                 dir.display()
             ));
         }
+        let mut paths: Vec<PathBuf> = kept.into_iter().map(|n| n.path).collect();
         paths.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
 
         let mut seen_in_dir: HashSet<String> = HashSet::new();
@@ -531,14 +586,15 @@ fn open_command_file(path: &Path) -> std::io::Result<std::fs::File> {
 /// Drop leading and trailing blank lines from a command body while keeping
 /// the leading indentation of the first content line.
 fn trim_blank_lines(body: &str) -> String {
-    let mut lines: Vec<&str> = body.split('\n').collect();
-    while lines.first().is_some_and(|l| l.trim().is_empty()) {
-        lines.remove(0);
-    }
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
-    }
-    let mut out = lines.join("\n");
+    let lines: Vec<&str> = body.split('\n').collect();
+    let Some(start) = lines.iter().position(|l| !l.trim().is_empty()) else {
+        return String::new();
+    };
+    let end = lines
+        .iter()
+        .rposition(|l| !l.trim().is_empty())
+        .map_or(start, |i| i + 1);
+    let mut out = lines[start..end].join("\n");
     let trimmed_len = out.trim_end().len();
     out.truncate(trimmed_len);
     out
@@ -1194,6 +1250,38 @@ mod tests {
             "    indented first line"
         );
         assert!(catalog.get("blank").is_none());
+    }
+
+    #[test]
+    fn directory_scan_stops_at_scan_ceiling() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let user = tmp.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        for i in 0..(MAX_SCANNED_DIR_ENTRIES + 8) {
+            std::fs::write(user.join(format!("c{i:05}.md")), "Body").unwrap();
+        }
+        let catalog = SlashCommandCatalog::discover_in(Some(&user), None, &[]);
+        assert_eq!(catalog.commands().len(), MAX_DIR_ENTRIES);
+        assert!(
+            catalog
+                .notices()
+                .iter()
+                .any(|n| n.contains("more than 4096 entries")),
+            "{:?}",
+            catalog.notices()
+        );
+    }
+
+    #[test]
+    fn trim_blank_lines_is_linear_and_keeps_indentation() {
+        assert_eq!(
+            trim_blank_lines("\n\n    code\n  - x\n\n"),
+            "    code\n  - x"
+        );
+        assert_eq!(trim_blank_lines(" \n\t\n"), "");
+        assert_eq!(trim_blank_lines(""), "");
+        let many = "\n".repeat(MAX_COMMAND_FILE_BYTES as usize);
+        assert_eq!(trim_blank_lines(&many), "");
     }
 
     #[test]

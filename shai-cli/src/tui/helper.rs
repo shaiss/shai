@@ -182,13 +182,50 @@ mod snapshot_tests {
 
     #[test]
     fn help_panel_renders_one_snapshot_per_open() {
+        // Other tests in this binary point XDG_CONFIG_HOME elsewhere; hold the
+        // same lock they use and point it at a private fixture tree.
+        let _lock = crate::tui::app::tests::CONFIG_HOME_LOCK.blocking_lock();
+        let tmp = tempfile::TempDir::new().unwrap();
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", tmp.path());
+        let prompts = tmp.path().join("shai").join("prompts");
+        std::fs::create_dir_all(&prompts).unwrap();
+        std::fs::write(
+            prompts.join("snapone.md"),
+            "---\ndescription: first snapshot command\n---\nBody one\n",
+        )
+        .unwrap();
+
         let help = HelpArea::new();
         let first = help.helper_msg().to_string();
-        assert!(first.contains("Available Commands:"));
-        assert_eq!(help.height() as usize, first.lines().count());
-        // Later layout/draw calls reuse the snapshot taken when the panel opened.
-        assert_eq!(help.helper_msg(), first);
-        let reopened = HelpArea::new();
-        assert_eq!(reopened.helper_msg(), first);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(first.contains("/snapone (user)"), "{first}");
+            assert_eq!(help.height() as usize, first.lines().count());
+
+            // Change the prompt files while the panel is open.
+            std::fs::write(
+                prompts.join("snaptwo.md"),
+                "---\ndescription: added later\n---\nBody two\n",
+            )
+            .unwrap();
+            std::fs::remove_file(prompts.join("snapone.md")).unwrap();
+
+            // The open panel keeps its snapshot.
+            assert_eq!(help.helper_msg(), first);
+            assert!(!help.helper_msg().contains("/snaptwo"));
+
+            // A newly opened panel reflects the change.
+            let reopened = HelpArea::new();
+            assert!(reopened.helper_msg().contains("/snaptwo (user)"));
+            assert!(!reopened.helper_msg().contains("/snapone"));
+        }));
+
+        match previous {
+            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
     }
 }
