@@ -343,6 +343,16 @@ impl App<'_> {
 
     /// Show a notice event, and follow a model switch in the display.
     fn show_notice(&mut self, event: &AgentEvent) {
+        if let AgentEvent::SessionModelChanged {
+            provider, model, ..
+        } = event
+        {
+            // Show the model the user picked with /model.
+            self.agent_meta.set_model(model.clone());
+            self.agent_meta.set_provider(provider.clone());
+            self.status_bar.set_model(model);
+            self.status_bar.set_provider(provider);
+        }
         if let AgentEvent::ModelSwitched { provider, model } = event {
             // Show where the conversation goes from now on.
             self.agent_meta.set_model(model.clone());
@@ -984,6 +994,169 @@ impl App<'_> {
             self.check_permission_queue().await?;
         }
         Ok(())
+    }
+}
+
+impl App<'_> {
+    /// Config that `/model` resolves roles and `<provider>/<model>` against:
+    /// the session's startup primary snapshot, which `/auth` refreshes.
+    fn model_switch_config(&self) -> Option<shai_core::config::config::ShaiConfig> {
+        match self.session_options.startup_primary_config() {
+            Ok(config) => Some(config),
+            Err(_) => shai_core::config::model_switch::load_switch_config().ok(),
+        }
+    }
+
+    fn show_model_text(&mut self, text: &str) {
+        let stick = self.renderer.history().at_bottom();
+        self.renderer.history_mut().add_system_text(text);
+        if stick {
+            self.renderer.history_mut().scroll_to_bottom();
+        }
+    }
+
+    /// Handle `/model` and `/model <spec>`.
+    pub(crate) async fn handle_model_command(&mut self, args: &[&str]) {
+        use shai_core::config::model_switch as ms;
+
+        if self.agent.is_none() {
+            self.notify("No active agent", Duration::from_secs(2));
+            return;
+        }
+        let command = match args {
+            [] => Ok(ms::ModelCommand::Show),
+            [spec] => Ok(ms::ModelCommand::Switch((*spec).to_string())),
+            _ => Err(ms::ModelSwitchError::TooManyArguments),
+        };
+        match command {
+            Err(error) => {
+                let text = format!("/model: {error}");
+                self.show_model_text(&text);
+                self.notify(&text, Duration::from_secs(4));
+            }
+            Ok(ms::ModelCommand::Show) => self.show_model_picker().await,
+            Ok(ms::ModelCommand::Switch(spec)) => self.switch_session_model(&spec).await,
+        }
+    }
+
+    async fn current_session_model(&self) -> Option<shai_core::config::model_switch::SessionModel> {
+        let agent = self.agent.as_ref()?;
+        agent.controller.current_model().await.ok().flatten()
+    }
+
+    /// `/model` without an argument: list the choices in the history and
+    /// open the picker over them.
+    async fn show_model_picker(&mut self) {
+        use shai_core::config::model_switch as ms;
+
+        let current = self.current_session_model().await;
+        let config = self.model_switch_config();
+        let choices = ms::model_choices(config.as_ref(), current.as_ref());
+        let listing = ms::format_model_listing(current.as_ref(), &choices);
+        self.show_model_text(&listing);
+        if choices.is_empty() {
+            self.notify(
+                "No configured roles or provider models; use /model <provider>/<model>",
+                Duration::from_secs(4),
+            );
+            return;
+        }
+        let title = match &current {
+            Some(current) => format!("Select Model (current: {})", ms::redact(&current.label())),
+            None => "Select Model".to_string(),
+        };
+        self.ui_state.model_picker = Some(super::model_picker::ModelPicker::new(
+            title,
+            choices,
+            self.status_bar.palette(),
+        ));
+    }
+
+    /// Resolve `spec` and ask the agent to switch to it.
+    pub(crate) async fn switch_session_model(&mut self, spec: &str) {
+        use shai_core::config::model_switch as ms;
+
+        let Some(agent) = self.agent.as_ref() else {
+            self.notify("No active agent", Duration::from_secs(2));
+            return;
+        };
+        let controller = agent.controller.clone();
+        let config = self.model_switch_config();
+        let secrets = ms::provider_secret_values(config.as_ref());
+        let resolved = match resolve_with_current(&controller, config.as_ref(), spec).await {
+            Ok(switch) => switch,
+            Err(error) => {
+                let text = ms::redact_with(
+                    &format!("/model: {error}; the model is unchanged"),
+                    &secrets,
+                );
+                self.show_model_text(&text);
+                self.notify(&text, Duration::from_secs(6));
+                return;
+            }
+        };
+        match controller.switch_model(resolved).await {
+            Ok(ms::ModelSwitchOutcome::Switched {
+                current,
+                role,
+                prewalk_cancelled,
+            }) => {
+                // The agent's SessionModelChanged event updates the status bar.
+                self.status_bar.set_model(&current.model);
+                self.status_bar.set_provider(&current.provider);
+                self.agent_meta.set_model(current.model.clone());
+                self.agent_meta.set_provider(current.provider.clone());
+                let mut text = format!("Model switched to {}", ms::redact(&current.label()));
+                if let Some(role) = role {
+                    text.push_str(&format!(" (role {})", ms::redact(&role)));
+                }
+                if prewalk_cancelled {
+                    text.push_str("; pending prewalk handoff cancelled");
+                    self.session_options.forget_cancelled_prewalk();
+                }
+                self.show_model_text(&text);
+                self.notify(&text, Duration::from_secs(4));
+            }
+            Ok(ms::ModelSwitchOutcome::Rejected { reason }) => {
+                let text = ms::redact_with(
+                    &format!("/model: {reason}; the model is unchanged"),
+                    &secrets,
+                );
+                self.show_model_text(&text);
+                self.notify(&text, Duration::from_secs(6));
+            }
+            Err(error) => {
+                let text = ms::redact_with(
+                    &format!("/model: could not switch model ({error}); the model is unchanged"),
+                    &secrets,
+                );
+                self.show_model_text(&text);
+                self.notify(&text, Duration::from_secs(6));
+            }
+        }
+    }
+}
+
+/// Resolve `spec`, giving a bare model name the client the session uses.
+async fn resolve_with_current(
+    controller: &shai_core::agent::AgentController,
+    config: Option<&shai_core::config::config::ShaiConfig>,
+    spec: &str,
+) -> Result<
+    shai_core::config::model_switch::ModelSwitch,
+    shai_core::config::model_switch::ModelSwitchError,
+> {
+    use shai_core::config::model_switch as ms;
+
+    // First resolve as if the session had no current client. A role or a
+    // configured provider reference resolves without one; only a bare model
+    // name needs the current client.
+    match ms::resolve_model_switch(config, spec, None) {
+        Err(ms::ModelSwitchError::NoCurrentProvider { .. }) => {
+            let current = controller.current_client_snapshot();
+            ms::resolve_model_switch(config, spec, current.as_ref())
+        }
+        other => other,
     }
 }
 
@@ -1648,7 +1821,7 @@ pub(crate) mod tests {
         let (tx, rx) = broadcast::channel(16);
         app.agent = Some(AppRunningAgent {
             handle: tokio::spawn(async {}),
-            controller: shai_core::agent::AgentController { txcmd },
+            controller: shai_core::agent::AgentController { txcmd, brain: None },
             events: rx,
             tools: Vec::new(),
             identity: std::sync::Arc::new(()),
@@ -2933,7 +3106,7 @@ pub(crate) mod tests {
         let (tx, rx) = broadcast::channel(16);
         app.agent = Some(AppRunningAgent {
             handle: tokio::spawn(async {}),
-            controller: shai_core::agent::AgentController { txcmd },
+            controller: shai_core::agent::AgentController { txcmd, brain: None },
             events: rx,
             tools: Vec::new(),
             identity: std::sync::Arc::new(()),
@@ -3017,7 +3190,7 @@ pub(crate) mod tests {
                         .send(shai_core::agent::protocol::AgentResponse::Ack);
                 }
             }),
-            controller: shai_core::agent::AgentController { txcmd },
+            controller: shai_core::agent::AgentController { txcmd, brain: None },
             events: rx,
             tools: Vec::new(),
             identity: std::sync::Arc::new(()),

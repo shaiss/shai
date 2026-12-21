@@ -3,6 +3,7 @@ pub mod agent;
 pub mod anonymous_fallback;
 pub mod config;
 pub mod lenient;
+pub mod model_switch;
 pub mod prewalk;
 pub mod roles;
 pub(crate) mod section;

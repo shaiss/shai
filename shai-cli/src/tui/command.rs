@@ -88,6 +88,11 @@ const COMMANDS: &[CommandDef] = &[
         description: "switch agent",
         args: &[],
     },
+    CommandDef {
+        name: "/model",
+        description: "show or switch the session model: /model [role | provider/model | model]",
+        args: &[],
+    },
 ];
 
 pub struct CommandRegistry;
@@ -477,6 +482,9 @@ impl CommandRegistry {
                     app.status_bar.palette(),
                     app.session_options.startup_primary_ref(),
                 ));
+            }
+            "/model" => {
+                app.handle_model_command(&args).await;
             }
             _ => {
                 app.notify("command unknown", Duration::from_secs(1));

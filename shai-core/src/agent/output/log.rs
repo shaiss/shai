@@ -89,6 +89,11 @@ impl FileEventLogger {
             AgentEvent::ModelSwitched { provider, model } => {
                 format!("ModelSwitched: {}/{}", provider, model)
             }
+            AgentEvent::SessionModelChanged {
+                provider, model, ..
+            } => {
+                format!("SessionModelChanged: {}/{}", provider, model)
+            }
             AgentEvent::AdvisorNote { severity, note } => {
                 format!("AdvisorNote: {} - {}", severity, note)
             }

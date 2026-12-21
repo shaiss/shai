@@ -706,6 +706,14 @@ impl fmt::Debug for BoundModel {
     }
 }
 
+impl ResolvedModel {
+    /// Credential-like values of the provider entry this model resolved to.
+    /// Never shown; used so an advisor keeps them out of what it is sent.
+    pub(crate) fn credential_values(&self) -> Vec<(String, String)> {
+        crate::config::model_switch::credential_values(&self.provider)
+    }
+}
+
 /// Where a reference came from, which decides how errors describe it.
 enum Origin<'a> {
     /// The value of a role in the config file: named, never quoted.

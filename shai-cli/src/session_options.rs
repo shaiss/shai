@@ -462,6 +462,19 @@ impl SessionOptions {
         self.prewalk.as_ref()
     }
 
+    /// Let go of a prewalk handoff the agent gave up because the user
+    /// switched the session model with `/model`.
+    pub fn forget_cancelled_prewalk(&mut self) {
+        if self
+            .prewalk
+            .as_ref()
+            .is_some_and(|prewalk| prewalk.is_spent() && !prewalk.has_switched())
+        {
+            self.prewalk = None;
+            self.announced = None;
+        }
+    }
+
     /// Start the prewalk trigger over, keeping the one-shot latch.
     ///
     /// Call this before starting the agent that will load a restored

@@ -139,6 +139,20 @@ impl Prewalk {
         self.state.load(Ordering::SeqCst) == SWITCHED
     }
 
+    /// Give up a handoff that has not happened, for good.
+    ///
+    /// Used when the user picks the session model with `/model`: the handoff
+    /// must not override that choice later. The shared latch is claimed, so
+    /// every agent and front-end holding a clone sees the handoff as spent
+    /// and never arms or runs it again. A handoff that already happened, or
+    /// was already given up, is left as it is. Returns true if this call
+    /// gave the handoff up.
+    pub fn cancel(&self) -> bool {
+        self.state
+            .compare_exchange(PENDING, CLAIMED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
     /// Take the handoff for the calling agent. False if it is used up.
     fn claim(&self) -> bool {
         self.state

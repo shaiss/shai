@@ -18,6 +18,23 @@ pub fn notice_text(event: &AgentEvent) -> Option<String> {
             "prewalk: switched to {}/{}, the conversation continues there",
             provider, model
         )),
+        AgentEvent::SessionModelChanged {
+            provider,
+            model,
+            role,
+            prewalk_cancelled,
+            ..
+        } => {
+            let mut text = format!("model: switched to {provider}/{model}");
+            if let Some(role) = role {
+                text.push_str(&format!(" (role {role})"));
+            }
+            text.push_str(", the conversation continues there");
+            if *prewalk_cancelled {
+                text.push_str("; the pending prewalk handoff was cancelled");
+            }
+            Some(text)
+        }
         AgentEvent::AdvisorNote { severity, note } => {
             Some(format!("advisor ({}): {}", severity, note))
         }

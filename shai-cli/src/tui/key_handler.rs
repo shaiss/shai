@@ -156,6 +156,26 @@ impl App<'_> {
         Ok(())
     }
 
+    async fn handle_model_picker_key(
+        &mut self,
+        key_event: crossterm::event::KeyEvent,
+    ) -> io::Result<()> {
+        use super::model_picker::ModelPickerAction;
+
+        let picker = self.ui_state.model_picker.as_mut().unwrap();
+        match picker.handle_key_event(key_event) {
+            Some(ModelPickerAction::Selected(spec)) => {
+                self.ui_state.model_picker = None;
+                self.switch_session_model(&spec).await;
+            }
+            Some(ModelPickerAction::Cancelled) => {
+                self.ui_state.model_picker = None;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     pub(crate) async fn handle_key_event(
         &mut self,
         key_event: crossterm::event::KeyEvent,
@@ -171,6 +191,10 @@ impl App<'_> {
 
         if self.ui_state.agent_picker.is_some() {
             return self.handle_agent_picker_key(key_event).await;
+        }
+
+        if self.ui_state.model_picker.is_some() {
+            return self.handle_model_picker_key(key_event).await;
         }
 
         if self
@@ -605,6 +629,18 @@ impl App<'_> {
                 }
 
                 if let Some(ref mut picker) = self.ui_state.agent_picker {
+                    let picker_area = Rect {
+                        x: 2,
+                        y: 1,
+                        width: frame.area().width.saturating_sub(4),
+                        height: frame.area().height.saturating_sub(2),
+                    };
+                    frame.render_widget(Clear, picker_area);
+                    frame.buffer_mut().set_style(picker_area, bg);
+                    picker.draw(frame, picker_area);
+                }
+
+                if let Some(ref mut picker) = self.ui_state.model_picker {
                     let picker_area = Rect {
                         x: 2,
                         y: 1,

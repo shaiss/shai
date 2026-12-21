@@ -358,6 +358,11 @@ pub struct AgentCore {
     /// Next advisor review ID, kept at the agent level so that reattaching
     /// the advisor does not reuse IDs of reviews that may still complete.
     pub(crate) next_review_id: u64,
+
+    /// Last provider and model read from the brain while it was free, so
+    /// the current model can still be reported while a step holds it.
+    pub(crate) last_session_model:
+        std::sync::Mutex<Option<crate::config::model_switch::SessionModel>>,
 }
 
 pub struct AgentSocket {
@@ -416,6 +421,7 @@ impl AgentCore {
             advisor: None,
             redaction_secrets: Vec::new(),
             next_review_id: 0,
+            last_session_model: std::sync::Mutex::new(None),
         }
     }
 
@@ -488,8 +494,18 @@ impl AgentCore {
             self.socket.tx_command = Some(tx_command);
             self.socket.rx_command = Some(rx_command);
         }
+        if let Ok(brain) = self.brain.try_read() {
+            let current = brain.current_model().map(|(llm, model)| {
+                crate::config::model_switch::SessionModel {
+                    provider: llm.provider_name().to_string(),
+                    model,
+                }
+            });
+            *self.last_session_model.lock().unwrap() = current;
+        }
         AgentController {
             txcmd: self.socket.tx_command.as_ref().unwrap().clone(),
+            brain: Some(self.brain.clone()),
         }
     }
 
@@ -946,6 +962,12 @@ impl AgentCore {
                 self.handle_wait_turn(backchannel).await;
                 return Ok(()); // We handle the response in the spawned task
             }
+            AgentRequest::GetCurrentModel => Ok(AgentResponse::CurrentModel {
+                current: self.session_model().await,
+            }),
+            AgentRequest::SwitchModel(switch) => Ok(AgentResponse::ModelSwitch(
+                self.switch_session_model(switch).await,
+            )),
         }
         .unwrap_or_else(|e| AgentResponse::Error {
             error: e.to_string(),
@@ -954,6 +976,113 @@ impl AgentCore {
         // ignore if channel is closed
         let _ = backchannel.send(res);
         Ok(())
+    }
+
+    /// The provider and model this agent's brain sends its requests with.
+    ///
+    /// `None` when the brain has no model client. While a step holds the
+    /// brain, the last model read while it was free is returned instead.
+    pub async fn session_model(&self) -> Option<crate::config::model_switch::SessionModel> {
+        // Never wait for a step that holds the brain: answer from the last
+        // model seen instead.
+        if let Ok(brain) = self.brain.try_read() {
+            let current = brain.current_model().map(|(llm, model)| {
+                crate::config::model_switch::SessionModel {
+                    provider: llm.provider_name().to_string(),
+                    model,
+                }
+            });
+            *self.last_session_model.lock().unwrap() = current.clone();
+            return current;
+        }
+        self.last_session_model.lock().unwrap().clone()
+    }
+
+    /// Apply a `/model` switch, if the agent is idle.
+    ///
+    /// Only the paused state is idle. While a turn runs (running or
+    /// processing), or once the agent has finished, the switch is rejected
+    /// and neither the brain's client nor anything else is changed. On
+    /// success the conversation trace is kept as it is, a prewalk handoff
+    /// still to come is given up so it cannot override the user's choice,
+    /// and [`AgentEvent::SessionModelChanged`] is emitted.
+    pub(crate) async fn switch_session_model(
+        &mut self,
+        switch: crate::config::model_switch::ModelSwitch,
+    ) -> crate::config::model_switch::ModelSwitchOutcome {
+        use crate::config::model_switch::{ModelSwitchOutcome, SessionModel};
+
+        if !matches!(self.state, InternalAgentState::Paused) {
+            return ModelSwitchOutcome::Rejected {
+                reason: format!(
+                    "cannot switch model while the agent is {}; wait for the current turn to finish",
+                    self.state.to_public()
+                ),
+            };
+        }
+        // A paused agent is not inside a step. If something still holds the
+        // brain, do not wait for it and change nothing.
+        let Ok(mut brain) = self.brain.try_write() else {
+            return ModelSwitchOutcome::Rejected {
+                reason: "cannot switch model while the agent is busy; try again in a moment"
+                    .to_string(),
+            };
+        };
+        if !brain.can_switch_model() {
+            return ModelSwitchOutcome::Rejected {
+                reason: "this agent cannot change model".to_string(),
+            };
+        }
+        let previous = brain.current_model().map(|(llm, model)| SessionModel {
+            provider: llm.provider_name().to_string(),
+            model,
+        });
+        let switched = brain.switch_model(switch.llm().clone(), switch.model().to_string());
+        drop(brain);
+        if !switched {
+            return ModelSwitchOutcome::Rejected {
+                reason: "this agent cannot change model".to_string(),
+            };
+        }
+
+        // The new provider's credentials must stay out of advisor requests.
+        for secret in switch.secrets() {
+            if !self
+                .redaction_secrets
+                .iter()
+                .any(|(_, value)| *value == secret.1)
+            {
+                self.redaction_secrets.push(secret.clone());
+            }
+        }
+        if let Some(session) = self.advisor.as_mut() {
+            session.include_secrets(switch.secrets());
+        }
+
+        let mut prewalk_cancelled = false;
+        if let Some(prewalk) = self.prewalk.take() {
+            prewalk_cancelled = prewalk.cancel();
+        }
+
+        let current = SessionModel {
+            provider: switch.provider().to_string(),
+            model: switch.model().to_string(),
+        };
+        let role = switch.role().map(str::to_string);
+        let _ = self
+            .emit_event(AgentEvent::SessionModelChanged {
+                provider: current.provider.clone(),
+                model: current.model.clone(),
+                previous,
+                role: role.clone(),
+                prewalk_cancelled,
+            })
+            .await;
+        ModelSwitchOutcome::Switched {
+            current,
+            role,
+            prewalk_cancelled,
+        }
     }
 
     /// Handle an event
@@ -1021,4 +1150,309 @@ impl AgentCore {
 pub struct TaskAgentResponse {
     pub success: bool,
     pub message: String,
+}
+
+#[cfg(test)]
+mod model_switch_tests {
+    use crate::agent::brain::{Brain, ThinkerContext, ThinkerDecision, ToolBudgetRef};
+    use crate::agent::scripted_llm::{text, Script};
+    use crate::agent::{
+        Agent, AgentBuilder, AgentController, AgentError, AgentEvent, Prewalk, PublicAgentState,
+    };
+    use crate::config::model_switch::{ModelSwitch, ModelSwitchOutcome};
+    use crate::config::roles::BoundModel;
+    use crate::runners::coder::CoderBrain;
+    use crate::tools::fs::operation_log::FsOperationLog;
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const START: &str = "start";
+    const NEXT: &str = "next";
+
+    fn agent_on(script: &Script) -> crate::agent::AgentCore {
+        let (tools, todos) = AgentBuilder::create_default_tools(Arc::new(FsOperationLog::new()));
+        let brain = CoderBrain::new(script.client(START), "start-model".to_string());
+        AgentBuilder::with_brain(Box::new(brain))
+            .tools(tools)
+            .set_todo_storage(todos)
+            .sudo()
+            .build()
+    }
+
+    async fn wait_for(
+        events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+        pred: impl Fn(&AgentEvent) -> bool,
+    ) -> Vec<AgentEvent> {
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("timed out waiting for event")
+                .expect("event channel closed");
+            let done = pred(&event);
+            seen.push(event);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    fn paused(event: &AgentEvent) -> bool {
+        matches!(
+            event,
+            AgentEvent::StatusChanged {
+                new_status: PublicAgentState::Paused,
+                ..
+            }
+        )
+    }
+
+    async fn start(
+        script: &Script,
+    ) -> (
+        crate::agent::AgentCore,
+        AgentController,
+        tokio::sync::broadcast::Receiver<AgentEvent>,
+    ) {
+        let mut agent = agent_on(script);
+        let controller = agent.controller();
+        let events = agent.watch();
+        (agent, controller, events)
+    }
+
+    #[tokio::test]
+    async fn a_switch_while_paused_changes_the_client_keeps_the_trace_and_emits_the_event() {
+        let script = Script::new(vec![text("first answer"), text("second answer")]);
+        let (mut agent, controller, mut events) = start(&script).await;
+        let handle = tokio::spawn(async move { agent.run().await });
+        wait_for(&mut events, paused).await;
+
+        controller
+            .send_user_input("hello".to_string())
+            .await
+            .unwrap();
+        wait_for(&mut events, paused).await;
+        let before = controller.get_trace().await.unwrap();
+        assert_eq!(script.served_by(), vec![START]);
+
+        let outcome = controller
+            .switch_model(ModelSwitch::new(script.client(NEXT), "next-model"))
+            .await
+            .unwrap();
+        match outcome {
+            ModelSwitchOutcome::Switched {
+                current,
+                role,
+                prewalk_cancelled,
+            } => {
+                assert_eq!(current.label(), "next/next-model");
+                assert_eq!(role, None);
+                assert!(!prewalk_cancelled);
+            }
+            other => panic!("expected switched, got {other:?}"),
+        }
+        let seen = wait_for(&mut events, |e| {
+            matches!(e, AgentEvent::SessionModelChanged { .. })
+        })
+        .await;
+        assert!(seen.iter().any(|e| matches!(
+            e,
+            AgentEvent::SessionModelChanged { provider, model, previous: Some(prev), .. }
+                if provider == NEXT && model == "next-model" && prev.label() == "start/start-model"
+        )));
+
+        let current = controller.current_model().await.unwrap().unwrap();
+        assert_eq!(current.label(), "next/next-model");
+        let snapshot = controller.current_client_snapshot().unwrap();
+        assert_eq!(snapshot.1, "next-model");
+
+        // Trace preserved.
+        let after = controller.get_trace().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&before).unwrap(),
+            serde_json::to_value(&after).unwrap()
+        );
+
+        // The next turn is served by the new client and model, with the
+        // earlier conversation still in the request.
+        controller
+            .send_user_input("again".to_string())
+            .await
+            .unwrap();
+        wait_for(&mut events, paused).await;
+        let served = script.served();
+        assert_eq!(script.served_by(), vec![START, NEXT]);
+        assert_eq!(served[1].model, "next-model");
+        assert!(served[1].messages.len() > served[0].messages.len());
+
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn a_switch_while_busy_is_rejected_and_changes_nothing() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let script = Script::with_replies(vec![
+            crate::agent::scripted_llm::Reply::After(gate.clone(), Box::new(text("late answer"))),
+            text("after").into(),
+        ]);
+        let (mut agent, controller, mut events) = start(&script).await;
+        let handle = tokio::spawn(async move { agent.run().await });
+        wait_for(&mut events, paused).await;
+
+        controller
+            .send_user_input("hello".to_string())
+            .await
+            .unwrap();
+        // Wait until the request is in flight.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while script.served().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let state = controller.get_state().await.unwrap();
+        assert!(!matches!(state, PublicAgentState::Paused), "{state:?}");
+
+        let outcome = controller
+            .switch_model(ModelSwitch::new(script.client(NEXT), "next-model"))
+            .await
+            .unwrap();
+        match outcome {
+            ModelSwitchOutcome::Rejected { reason } => {
+                assert!(
+                    reason.contains("cannot switch model while the agent is"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected rejection, got {other:?}"),
+        }
+        assert_eq!(
+            controller.current_model().await.unwrap().unwrap().label(),
+            "start/start-model"
+        );
+
+        gate.notify_one();
+        let seen = wait_for(&mut events, paused).await;
+        assert!(!seen
+            .iter()
+            .any(|e| matches!(e, AgentEvent::SessionModelChanged { .. })));
+        assert_eq!(script.served_by(), vec![START]);
+
+        // Once paused, the switch works.
+        let outcome = controller
+            .switch_model(ModelSwitch::new(script.client(NEXT), "next-model"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ModelSwitchOutcome::Switched { .. }));
+
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn a_successful_switch_cancels_a_pending_prewalk_handoff() {
+        let script = Script::new(vec![text("answer")]);
+        let mut agent = agent_on(&script);
+        let prewalk = Prewalk::new(BoundModel::new(script.client("target"), "target-model"));
+        agent.arm_prewalk(prewalk.clone()).unwrap();
+        let controller = agent.controller();
+        let mut events = agent.watch();
+        let handle = tokio::spawn(async move { agent.run().await });
+        wait_for(&mut events, paused).await;
+        assert!(!prewalk.is_spent());
+
+        let outcome = controller
+            .switch_model(ModelSwitch::new(script.client(NEXT), "next-model"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ModelSwitchOutcome::Switched {
+                prewalk_cancelled: true,
+                ..
+            }
+        ));
+        assert!(prewalk.is_spent());
+        assert!(!prewalk.has_switched());
+
+        // Even when due, the handoff does not override the user's choice.
+        prewalk.record_success("write", None);
+        prewalk.record_success("todo_write", Some(1));
+        controller.send_user_input("go".to_string()).await.unwrap();
+        wait_for(&mut events, paused).await;
+        assert_eq!(script.served_by(), vec![NEXT]);
+        assert_eq!(
+            controller.current_model().await.unwrap().unwrap().label(),
+            "next/next-model"
+        );
+
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+    }
+
+    struct FixedBrain;
+
+    #[async_trait]
+    impl Brain for FixedBrain {
+        async fn next_step(
+            &mut self,
+            _context: ThinkerContext,
+            _budget: ToolBudgetRef,
+        ) -> Result<ThinkerDecision, AgentError> {
+            Ok(ThinkerDecision::agent_pause(text("fixed")))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_brain_that_cannot_switch_is_rejected() {
+        let script = Script::new(vec![]);
+        let mut agent = AgentBuilder::with_brain(Box::new(FixedBrain))
+            .sudo()
+            .build();
+        let controller = agent.controller();
+        let mut events = agent.watch();
+        let handle = tokio::spawn(async move { agent.run().await });
+        wait_for(&mut events, paused).await;
+        let outcome = controller
+            .switch_model(ModelSwitch::new(script.client(NEXT), "next-model"))
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ModelSwitchOutcome::Rejected {
+                reason: "this agent cannot change model".to_string()
+            }
+        );
+        assert!(controller.current_model().await.unwrap().is_none());
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn request_and_event_debug_show_only_provider_and_model() {
+        let client = Arc::new(shai_llm::LlmClient::openai(
+            "sk-debug-secret-0123456789".to_string(),
+        ));
+        let request = crate::agent::AgentRequest::SwitchModel(ModelSwitch::new(client, "gpt-4o"));
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("sk-debug-secret"), "{debug}");
+        assert!(debug.contains("gpt-4o"), "{debug}");
+
+        let event = AgentEvent::SessionModelChanged {
+            provider: "openai".to_string(),
+            model: "gpt-4o".to_string(),
+            previous: None,
+            role: Some("fast".to_string()),
+            prewalk_cancelled: false,
+        };
+        let debug = format!("{event:?}");
+        assert!(debug.contains("SessionModelChanged"), "{debug}");
+        let notice = crate::agent::notice_text(&event).unwrap();
+        assert_eq!(
+            notice,
+            "model: switched to openai/gpt-4o (role fast), the conversation continues there"
+        );
+    }
 }

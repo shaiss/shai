@@ -5,6 +5,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Duration};
 
 use super::{PermissionResponse, PublicAgentState, UserResponse};
+use crate::config::model_switch::{ModelSwitch, ModelSwitchOutcome, SessionModel};
 
 /// Commands that can be sent to a running agent
 #[derive(Debug, Clone)]
@@ -51,20 +52,51 @@ pub enum AgentRequest {
     /// Drop controller IO, this closes it for all controller.
     /// Once this is done, it cannot be reopen!
     Droping,
+    /// Switch the model this session sends its requests to.
+    ///
+    /// Only applied while the agent is paused (idle between turns). While a
+    /// turn is running the request is rejected and the active client is left
+    /// unchanged. The conversation trace is never touched.
+    SwitchModel(ModelSwitch),
+    /// Get the provider and model this session sends its requests to
+    GetCurrentModel,
 }
 
 /// Commands that can be sent to a running agent
 #[derive(Debug, Clone)]
 pub enum AgentResponse {
     Ack,
-    Method { method: ToolCallMethod },
-    Temperature { temperature: f32 },
-    State { state: PublicAgentState },
-    Trace { trace: Vec<ChatMessage> },
-    SudoStatus { enabled: bool },
-    PlanModeStatus { enabled: bool },
-    PromptsStatus { prompts: Vec<String> },
-    Error { error: String },
+    Method {
+        method: ToolCallMethod,
+    },
+    Temperature {
+        temperature: f32,
+    },
+    State {
+        state: PublicAgentState,
+    },
+    Trace {
+        trace: Vec<ChatMessage>,
+    },
+    SudoStatus {
+        enabled: bool,
+    },
+    PlanModeStatus {
+        enabled: bool,
+    },
+    PromptsStatus {
+        prompts: Vec<String>,
+    },
+    /// Result of [`AgentRequest::SwitchModel`]
+    ModelSwitch(ModelSwitchOutcome),
+    /// Result of [`AgentRequest::GetCurrentModel`]; `None` when the agent's
+    /// brain has no model client
+    CurrentModel {
+        current: Option<SessionModel>,
+    },
+    Error {
+        error: String,
+    },
 }
 
 /// Commands that can be sent to a running agent
@@ -78,6 +110,9 @@ pub struct SentCommand {
 #[derive(Clone)]
 pub struct AgentController {
     pub txcmd: mpsc::UnboundedSender<SentCommand>,
+    /// The agent's brain, so a front-end can read which client and model it
+    /// uses without a round trip. `None` for controllers made in tests.
+    pub brain: Option<std::sync::Arc<tokio::sync::RwLock<Box<dyn super::Brain>>>>,
 }
 
 impl AgentController {
@@ -310,6 +345,39 @@ impl AgentController {
                 "Expected PromptsStatus response".to_string(),
             )),
         }
+    }
+
+    /// Switch the model this session sends its requests to, while paused.
+    pub async fn switch_model(
+        &self,
+        switch: ModelSwitch,
+    ) -> Result<ModelSwitchOutcome, AgentError> {
+        match self.send(AgentRequest::SwitchModel(switch)).await? {
+            AgentResponse::ModelSwitch(outcome) => Ok(outcome),
+            AgentResponse::Error { error } => Err(AgentError::ExecutionError(error)),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected ModelSwitch response".to_string(),
+            )),
+        }
+    }
+
+    /// Get the provider and model this session sends its requests to
+    pub async fn current_model(&self) -> Result<Option<SessionModel>, AgentError> {
+        match self.send(AgentRequest::GetCurrentModel).await? {
+            AgentResponse::CurrentModel { current } => Ok(current),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected CurrentModel response".to_string(),
+            )),
+        }
+    }
+
+    /// The client and model the agent's brain uses now, if it has one and
+    /// is not busy with a step.
+    pub fn current_client_snapshot(&self) -> Option<(std::sync::Arc<shai_llm::LlmClient>, String)> {
+        self.brain
+            .as_ref()
+            .and_then(|brain| brain.try_read().ok())
+            .and_then(|brain| brain.current_model())
     }
 
     /// Get active system prompts
