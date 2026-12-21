@@ -21,7 +21,7 @@
 //! Each value is a `<provider>/<model>` reference. The provider part must name
 //! an entry of `providers`; the role inherits that entry's credentials and
 //! base URL, and only swaps the model. A role never carries credentials of its
-//! own. For `openai`, `anthropic`, `mistral` and `openrouter`, a missing API
+//! own. For `openai`, `anthropic`, `mistral`, `openrouter` and `orcarouter`, a missing API
 //! key may be taken from the user's environment as it was before
 //! [`super::config::ShaiConfig::set_env_vars`] exported a provider's values,
 //! and only that provider's own standard variable is used. An entry that
@@ -81,6 +81,7 @@ const FIXED_OFFICIAL_ENDPOINTS: &[(&str, &str)] = &[
     ("anthropic", "ANTHROPIC_API_KEY"),
     ("mistral", "MISTRAL_API_KEY"),
     ("openrouter", "OPENROUTER_API_KEY"),
+    ("orcarouter", "ORCAROUTER_API_KEY"),
 ];
 
 fn standard_api_key_var(provider: &str) -> Option<&'static str> {
@@ -628,7 +629,7 @@ impl ResolvedModel {
     ///
     /// The resolved provider entry is read first. For a provider with a
     /// fixed official endpoint (`openai`, `anthropic`, `mistral`,
-    /// `openrouter`) and no base-URL override on the entry, a missing API
+    /// `openrouter`, `orcarouter`) and no base-URL override on the entry, a missing API
     /// key may be taken from the pre-export user-env snapshot, using only
     /// that provider's standard variable. The live process environment is
     /// never read: the primary provider exports its own key and base URL
@@ -1348,6 +1349,53 @@ mod tests {
                 .unwrap()
                 .model,
             "Meta-Llama-3_3-70B-Instruct"
+        );
+    }
+
+    #[test]
+    fn ovhcloud_dynamic_model_selectors_are_plain_model_names() {
+        // AI Endpoints virtual models: `@latest`, `@biggest?...`. They are
+        // sent as the model name unchanged; nothing here interprets them.
+        for model in [
+            "code_chat@latest",
+            "qwen@biggest?context_size>100000",
+            "llama@biggest?input_cost<0.5",
+        ] {
+            let reference = format!("ovhcloud/{model}");
+            let parsed = ModelRef::parse(&reference).unwrap();
+            assert_eq!((parsed.provider, parsed.model), ("ovhcloud", model));
+        }
+        // Still visible ASCII only, whatever the selector says.
+        assert!(ModelRef::parse("ovhcloud/qwen@biggest?context_size > 1").is_err());
+        assert!(ModelRef::parse("ovhcloud/qwen@biggest\u{200b}").is_err());
+    }
+
+    #[test]
+    fn a_role_can_name_an_ovhcloud_dynamic_model() {
+        let cfg = config(
+            vec![provider(
+                "ovhcloud",
+                "Qwen3-32B",
+                &[("OVH_API_KEY", "ovh-key")],
+            )],
+            &[
+                ("latest", "ovhcloud/code_chat@latest"),
+                ("big", "ovhcloud/qwen@biggest?context_size>100000"),
+            ],
+        );
+        let latest = cfg.resolve_role("latest").unwrap().unwrap();
+        assert_eq!(latest.label(), "ovhcloud/code_chat@latest");
+        let bound = latest.bind().expect("client");
+        assert_eq!(bound.model(), "code_chat@latest");
+        let big = cfg.resolve_model_target("big").unwrap();
+        assert_eq!(
+            big.bind().unwrap().model(),
+            "qwen@biggest?context_size>100000"
+        );
+        // Directly, too.
+        assert_eq!(
+            label(cfg.resolve_model_ref("ovhcloud/code_chat@latest")),
+            "ovhcloud/code_chat@latest"
         );
     }
 
@@ -2527,6 +2575,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn orcarouter_key_comes_from_the_env_like_the_main_agent() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
+        let _guard = UserEnvGuard::enter(&[("ORCAROUTER_API_KEY", Some(USER_KEY))]);
+        user_env::capture_user_env();
+
+        // A subagent that pins `orcarouter/<model>` while the key is only in
+        // the environment, which is enough for the main agent.
+        let cfg = config(
+            vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])],
+            &[],
+        );
+        let models = crate::tools::task::ConfigModels::from_config(cfg.clone());
+        use crate::tools::task::SubagentModels;
+        let (llm, model) = models
+            .resolve("orcarouter/openai/gpt-4o-mini")
+            .expect("key from the environment");
+        assert_eq!(llm.provider_name(), "orcarouter");
+        assert_eq!(model, "openai/gpt-4o-mini");
+        assert!(!format!("{llm:?}").contains(USER_KEY));
+
+        let resolved = cfg
+            .resolve_model_target("orcarouter/openai/gpt-4o-mini")
+            .unwrap();
+        let from_role = role_isolated_settings("orcarouter", &resolved.provider.env_vars).unwrap();
+        let from_env = LlmClient::isolated_settings(
+            "orcarouter",
+            &HashMap::from([("ORCAROUTER_API_KEY".into(), USER_KEY.into())]),
+        )
+        .unwrap();
+        assert_eq!(from_role, from_env);
+
+        // A key in the entry still wins over the environment.
+        let cfg = config(
+            vec![provider(
+                "orcarouter",
+                "openai/gpt-4.1-mini",
+                &[("ORCAROUTER_API_KEY", CONFIG_KEY)],
+            )],
+            &[],
+        );
+        let resolved = cfg
+            .resolve_model_target("orcarouter/openai/gpt-4o-mini")
+            .unwrap();
+        let from_role = role_isolated_settings("orcarouter", &resolved.provider.env_vars).unwrap();
+        let from_config = LlmClient::isolated_settings(
+            "orcarouter",
+            &HashMap::from([("ORCAROUTER_API_KEY".into(), CONFIG_KEY.into())]),
+        )
+        .unwrap();
+        assert_eq!(from_role, from_config);
+    }
+
+    #[tokio::test]
+    async fn orcarouter_without_any_key_names_both_places_and_no_value() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
+        let _guard = UserEnvGuard::enter(&[]);
+        user_env::capture_user_env();
+        let cfg = config(
+            vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])],
+            &[],
+        );
+        let error = cfg
+            .resolve_model_target("orcarouter/openai/gpt-4o-mini")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("or the ORCAROUTER_API_KEY environment variable"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn env_fallback_is_refused_when_base_url_is_overridden() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
         let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
@@ -2762,6 +2882,7 @@ mod tests {
             ("anthropic", "claude-sonnet-4-5", "ANTHROPIC_API_KEY"),
             ("mistral", "mistral-small-latest", "MISTRAL_API_KEY"),
             ("openrouter", "openai/gpt-4o-mini", "OPENROUTER_API_KEY"),
+            ("orcarouter", "openai/gpt-4o-mini", "ORCAROUTER_API_KEY"),
         ];
         for &(provider_name, model, own_key) in OFFICIAL {
             for &(_, _, other_key) in OFFICIAL {

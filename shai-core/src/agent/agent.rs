@@ -75,21 +75,154 @@ pub struct ToolCache {
     pub command_cache: Arc<RwLock<Vec<(String, String)>>>,
     /// Cache of recently read files for duplicate detection
     pub read_cache: Arc<RwLock<Vec<(String, String)>>>,
+    /// Bumped whenever the whole read cache is invalidated, e.g. after a
+    /// subagent ran. A `read` stores its result only if the generation is
+    /// still the one it started under, so a read that overlapped the
+    /// invalidation cannot put pre-edit contents back.
+    pub read_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The generation the read cache has actually been cleared for. It
+    /// trails `read_generation` while a clear is still pending; no cached
+    /// read is served in between.
+    pub read_cleared: Arc<std::sync::atomic::AtomicU64>,
+    /// How many subagents are running; while any is, the read cache is
+    /// neither served nor stored into.
+    pub read_suspended: Arc<std::sync::atomic::AtomicUsize>,
     /// Maps tool_call_id → tool call metadata for smart compaction messages
     pub tool_call_metadata: Arc<RwLock<std::collections::HashMap<String, ToolCallInfo>>>,
     pub max_cached_commands: usize,
     pub max_cached_reads: usize,
 }
 
+use std::sync::atomic::Ordering;
+
 impl ToolCache {
     pub fn new(compaction_config: &CompactionConfig) -> Self {
         Self {
             command_cache: Arc::new(RwLock::new(Vec::new())),
             read_cache: Arc::new(RwLock::new(Vec::new())),
+            read_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            read_cleared: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            read_suspended: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             tool_call_metadata: Arc::new(RwLock::new(std::collections::HashMap::new())),
             max_cached_commands: compaction_config.max_cached_commands,
             max_cached_reads: compaction_config.max_cached_reads,
         }
+    }
+
+    /// The generation a `read` starts under; pass it to [`Self::store_read`].
+    pub fn read_started(&self) -> u64 {
+        self.read_generation.load(Ordering::SeqCst)
+    }
+
+    /// Whether cached reads must not be served or stored now: a subagent is
+    /// running (it may edit any file), or an invalidation has begun and its
+    /// clear has not happened yet.
+    fn reads_unavailable(&self) -> bool {
+        self.read_suspended.load(Ordering::SeqCst) > 0
+            || self.read_generation.load(Ordering::SeqCst)
+                != self.read_cleared.load(Ordering::SeqCst)
+    }
+
+    /// The cached result for `key`, unless cached reads are unavailable.
+    /// Checked before the lock, under it, and again once the entry is
+    /// copied, so an invalidation that begins meanwhile (it does not take
+    /// the lock to start) is not answered from before it.
+    pub async fn cached_read(&self, key: &str) -> Option<String> {
+        if self.reads_unavailable() {
+            return None;
+        }
+        let cache = self.read_cache.read().await;
+        if self.reads_unavailable() {
+            return None;
+        }
+        let hit = cache
+            .iter()
+            .rev()
+            .find(|(c, _)| c == key)
+            .map(|(_, output)| output.clone());
+        if self.reads_unavailable() {
+            return None;
+        }
+        hit
+    }
+
+    /// Cache a `read` result, unless cached reads are suspended or the
+    /// cache was invalidated since the read started (`started` is what
+    /// [`Self::read_started`] returned): its contents may be from before an
+    /// edit. A clear still pending for the current generation (a drop that
+    /// could not schedule it) is done here, under the lock.
+    pub async fn store_read(&self, key: String, output: String, started: u64) {
+        let mut cache = self.read_cache.write().await;
+        if self.read_suspended.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let generation = self.read_generation.load(Ordering::SeqCst);
+        if generation != started {
+            return;
+        }
+        if self.read_cleared.load(Ordering::SeqCst) < generation {
+            cache.clear();
+            self.read_cleared.fetch_max(generation, Ordering::SeqCst);
+        }
+        cache.push((key, output));
+        if cache.len() > self.max_cached_reads {
+            cache.remove(0);
+        }
+    }
+
+    /// Drop every cached read, awaiting the clear. The generation moves
+    /// first, before the lock is awaited, so nothing is served from before
+    /// while the clear waits; after it returns no read that started earlier
+    /// can store its result.
+    pub async fn invalidate_reads(&self) {
+        let generation = self.read_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut cache = self.read_cache.write().await;
+        cache.clear();
+        self.read_cleared.fetch_max(generation, Ordering::SeqCst);
+    }
+
+    /// [`Self::invalidate_reads`] for a place that cannot await (a drop).
+    /// The generation moves at once, so nothing is stored or served from
+    /// before; the clear follows as soon as the lock is free (or with the
+    /// next stored read, if it cannot be scheduled).
+    pub fn invalidate_reads_now(&self) {
+        let generation = self.read_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut cache) = self.read_cache.try_write() {
+            cache.clear();
+            self.read_cleared.fetch_max(generation, Ordering::SeqCst);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let this = self.clone();
+            handle.spawn(async move {
+                let mut cache = this.read_cache.write().await;
+                cache.clear();
+                this.read_cleared.fetch_max(generation, Ordering::SeqCst);
+            });
+        }
+    }
+
+    /// A subagent starts: until [`Self::resume_reads`], nothing is served
+    /// from the cache or stored in it, since the subagent may edit any file
+    /// while the parent keeps reading.
+    pub fn suspend_reads(&self) {
+        self.read_suspended.fetch_add(1, Ordering::SeqCst);
+        self.invalidate_reads_now();
+    }
+
+    /// The subagent ended: clear the cache, then allow it again.
+    pub async fn resume_reads(&self) {
+        self.invalidate_reads().await;
+        self.end_suspension();
+    }
+
+    /// Lift one [`Self::suspend_reads`], after the clear it needs.
+    pub fn end_suspension(&self) {
+        self.read_suspended.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// [`Self::resume_reads`] for a place that cannot await (a drop).
+    pub fn resume_reads_now(&self) {
+        self.invalidate_reads_now();
+        self.end_suspension();
     }
 }
 
@@ -143,6 +276,29 @@ impl ToolBudget {
     }
 }
 
+/// Handle to an event handler task started by
+/// [`AgentCore::spawn_event_handler`].
+pub struct EventHandlerTask {
+    drain: Option<oneshot::Sender<()>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl EventHandlerTask {
+    /// Deliver every event already sent to the handler, then stop its task.
+    ///
+    /// Returns once the handler has handled all of them, so the caller can
+    /// exit without losing events sent just before the run ended. It does
+    /// not wait for the event channel to close, so sender clones still held
+    /// by the agent or its tools cannot make it hang.
+    pub async fn drain(mut self) {
+        if let Some(drain) = self.drain.take() {
+            let _ = drain.send(());
+        }
+        // A handler task that panicked has nothing left to deliver.
+        let _ = self.handle.await;
+    }
+}
+
 /// Bundles shared state passed to tool coroutines.
 /// All fields are behind Arc/Vec so the struct is cheaply cloneable for sub-agents.
 #[derive(Clone)]
@@ -164,6 +320,9 @@ pub struct ToolContext {
     // Caching & budget
     pub tool_cache: ToolCache,
     pub tool_budget: ToolBudget,
+    /// A subagent's setting: a tool call refused because the session is
+    /// non-interactive ends the agent's turn, as a denied call does.
+    pub(crate) stop_on_headless_denial: bool,
 }
 
 /// Core agent implementation that orchestrates any Thinker implementation
@@ -255,6 +414,7 @@ impl AgentCore {
                 prewalk_signals: Arc::new(PrewalkSignals::default()),
                 tool_cache,
                 tool_budget,
+                stop_on_headless_denial: false,
             },
             prewalk: None,
             advisor: None,
@@ -372,25 +532,89 @@ impl AgentCore {
         self
     }
 
-    /// Register an event handler that implements AgentEventHandler
-    pub fn with_event_handler<H>(mut self, handler: H) -> Self
+    /// Register an event handler that implements AgentEventHandler, and get
+    /// a handle that can wait for the handler to deliver every event sent
+    /// so far (see [`EventHandlerTask::drain`]).
+    ///
+    /// The handler runs in its own task, so events sent just before
+    /// [`Agent::run`] returns may still be queued when it does. A caller
+    /// that exits right after the run, such as headless mode, drains the
+    /// handle first so that none of them is lost.
+    pub fn spawn_event_handler<H>(mut self, handler: H) -> (Self, EventHandlerTask)
     where
         H: AgentEventHandler + 'static,
     {
         self.assert_socket_created();
         let mut rx = self.tool_ctx.public_event_tx.as_ref().unwrap().subscribe();
-        _ = tokio::spawn(async move {
+        let (drain_tx, mut drain_rx) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            // Set once the drain request was answered, or once the handle was
+            // dropped without asking: a finished oneshot must not be polled again.
+            let mut drain_pending = true;
             loop {
-                match rx.recv().await {
-                    Ok(event) => handler.handle_event(event).await,
-                    // A handler that fell behind has missed events. That is
-                    // no reason to deliver none of the later ones.
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+                tokio::select! {
+                    // A drain request wins over new events, so a sender that
+                    // keeps going cannot hold the drain back.
+                    biased;
+                    drained = &mut drain_rx, if drain_pending => {
+                        drain_pending = false;
+                        if drained.is_err() {
+                            // The handle was dropped without a drain request
+                            // (`with_event_handler`): keep delivering as before.
+                            continue;
+                        }
+                        // The run is over. Deliver what is already queued, then
+                        // stop. The channel itself is not waited on: the agent and
+                        // its tools keep sender clones, so it does not close when
+                        // the run ends.
+                        // Only the events queued when the request arrived are
+                        // delivered. Events sent after that are not waited
+                        // for, so a sender that keeps going cannot keep this
+                        // loop from ending.
+                        let mut queued = rx.len();
+                        while queued > 0 {
+                            match rx.try_recv() {
+                                Ok(event) => {
+                                    queued -= 1;
+                                    handler.handle_event(event).await;
+                                }
+                                // The missed events were part of the backlog.
+                                Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                                    queued = queued.saturating_sub(missed as usize);
+                                }
+                                Err(broadcast::error::TryRecvError::Empty)
+                                | Err(broadcast::error::TryRecvError::Closed) => break,
+                            }
+                        }
+                        break;
+                    }
+                    event = rx.recv() => {
+                        match event {
+                            Ok(event) => handler.handle_event(event).await,
+                            // A handler that fell behind has missed events. That is
+                            // no reason to deliver none of the later ones.
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
                 }
             }
         });
-        self
+        (
+            self,
+            EventHandlerTask {
+                drain: Some(drain_tx),
+                handle,
+            },
+        )
+    }
+
+    /// Register an event handler that implements AgentEventHandler
+    pub fn with_event_handler<H>(self, handler: H) -> Self
+    where
+        H: AgentEventHandler + 'static,
+    {
+        self.spawn_event_handler(handler).0
     }
 
     /// Handle WaitTurn command by spawning a task that waits for Paused state
@@ -447,6 +671,9 @@ impl AgentCore {
 
     /// Main execution loop with single command receiver
     async fn start(&mut self) -> Result<AgentResult, AgentError> {
+        // The event channel is final now: lend it to any `task` tool.
+        self.attach_task_tools();
+
         self.handle_event(InternalAgentEvent::AgentInitialized)
             .await?;
 
@@ -525,7 +752,7 @@ impl AgentCore {
     }
 
     /// Handle a command
-    async fn handle_command(&mut self, command: SentCommand) -> Result<(), AgentError> {
+    pub(crate) async fn handle_command(&mut self, command: SentCommand) -> Result<(), AgentError> {
         debug!(target: "agent::command", event = ?command);
         let SentCommand {
             command,
@@ -590,6 +817,11 @@ impl AgentCore {
                     Ok(AgentResponse::Ack)
                 }),
             AgentRequest::Regenerate => {
+                self.cancel_turn_token();
+                #[cfg(test)]
+                self.pause_before_sweep().await;
+                self.stop_background_subagents("the turn was regenerated")
+                    .await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
                     .and({
@@ -615,6 +847,8 @@ impl AgentCore {
             AgentRequest::SwitchToolCallMethod { method } => {
                 if let Some(method) = method {
                     self.method = method;
+                    // Subagents started from now on use the new method too.
+                    self.refresh_task_tool_method();
                 }
                 Ok(AgentResponse::Method {
                     method: self.method,
@@ -625,6 +859,13 @@ impl AgentCore {
                 Ok(AgentResponse::Temperature { temperature })
             }
             AgentRequest::SendUserInput { input } => {
+                // A new turn: the background subagents of the one before go,
+                // even when the agent is between steps (Running), where
+                // `CancelTask` does nothing.
+                self.cancel_turn_token();
+                #[cfg(test)]
+                self.pause_before_sweep().await;
+                self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
                     .and({
@@ -648,6 +889,10 @@ impl AgentCore {
                     })
             }
             AgentRequest::SendTrace { messages } => {
+                self.cancel_turn_token();
+                #[cfg(test)]
+                self.pause_before_sweep().await;
+                self.stop_background_subagents("a new turn started").await;
                 self.handle_event(InternalAgentEvent::CancelTask)
                     .await
                     .and({
@@ -717,7 +962,10 @@ impl AgentCore {
     }
 
     /// Handle an event
-    async fn handle_event(&mut self, event: InternalAgentEvent) -> Result<(), AgentError> {
+    pub(crate) async fn handle_event(
+        &mut self,
+        event: InternalAgentEvent,
+    ) -> Result<(), AgentError> {
         debug!(target: "agent::internal_event", event = ?event);
         match self.state {
             InternalAgentState::Starting => self.state_starting_handle_event(event).await,
@@ -732,6 +980,17 @@ impl AgentCore {
 
     /// Set agent status and emit event
     pub async fn set_state(&mut self, to_state: InternalAgentState) {
+        // Background subagents belong to the turn that started them: a turn
+        // that ends (paused for the user, completed, failed) takes them along.
+        if matches!(
+            to_state,
+            InternalAgentState::Paused
+                | InternalAgentState::Completed { .. }
+                | InternalAgentState::Failed { .. }
+        ) {
+            self.cancel_turn_token();
+            self.stop_background_subagents("the turn ended").await;
+        }
         let old_state = self.state.to_public();
         let new_state = to_state.to_public();
 

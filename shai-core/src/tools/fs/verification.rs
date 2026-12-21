@@ -1,6 +1,7 @@
 use crate::config::agent::VerificationConfig;
 #[cfg(unix)]
 use crate::tools::bash::bash::ProcessGroupGuard;
+#[cfg(not(windows))]
 use crate::tools::bash::BashTool;
 use crate::tools::env_scrub::secret_env_names;
 use std::path::Path;
@@ -78,7 +79,16 @@ impl Check {
         // The signals go out within the grace period. The wait that follows
         // is for the check to be gone, and a check that cannot be killed (it
         // runs as another user) must not hold a cancel or a timeout back.
+        #[cfg(not(windows))]
         let killed = BashTool::kill_process_group(&mut self.child);
+        // On Windows the bash tool's kill also ends the Job Object it put its
+        // shell in. A check is not in one: it is killed, and reaped, directly,
+        // as before, and kill_on_drop covers a check that is dropped.
+        #[cfg(windows)]
+        let killed = async {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        };
         let _ = tokio::time::timeout(KILL_WAIT, killed).await;
         #[cfg(unix)]
         self.group_guard.disarm();
