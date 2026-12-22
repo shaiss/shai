@@ -245,7 +245,13 @@ impl App<'_> {
                 let (llm, model) = config.llm_from_config().await?;
                 let provider = llm.provider().name().to_string();
                 Ok(BuiltAgent {
-                    agent: coder(Arc::new(llm), model.clone()),
+                    agent: {
+                        let mut agent = coder(Arc::new(llm), model.clone());
+                        agent.add_display_secrets(
+                            shai_core::config::model_switch::provider_secret_values(Some(&config)),
+                        );
+                        agent
+                    },
                     name: None,
                     model,
                     provider,

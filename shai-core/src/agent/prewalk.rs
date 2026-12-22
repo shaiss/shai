@@ -324,10 +324,10 @@ impl AgentCore {
             // Remember the new model, so it is reported even while the next
             // step holds the brain.
             *self.last_session_model.lock().unwrap() =
-                Some(crate::config::model_switch::SessionModel {
-                    provider: target.provider().to_string(),
-                    model: target.model().to_string(),
-                });
+                Some(self.reported_session_model(
+                    target.provider().to_string(),
+                    target.model().to_string(),
+                ));
             info!(target: "agent::prewalk", to = %target.label(), "session handed off");
             let _ = self
                 .emit_event(AgentEvent::ModelSwitched {

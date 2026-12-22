@@ -365,6 +365,11 @@ pub struct AgentCore {
     pub(crate) last_session_model:
         std::sync::Mutex<Option<crate::config::model_switch::SessionModel>>,
 
+    /// Configured provider values that `/model` keeps out of what it shows,
+    /// learned from the switches made in this session, so the current model
+    /// can be shown without them too.
+    pub(crate) display_secrets: Vec<String>,
+
     /// ID of the latest post-edit verification run: the only one whose
     /// result the agent may be waiting for.
     pub(crate) verification_run_id: u64,
@@ -454,6 +459,7 @@ impl AgentCore {
             redaction_secrets: Vec::new(),
             next_review_id: 0,
             last_session_model: std::sync::Mutex::new(None),
+            display_secrets: Vec::new(),
             verification_run_id: 0,
             verification_files: Default::default(),
             verification_task: None,
@@ -532,10 +538,7 @@ impl AgentCore {
         }
         if let Ok(brain) = self.brain.try_read() {
             let current = brain.current_model().map(|(llm, model)| {
-                crate::config::model_switch::SessionModel {
-                    provider: llm.provider_name().to_string(),
-                    model,
-                }
+                self.reported_session_model(llm.provider_name().to_string(), model)
             });
             *self.last_session_model.lock().unwrap() = current;
         }
@@ -1016,6 +1019,39 @@ impl AgentCore {
 
     /// The provider and model this agent's brain sends its requests with.
     ///
+    /// Also keep these configured provider values out of the model this
+    /// agent reports.
+    pub fn add_display_secrets(&mut self, values: Vec<String>) {
+        for value in values {
+            if !self.display_secrets.contains(&value) {
+                self.display_secrets.push(value);
+            }
+        }
+    }
+
+    /// The configured values known to this agent: those it was built with,
+    /// and those learned from `/model` switches.
+    fn known_display_secrets(&self) -> Vec<String> {
+        let mut known = self.display_secrets.clone();
+        for (_, value) in &self.redaction_secrets {
+            if !known.contains(value) {
+                known.push(value.clone());
+            }
+        }
+        known
+    }
+
+    /// `model` on `provider`, as reported to callers: the raw names, with
+    /// Debug and Display hiding the configured values known to this agent.
+    pub(crate) fn reported_session_model(
+        &self,
+        provider: impl Into<String>,
+        model: impl Into<String>,
+    ) -> crate::config::model_switch::SessionModel {
+        crate::config::model_switch::SessionModel::new(provider, model)
+            .redacted_with(&self.known_display_secrets())
+    }
+
     /// `None` when the brain has no model client. While a step holds the
     /// brain, the last model read while it was free is returned instead.
     pub async fn session_model(&self) -> Option<crate::config::model_switch::SessionModel> {
@@ -1023,10 +1059,7 @@ impl AgentCore {
         // model seen instead.
         if let Ok(brain) = self.brain.try_read() {
             let current = brain.current_model().map(|(llm, model)| {
-                crate::config::model_switch::SessionModel {
-                    provider: llm.provider_name().to_string(),
-                    model,
-                }
+                self.reported_session_model(llm.provider_name().to_string(), model)
             });
             *self.last_session_model.lock().unwrap() = current.clone();
             return current;
@@ -1069,10 +1102,9 @@ impl AgentCore {
                 reason: "this agent cannot change model".to_string(),
             };
         }
-        let previous = brain.current_model().map(|(llm, model)| SessionModel {
-            provider: llm.provider_name().to_string(),
-            model,
-        });
+        let previous = brain
+            .current_model()
+            .map(|(llm, model)| SessionModel::new(llm.provider_name().to_string(), model));
         let switched = brain.switch_model(switch.llm().clone(), switch.model().to_string());
         drop(brain);
         if !switched {
@@ -1102,10 +1134,14 @@ impl AgentCore {
 
         // Remember the new model, so it is reported even while the next
         // step holds the brain.
-        *self.last_session_model.lock().unwrap() = Some(SessionModel {
-            provider: switch.provider().to_string(),
-            model: switch.model().to_string(),
-        });
+        for value in switch.display_secrets() {
+            if !self.display_secrets.contains(value) {
+                self.display_secrets.push(value.clone());
+            }
+        }
+        let remembered =
+            self.reported_session_model(switch.provider().to_string(), switch.model().to_string());
+        *self.last_session_model.lock().unwrap() = Some(remembered);
 
         // What is shown or logged never carries a configured provider
         // value, even one without a known key prefix. The model the brain
@@ -1117,14 +1153,9 @@ impl AgentCore {
             }
         }
         let shown = |text: &str| crate::config::model_switch::redact_with(text, &known);
-        let current = SessionModel {
-            provider: shown(switch.provider()),
-            model: shown(switch.model()),
-        };
-        let previous = previous.map(|previous| SessionModel {
-            provider: shown(&previous.provider),
-            model: shown(&previous.model),
-        });
+        let current = SessionModel::new(shown(switch.provider()), shown(switch.model()));
+        let previous = previous
+            .map(|previous| SessionModel::new(shown(&previous.provider), shown(&previous.model)));
         let role = switch.role().map(&shown);
         let _ = self
             .emit_event(AgentEvent::SessionModelChanged {
@@ -1491,6 +1522,102 @@ mod model_switch_tests {
         let _ = handle.await;
     }
 
+    #[tokio::test]
+    async fn startup_session_model_hides_another_providers_configured_value_before_any_switch() {
+        // A configured value of another provider, with no known key prefix,
+        // that the startup model happens to equal.
+        const UNUSUAL: &str = "unusual-credential-value-98765";
+        let cfg: crate::config::config::ShaiConfig = serde_json::from_str(&format!(
+            r#"{{"providers":[
+                {{"provider":"openai","env_vars":{{"OPENAI_API_KEY":"sk-start-key-11111"}},"model":"{UNUSUAL}","tool_method":"FunctionCall"}},
+                {{"provider":"openai","env_vars":{{"OPENAI_API_KEY":"sk-other-key-22222","MY_CREDENTIAL":"{UNUSUAL}"}},"model":"gpt-4.1","tool_method":"FunctionCall"}}
+            ],"selected_provider":0}}"#
+        ))
+        .unwrap();
+        let script = Script::new(vec![text("first answer")]);
+        let (tools, todos) = AgentBuilder::create_default_tools(Arc::new(FsOperationLog::new()));
+        let brain = CoderBrain::new(script.client(START), UNUSUAL.to_string());
+        let mut agent = AgentBuilder::with_brain(Box::new(brain))
+            .tools(tools)
+            .set_todo_storage(todos)
+            .sudo()
+            .with_config_display_secrets(Some(&cfg))
+            .build();
+        let controller = agent.controller();
+        let mut events = agent.watch();
+        let handle = tokio::spawn(async move { agent.run().await });
+        wait_for(&mut events, paused).await;
+
+        let current = controller.current_model().await.unwrap().unwrap();
+        assert_eq!(current.model, UNUSUAL, "the raw model is kept");
+        let debug = format!("{current:?}");
+        let display = format!("{current}");
+        assert!(!debug.contains(UNUSUAL), "{debug}");
+        assert!(!display.contains(UNUSUAL), "{display}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        let response = crate::agent::protocol::AgentResponse::CurrentModel {
+            current: Some(current),
+        };
+        let debug = format!("{response:?}");
+        assert!(!debug.contains(UNUSUAL), "{debug}");
+
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_model_debug_and_display_hide_a_configured_value_used_as_a_bare_model() {
+        use crate::config::model_switch::SessionModel;
+
+        // A configured value with no known key prefix, used as a bare model.
+        const UNUSUAL: &str = "unusual-credential-value-98765";
+        let script = Script::new(vec![text("first answer")]);
+        let (mut agent, controller, mut events) = start(&script).await;
+        let handle = tokio::spawn(async move { agent.run().await });
+        wait_for(&mut events, paused).await;
+
+        let outcome = controller
+            .switch_model(
+                ModelSwitch::new(script.client(START), UNUSUAL)
+                    .with_display_secrets(vec![UNUSUAL.to_string()]),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, ModelSwitchOutcome::Switched { .. }),
+            "not switched: {outcome:?}"
+        );
+        assert!(!format!("{outcome:?}").contains(UNUSUAL), "{outcome:?}");
+
+        let current = controller.current_model().await.unwrap().unwrap();
+        assert_eq!(current.model, UNUSUAL, "the raw model is kept");
+        let debug = format!("{current:?}");
+        let display = format!("{current}");
+        assert!(!debug.contains(UNUSUAL), "{debug}");
+        assert!(!display.contains(UNUSUAL), "{display}");
+
+        let response = crate::agent::protocol::AgentResponse::CurrentModel {
+            current: Some(current),
+        };
+        let debug = format!("{response:?}");
+        assert!(!debug.contains(UNUSUAL), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        // Without the configured values, pattern-shaped keys are still hidden.
+        const KEY: &str = "sk-pasted-key-0123456789abcdef";
+        let plain = SessionModel::new("openai", KEY);
+        assert_eq!(plain.model, KEY);
+        assert!(!format!("{plain:?}").contains(KEY));
+        assert!(!format!("{plain}").contains(KEY));
+        let other = SessionModel::new("openai", KEY).redacted_with(&[]);
+        assert_eq!(plain, other, "equality ignores how a model is shown");
+        assert_ne!(plain, SessionModel::new("openai", "gpt-4o".to_string()));
+
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+    }
+
     #[test]
     fn session_model_changed_notice_debug_and_log_redact_a_key_shaped_model() {
         use crate::agent::AgentEventHandler;
@@ -1499,10 +1626,10 @@ mod model_switch_tests {
         let event = AgentEvent::SessionModelChanged {
             provider: "openai".to_string(),
             model: KEY.to_string(),
-            previous: Some(crate::config::model_switch::SessionModel {
-                provider: "openai".to_string(),
-                model: KEY.to_string(),
-            }),
+            previous: Some(crate::config::model_switch::SessionModel::new(
+                "openai".to_string(),
+                KEY.to_string(),
+            )),
             role: None,
             prewalk_cancelled: false,
         };

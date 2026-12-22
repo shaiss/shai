@@ -138,10 +138,10 @@ impl ModelSwitch {
     /// This switch shown for display, with configured provider values
     /// replaced by `<redacted>` as well.
     pub fn redacted_for_display(&self) -> SessionModel {
-        SessionModel {
-            provider: self.redact_for_display(self.provider()),
-            model: self.redact_for_display(self.model()),
-        }
+        SessionModel::new(
+            self.redact_for_display(self.provider()),
+            self.redact_for_display(self.model()),
+        )
     }
 
     /// The role this switch was asked for through, redacted for display.
@@ -197,30 +197,70 @@ impl fmt::Debug for ModelSwitch {
 }
 
 /// The model a session runs on, as reported by the agent.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// `provider` and `model` are the raw names, as sent with requests. Debug and
+/// Display print `label()` redacted: with the configured provider values when
+/// they were given through [`SessionModel::redacted_with`], and with the
+/// credential patterns alone otherwise. Equality compares the raw names only.
+#[derive(Clone)]
 pub struct SessionModel {
     /// Provider name.
     pub provider: String,
     /// Model name.
     pub model: String,
+    /// `label()` redacted with the configured provider values, when known.
+    display: Option<String>,
 }
 
+impl PartialEq for SessionModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.provider == other.provider && self.model == other.model
+    }
+}
+
+impl Eq for SessionModel {}
+
 impl SessionModel {
-    /// `<provider>/<model>`.
+    /// The model `model` on `provider`, with no configured values known:
+    /// Debug and Display redact credential-shaped text only.
+    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+            display: None,
+        }
+    }
+
+    /// The same model, with Debug and Display also hiding the configured
+    /// provider values in `known`.
+    pub fn redacted_with(mut self, known: &[String]) -> Self {
+        self.display = Some(redact_with(&self.label(), known));
+        self
+    }
+
+    /// `<provider>/<model>`, as sent with requests.
     pub fn label(&self) -> String {
         format!("{}/{}", self.provider, self.model)
+    }
+
+    /// `label()`, safe to show.
+    fn shown(&self) -> String {
+        match &self.display {
+            Some(display) => display.clone(),
+            None => redact(&self.label()),
+        }
     }
 }
 
 impl fmt::Debug for SessionModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SessionModel({})", redact(&self.label()))
+        write!(f, "SessionModel({})", self.shown())
     }
 }
 
 impl fmt::Display for SessionModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&redact(&self.label()))
+        f.write_str(&self.shown())
     }
 }
 
@@ -924,10 +964,7 @@ mod tests {
     #[test]
     fn choices_list_roles_then_provider_models_and_mark_the_current_one() {
         let cfg = sample();
-        let now = SessionModel {
-            provider: "openai".to_string(),
-            model: "gpt-4o-mini".to_string(),
-        };
+        let now = SessionModel::new("openai".to_string(), "gpt-4o-mini".to_string());
         let choices = model_choices(Some(&cfg), Some(&now));
         let specs: Vec<&str> = choices.iter().map(|c| c.spec.as_str()).collect();
         assert_eq!(
@@ -945,10 +982,7 @@ mod tests {
         assert!(text.contains("/model"), "{text}");
         assert!(text.is_ascii());
 
-        let now = SessionModel {
-            provider: "ollama".to_string(),
-            model: "qwen3:8b".to_string(),
-        };
+        let now = SessionModel::new("ollama".to_string(), "qwen3:8b".to_string());
         let choices = model_choices(Some(&cfg), Some(&now));
         let text = format_model_listing(Some(&now), &choices, &[]);
         assert!(
@@ -1253,7 +1287,7 @@ mod tests {
         );
         let cur = current("openai", "gpt-4o");
         // "openai/" is 7 bytes, so 80 - 7 - padding bytes of the secret are
-        // left before the 80-character cut. Padding 66..=72 leaves 7..=2
+        // left before the 80-character cut. Padding 66..=72 leaves 7..=1
         // bytes; the reference error cuts at 80 and ends with an ellipsis.
         for padding in 66..=72 {
             let spec = format!(
@@ -1290,6 +1324,91 @@ mod tests {
             err.to_string(),
             "invalid model reference \"openai/\": the model name is empty"
         );
+    }
+
+    #[test]
+    fn an_invalid_roles_key_holding_a_long_configured_secret_leaks_no_prefix() {
+        // A 121-character configured value with no known key prefix.
+        let secret: String = "Q".to_string() + &"w7Zk".repeat(30);
+        assert_eq!(secret.len(), 121);
+        let cur = current("openai", "gpt-4o");
+        let providers = || {
+            vec![
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", SECRET)]),
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", &secret)]),
+            ]
+        };
+        // The cut falls before, inside and after the secret, and the key
+        // holds quotes and backslashes, which its Debug quote escapes.
+        for padding in 0..=85 {
+            for (head, tail) in [("", ""), ("\"", "\\"), ("\\", "\"x")] {
+                let key = format!("{}{head}{secret}{tail}", "A".repeat(padding));
+                let mut cfg = config(providers(), &[]);
+                cfg.roles = RolesConfig::from_pairs([(key.as_str(), "openai/gpt-4o")]);
+                for spec in ["fast"] {
+                    let err = resolve_model_switch(Some(&cfg), spec, Some(&cur)).unwrap_err();
+                    assert!(
+                        matches!(err, ModelSwitchError::Role(_)),
+                        "{padding} {spec}: {err:?}"
+                    );
+                    let shown = format!("{err} {err:?}");
+                    assert!(
+                        shown.contains("invalid role name"),
+                        "{padding} {spec}: {shown}"
+                    );
+                    for len in 1..=secret.len() {
+                        assert!(
+                            !shown.contains(&secret[..len]),
+                            "padding {padding} {spec} {head:?}: {len} bytes leaked: {shown}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_roles_key_holding_a_long_configured_secret_leaks_no_prefix_to_any_role_lookup() {
+        use crate::config::advisor::resolve_advisor;
+        use crate::config::prewalk::resolve_prewalk;
+
+        // A 121-character configured value with no known key prefix.
+        let secret: String = "Q".to_string() + &"w7Zk".repeat(30);
+        assert_eq!(secret.len(), 121);
+        let providers = || {
+            vec![
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", SECRET)]),
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", &secret)]),
+            ]
+        };
+        for padding in 0..=85 {
+            for (head, tail) in [("", ""), ("\"", "\\"), ("\\", "\"x")] {
+                let key = format!("{}{head}{secret}{tail}", "A".repeat(padding));
+                let mut cfg = config(providers(), &[]);
+                cfg.roles = RolesConfig::from_pairs([(key.as_str(), "openai/gpt-4o")]);
+                let mut shown = Vec::new();
+                for role in ["advisor", "prewalk", "fast"] {
+                    let err = cfg.resolve_role(role).unwrap_err();
+                    shown.push(format!("{role}: {err} {err:?}"));
+                }
+                let err = resolve_advisor(true, Ok(&cfg)).unwrap_err();
+                shown.push(format!("resolve_advisor: {err} {err:?}"));
+                let err = resolve_prewalk(Some("prewalk"), Ok(&cfg)).unwrap_err();
+                shown.push(format!("resolve_prewalk: {err} {err:?}"));
+                for text in &shown {
+                    assert!(
+                        text.contains("invalid role name"),
+                        "padding {padding}: {text}"
+                    );
+                    for len in 1..=secret.len() {
+                        assert!(
+                            !text.contains(&secret[..len]),
+                            "padding {padding} {head:?}: {len} bytes leaked: {text}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

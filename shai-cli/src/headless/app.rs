@@ -117,7 +117,15 @@ impl AppHeadless {
                 builder.available_tools = toolbox;
             }
 
-            build_headless_agent(builder, initial_trace, yes)
+            build_headless_agent(
+                builder.with_config_display_secrets(
+                    self.session_options
+                        .startup_primary_ref()
+                        .and_then(|primary| primary.ok()),
+                ),
+                initial_trace,
+                yes,
+            )
         } else {
             // Use default agent with provided tools
             // One load of the config, which also builds the primary model:
@@ -149,14 +157,17 @@ impl AppHeadless {
                 };
 
                 build_headless_agent(
-                    AgentBuilder::with_brain(brain).tools(toolbox),
+                    AgentBuilder::with_brain(brain)
+                        .tools(toolbox)
+                        .with_config_display_secrets(Some(&config)),
                     initial_trace,
                     yes,
                 )
             } else {
                 // Use default agent, on the model built above
                 build_headless_agent(
-                    AgentBuilder::default_with_llm(Arc::new(llm_client), model),
+                    AgentBuilder::default_with_llm(Arc::new(llm_client), model)
+                        .with_config_display_secrets(Some(&config)),
                     initial_trace,
                     yes,
                 )
