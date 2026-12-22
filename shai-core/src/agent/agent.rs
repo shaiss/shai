@@ -10,6 +10,7 @@ use shai_llm::ToolCallMethod;
 use std::boxed::Box;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use tokio_util::sync::CancellationToken;
 
 // Helper functions to make the main loop more readable
 
@@ -358,6 +359,37 @@ pub struct AgentCore {
     /// Next advisor review ID, kept at the agent level so that reattaching
     /// the advisor does not reuse IDs of reviews that may still complete.
     pub(crate) next_review_id: u64,
+
+    /// ID of the latest post-edit verification run: the only one whose
+    /// result the agent may be waiting for.
+    pub(crate) verification_run_id: u64,
+
+    /// Files of the latest post-edit verification run that are still to be
+    /// verified, shared with the run. A cancel that ends the run hands
+    /// them back at once (see
+    /// [`AgentCore::hand_back_cancelled_verification`]), without waiting
+    /// for the run to finish stopping its check.
+    pub(crate) verification_files: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+
+    /// The latest post-edit verification run. A run ends only once its
+    /// check is gone, so the next run can wait for it before starting its
+    /// own check.
+    pub(crate) verification_task: Option<tokio::task::JoinHandle<()>>,
+
+    /// Cancelled when the agent is dropped: how a verification run learns
+    /// that its agent is gone. The agent's internal channel cannot tell,
+    /// since it stays open while anything else receives from it, a
+    /// background subagent for one.
+    pub(crate) agent_gone: CancellationToken,
+}
+
+impl Drop for AgentCore {
+    fn drop(&mut self) {
+        // A verification run still going learns that its agent is gone and
+        // drops its check, whether or not the internal channel still has
+        // other receivers.
+        self.agent_gone.cancel();
+    }
 }
 
 pub struct AgentSocket {
@@ -416,6 +448,10 @@ impl AgentCore {
             advisor: None,
             redaction_secrets: Vec::new(),
             next_review_id: 0,
+            verification_run_id: 0,
+            verification_files: Default::default(),
+            verification_task: None,
+            agent_gone: CancellationToken::new(),
         }
     }
 

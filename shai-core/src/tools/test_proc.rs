@@ -1,5 +1,11 @@
 //! Helpers shared by tests that check whether spawned processes are gone.
 
+// Only the unix helpers below use these.
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
 /// State letter from `ps`, which works on Linux and the BSDs/macOS.
 #[cfg(unix)]
 fn ps_state(pid: i32) -> Option<char> {
@@ -26,6 +32,43 @@ pub(crate) fn process_is_alive(pid: i32) -> bool {
                 .and_then(|rest| rest.trim_start().chars().next())
         });
     proc_state.or_else(|| ps_state(pid)) != Some('Z')
+}
+
+/// Waits for the processes of a test to write their PIDs, one file per
+/// process in `dir`, and returns them in the order of `files`.
+#[cfg(unix)]
+pub(crate) async fn recorded_pids(dir: &Path, files: &[&str]) -> Vec<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pids: Vec<i32> = files
+            .iter()
+            .filter_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+            .filter_map(|s| s.trim().parse().ok())
+            .collect();
+        if pids.len() == files.len() {
+            return pids;
+        }
+        assert!(Instant::now() < deadline, "processes never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits for every one of `pids` to be gone (see [`process_is_alive`]).
+#[cfg(unix)]
+pub(crate) async fn assert_all_dead(pids: &[i32]) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive: Vec<i32> = pids
+            .iter()
+            .copied()
+            .filter(|p| process_is_alive(*p))
+            .collect();
+        if alive.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "processes survived: {alive:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// On Windows, query the process directly so we do not mis-parse `tasklist`
