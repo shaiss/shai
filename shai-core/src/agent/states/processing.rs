@@ -129,8 +129,14 @@ impl AgentCore {
                 }
             };
             // The agent takes the files with the result: if it stopped
-            // waiting meanwhile, it is the one to hand them back.
-            shared_files.lock().await.clear();
+            // waiting meanwhile, it is the one to hand them back. A cancel
+            // that took them already handed them back, and the result would
+            // hand them back a second time if it is rejected: nothing is
+            // published then.
+            let edited_files = std::mem::take(&mut *shared_files.lock().await);
+            if edited_files.is_empty() {
+                return;
+            }
             let _ = results.send(InternalAgentEvent::VerificationCompleted {
                 run_id,
                 edited_files,

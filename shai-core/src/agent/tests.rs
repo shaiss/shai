@@ -807,8 +807,9 @@ mod verification {
         assert_eq!(due, edited(dir.path(), &["a.py"]));
         // The files came back while the check was still being killed: a stop
         // that waited for the check to be gone would find it dead here.
+        // The check itself, not its child, which could outlive it.
         assert!(
-            pids.iter().any(|pid| process_is_alive(*pid)),
+            process_is_alive(pids[0]),
             "the check was gone before its files were handed back"
         );
         assert_all_dead(&pids).await;
