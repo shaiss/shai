@@ -15,6 +15,22 @@ impl AgentCore {
         // in flight: the one point where the session may change model or
         // compact older conversation history.
         self.prewalk_if_due().await;
+        // Tool results appended since the last usage report are not in that
+        // report. Count them by estimating the current trace, and keep the
+        // reported size when it is larger.
+        if self
+            .tool_ctx
+            .trace_grew_since_usage
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(reported) = self.last_context_tokens {
+                let estimated = {
+                    let trace = self.tool_ctx.trace.read().await;
+                    crate::runners::compacter::summarize::estimate_trace_tokens(&trace)
+                };
+                self.last_context_tokens = Some(reported.max(estimated));
+            }
+        }
         if self.maybe_start_auto_compaction().await {
             return;
         }
@@ -99,6 +115,9 @@ impl AgentCore {
         self.overflow_retry_used = false;
         self.last_context_tokens =
             token_usage.map(|(input, output, _)| (input as usize).saturating_add(output as usize));
+        self.tool_ctx
+            .trace_grew_since_usage
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let ChatMessage::Assistant {
             content,
             reasoning_content,
@@ -161,6 +180,10 @@ impl AgentCore {
                         content: ChatMessageContent::Text(wrap_up.clone()),
                     });
                 }
+                // The trace grew after the last usage report.
+                self.tool_ctx
+                    .trace_grew_since_usage
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 self.set_state(InternalAgentState::Running).await;
                 return Ok(());
             }

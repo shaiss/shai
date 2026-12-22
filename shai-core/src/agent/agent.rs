@@ -323,6 +323,10 @@ pub struct ToolContext {
     // Caching & budget
     pub tool_cache: ToolCache,
     pub tool_budget: ToolBudget,
+    /// Set when tool results were appended to the trace after the latest
+    /// provider usage report, so the cached context size no longer describes
+    /// the trace.
+    pub(crate) trace_grew_since_usage: Arc<std::sync::atomic::AtomicBool>,
     /// A subagent's setting: a tool call refused because the session is
     /// non-interactive ends the agent's turn, as a denied call does.
     pub(crate) stop_on_headless_denial: bool,
@@ -487,6 +491,7 @@ impl AgentCore {
                 prewalk_signals: Arc::new(PrewalkSignals::default()),
                 tool_cache,
                 tool_budget,
+                trace_grew_since_usage: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 stop_on_headless_denial: false,
             },
             prewalk: None,
@@ -1035,7 +1040,12 @@ impl AgentCore {
                         self.auto_compact_backoff_until_tokens = None;
                         self.overflow_retry_used = false;
 
-                        // Stay paused - don't start thinking
+                        // Stay paused - don't start thinking. If a compaction
+                        // was processing, its cancellation suppresses the
+                        // completion, so leave Processing explicitly.
+                        if matches!(self.state, InternalAgentState::Processing { .. }) {
+                            self.set_state(InternalAgentState::Paused).await;
+                        }
                         Ok(AgentResponse::Ack)
                     })
             }

@@ -312,13 +312,66 @@ pub fn effective_keep_recent_tokens(
     }
 }
 
+/// Output tokens requested for one summarizer call.
+///
+/// At most SUMMARY_MAX_TOKENS, and for a configured window at most a quarter
+/// of it, so that a small window always leaves room for the prompt and the
+/// request never fails only because max_tokens is not below the window.
+pub fn summary_max_tokens(max_context_tokens: Option<usize>) -> u32 {
+    match max_context_tokens {
+        Some(max_ctx) if max_ctx > 0 => {
+            let quarter = (max_ctx / 4).max(1);
+            quarter.min(SUMMARY_MAX_TOKENS as usize) as u32
+        }
+        _ => SUMMARY_MAX_TOKENS,
+    }
+}
+
+/// Characters reserved for everything in a summarizer request other than the
+/// transcript chunk: the system prompt, the message framing, a prior summary,
+/// the focus text (bounded by MAX_FOCUS_CHARS plus escaping, which can expand
+/// a character to a few), and a margin for message overhead.
+///
+/// A prior summary is at most the stored summary bound and, for a configured
+/// window, at most what the previous call could produce within its output
+/// limit, so the reserve scales down for small windows.
+fn prompt_overhead_chars(max_context_tokens: usize) -> usize {
+    const FRAMING_CHARS: usize = 512;
+    let prior_summary_chars = MAX_SUMMARY_OUTPUT_CHARS.min(
+        (summary_max_tokens(Some(max_context_tokens)) as usize)
+            .saturating_mul(CHARS_PER_TOKEN_ESTIMATE),
+    );
+    SUMMARY_SYSTEM_PROMPT.len() + prior_summary_chars + 2 * MAX_FOCUS_CHARS + FRAMING_CHARS
+}
+
+/// Characters available for the transcript chunk in one summarizer request:
+/// the window minus the requested output and the prompt overhead.
+pub fn available_input_chars(max_context_tokens: usize) -> usize {
+    let window_chars = max_context_tokens.saturating_mul(CHARS_PER_TOKEN_ESTIMATE);
+    let output_chars = (summary_max_tokens(Some(max_context_tokens)) as usize)
+        .saturating_mul(CHARS_PER_TOKEN_ESTIMATE);
+    window_chars
+        .saturating_sub(output_chars)
+        .saturating_sub(prompt_overhead_chars(max_context_tokens))
+}
+
 /// Per-chunk character budget for the summarizer.
+///
+/// With a configured window, the budget is about half the window, kept within
+/// MIN_CHUNK_CHARS..=MAX_CHUNK_CHARS only while the window has room, and never
+/// above the input room left after reserving the requested output and the
+/// prompt overhead. So for small windows a chunk plus that overhead fits in
+/// the window.
 pub fn chunk_char_budget(max_context_tokens: Option<usize>) -> usize {
     match max_context_tokens {
         Some(max_ctx) if max_ctx > 0 => {
+            let available = available_input_chars(max_ctx);
             // Roughly half the context window in characters, clamped to safe bounds.
             let half_window_chars = max_ctx.saturating_mul(CHARS_PER_TOKEN_ESTIMATE) / 2;
-            half_window_chars.clamp(MIN_CHUNK_CHARS, MAX_CHUNK_CHARS)
+            let desired = half_window_chars.clamp(MIN_CHUNK_CHARS, MAX_CHUNK_CHARS);
+            // Never above the input room that is left; at least one character
+            // so that chunking always makes progress.
+            desired.min(available).max(1)
         }
         _ => DEFAULT_CHUNK_CHARS,
     }
@@ -635,7 +688,9 @@ pub(crate) fn render_redacted_entries(
 ///
 /// The kept entries are joined and then split into chunks that fill the
 /// budget exactly, so packing never wastes room at the end of a chunk and
-/// never needs more chunks than the budget allows.
+/// never needs more chunks than the budget allows. If splitting multi-byte
+/// text at character boundaries would still exceed `max_chunks`, the joined
+/// text is shortened from its end and marked as truncated until it fits.
 pub fn chunk_redacted_entries(
     entries: &[String],
     chunk_budget: usize,
@@ -762,7 +817,7 @@ fn shorten_entry(entry: &str, cap: usize) -> String {
 
 /// Split joined text into consecutive chunks of at most `chunk_budget` bytes.
 /// The callers size `joined` to at most `chunk_budget * max_chunks` bytes.
-fn split_joined(joined: &str, chunk_budget: usize, max_chunks: usize) -> Vec<String> {
+fn split_joined(joined: &str, chunk_budget: usize, _max_chunks: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut rest = joined;
     while !rest.is_empty() {
@@ -782,7 +837,6 @@ fn split_joined(joined: &str, chunk_budget: usize, max_chunks: usize) -> Vec<Str
         rest = &rest[head.len()..];
     }
     // The chunk count is enforced by split_joined_capped.
-    let _ = max_chunks;
     chunks
 }
 
@@ -878,7 +932,7 @@ pub async fn summarize_trace(
                 },
             ])
             .temperature(0.1_f32)
-            .max_tokens(SUMMARY_MAX_TOKENS)
+            .max_tokens(summary_max_tokens(params.config.max_context_tokens))
             .build()
             .map_err(|_| SummarizeFailure::RequestFailed)?;
 
@@ -1540,5 +1594,50 @@ mod tests {
             "assistant part one".len() + 1 + "assistant part two".len()
         );
         assert_eq!(estimate_message_chars(&user), "user part text".len());
+    }
+    #[test]
+    fn summary_output_limit_leaves_room_in_small_windows() {
+        assert_eq!(summary_max_tokens(None), SUMMARY_MAX_TOKENS);
+        for window in [512usize, 1_000, 2_048, 4_096] {
+            let out = summary_max_tokens(Some(window)) as usize;
+            assert!(out >= 1);
+            assert!(out <= SUMMARY_MAX_TOKENS as usize);
+            assert!(
+                out < window,
+                "window {window}: max_tokens {out} must be below the window"
+            );
+            // Room for the prompt remains.
+            assert!(window - out >= window / 2);
+        }
+        assert_eq!(summary_max_tokens(Some(128_000)), SUMMARY_MAX_TOKENS);
+    }
+
+    #[test]
+    fn chunk_budget_fits_small_windows_with_overhead() {
+        for window in [512usize, 1_000, 2_048, 4_096, 8_000, 16_384] {
+            let budget = chunk_char_budget(Some(window));
+            assert!(budget >= 1, "window {window}");
+            let available = available_input_chars(window);
+            if available > 0 {
+                assert!(
+                    budget <= available,
+                    "window {window}: chunk {budget} exceeds available input {available}"
+                );
+            } else {
+                // No room is left only for windows too small to hold the
+                // summarizer prompt itself; keep the budget minimal.
+                assert_eq!(budget, 1, "window {window}");
+                continue;
+            }
+            let out_chars = summary_max_tokens(Some(window)) as usize * CHARS_PER_TOKEN_ESTIMATE;
+            let total = budget + prompt_overhead_chars(window) + out_chars;
+            assert!(
+                total <= window * CHARS_PER_TOKEN_ESTIMATE,
+                "window {window}: chunk {budget} + overhead does not fit ({total})"
+            );
+        }
+        // Large windows keep the previous bounds.
+        assert_eq!(chunk_char_budget(Some(128_000)), MAX_CHUNK_CHARS);
+        assert_eq!(chunk_char_budget(None), DEFAULT_CHUNK_CHARS);
     }
 }

@@ -547,11 +547,14 @@ mod tests {
         }
 
         let served = script.served();
-        assert_eq!(served.len(), 5);
-        // Request index 3 is the summarizer call: zero tools!
+        // 3 brain steps, 2 summarizer calls (the small window's chunk budget
+        // splits this middle into two chunks), 1 brain step after compaction.
+        assert_eq!(served.len(), 6);
+        // Requests 3 and 4 are the summarizer calls: zero tools!
         assert!(served[3].tools.is_empty());
-        // Request index 4 (brain after compaction) sees the User summary right after system prompt.
-        assert!(is_summary_message(&served[4].messages[1]).is_some());
+        assert!(served[4].tools.is_empty());
+        // The brain step after compaction sees the User summary right after system prompt.
+        assert!(is_summary_message(&served[5].messages[1]).is_some());
     }
 
     #[tokio::test]
@@ -1407,7 +1410,11 @@ mod tests {
             "auto compaction expected after the switch"
         );
         assert_eq!(start.served().len(), 0, "original client must not be used");
-        assert_eq!(next.served().len(), 3, "brain step, summarizer, brain step");
+        assert_eq!(
+            next.served().len(),
+            4,
+            "brain step, two summarizer chunks, brain step"
+        );
         assert!(
             next.served()[1].tools.is_empty(),
             "summarizer gets zero tools"
@@ -1726,6 +1733,93 @@ mod tests {
                 }
             )),
             "threshold compaction must use the updated trace size"
+        );
+    }
+    /// LoadTrace while a manual compaction is processing cancels it, returns
+    /// the agent to Paused instead of leaving it stuck in Processing, and a
+    /// late completion from the canceled run does not replace the loaded trace.
+    #[tokio::test]
+    async fn load_trace_during_compaction_returns_to_paused_and_drops_stale_completion() {
+        use crate::runners::compacter::summarize::SummarizeSuccess;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let script = Script::with_replies(vec![Reply::HoldUntilDroppedSignaled(
+            dropped.clone(),
+            started.clone(),
+        )]);
+        let initial_trace = vec![
+            user_msg(&"work ".repeat(100)),
+            text(&"reply ".repeat(100)),
+            user_msg("tail"),
+        ];
+        let cfg = CompactionConfig {
+            keep_recent_tokens: 20,
+            ..CompactionConfig::default()
+        };
+        let mut agent = build_agent(&script, cfg);
+        let tx = agent.tool_ctx.internal_tx.clone();
+        let controller = agent.controller();
+        let mut events = agent.watch();
+        let handle = tokio::spawn(async move { agent.run().await });
+
+        let _ = wait_for(&mut events, is_paused).await;
+        controller.load_trace(initial_trace.clone()).await.unwrap();
+        assert_eq!(
+            controller.compact(None).await.unwrap(),
+            CompactStartOutcome::Started
+        );
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .expect("summarizer request reached the provider");
+
+        controller
+            .load_trace(vec![user_msg("loaded while compacting")])
+            .await
+            .unwrap();
+        let seen = wait_for(&mut events, is_paused).await;
+        assert!(seen.iter().any(is_paused), "agent must return to Paused");
+
+        // Late completion from the canceled run (the first compaction run).
+        tx.send(InternalAgentEvent::CompactionCompleted {
+            run_id: 1,
+            trigger: CompactionTrigger::Manual,
+            tokens_before: 100,
+            outcome: Ok(SummarizeSuccess {
+                new_trace: vec![user_msg("stale compacted snapshot")],
+                messages_before: 3,
+                messages_after: 1,
+                tokens_before: 100,
+                tokens_after_estimate: 10,
+                summarizer: "session/session-model".to_string(),
+                chunks_used: 1,
+            }),
+        })
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let trace = controller.get_trace().await.unwrap();
+        // The agent is still usable: a manual compaction can start again.
+        let again = controller.compact(None).await.unwrap();
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+
+        assert!(
+            trace
+                .iter()
+                .any(|m| message_text(m) == Some("loaded while compacting")),
+            "loaded message must be kept: {:?}",
+            trace
+        );
+        assert!(
+            !trace
+                .iter()
+                .any(|m| message_text(m) == Some("stale compacted snapshot")),
+            "stale completion must not replace the trace"
+        );
+        assert!(
+            !matches!(again, CompactStartOutcome::Rejected { ref reason } if reason.contains("cannot compact while")),
+            "agent must not be stuck in Processing: {:?}",
+            again
         );
     }
 }

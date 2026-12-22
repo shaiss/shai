@@ -90,6 +90,9 @@ impl AgentCore {
                         tool_call_id: tc_for_error.id.clone(),
                         content: ChatMessageContent::Text(tool_result.to_string()),
                     });
+                    tool_ctx
+                        .trace_grew_since_usage
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
                     if let Some(tx) = public_event_tx.clone() {
                         let _ = tx.send(AgentEvent::ToolCallCompleted {
                             duration: TimeDelta::zero(),
@@ -326,6 +329,9 @@ impl AgentCore {
                             content: ChatMessageContent::Text(compacted_output.clone()),
                         });
                     };
+                    tool_ctx
+                        .trace_grew_since_usage
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
 
                     // Only built-in tools count towards a prewalk handoff: an
                     // MCP tool may happen to share a name with one.
