@@ -366,52 +366,63 @@ impl SlashCommandCatalog {
             };
 
             if let Err(reason) = validate_command_name(stem) {
-                self.push_command_notice(stem, &format!(
-                    "commands: {} '{}' skipped ({reason})",
-                    source.label(),
-                    file_name
-                ));
+                self.push_command_notice(
+                    stem,
+                    &format!(
+                        "commands: {} '{}' skipped ({reason})",
+                        source.label(),
+                        file_name
+                    ),
+                );
                 continue;
             }
 
             let key = stem.to_ascii_lowercase();
 
             if reserved.contains(&key) {
-                self.push_command_notice(stem, &format!(
-                    "commands: {} /{} skipped (cannot shadow built-in /{})",
-                    source.label(),
+                self.push_command_notice(
                     stem,
-                    key
-                ));
+                    &format!(
+                        "commands: {} /{} skipped (cannot shadow built-in /{})",
+                        source.label(),
+                        stem,
+                        key
+                    ),
+                );
                 continue;
             }
 
             if seen_in_dir.contains(&key) {
-                self.push_command_notice(stem, &format!(
-                    "commands: {} '{}' skipped (duplicate command name /{})",
-                    source.label(),
-                    file_name,
-                    stem
-                ));
+                self.push_command_notice(
+                    stem,
+                    &format!(
+                        "commands: {} '{}' skipped (duplicate command name /{})",
+                        source.label(),
+                        file_name,
+                        stem
+                    ),
+                );
                 continue;
             }
 
             if seen_global.contains(&key) {
-                self.push_command_notice(stem, &format!(
-                    "commands: project /{} skipped (user command /{} takes precedence)",
-                    stem, stem
-                ));
+                self.push_command_notice(
+                    stem,
+                    &format!(
+                        "commands: project /{} skipped (user command /{} takes precedence)",
+                        stem, stem
+                    ),
+                );
                 continue;
             }
 
             let content = match read_command_file(&path, root.as_deref()) {
                 Ok(content) => content,
                 Err(reason) => {
-                    self.push_command_notice(stem, &format!(
-                        "commands: {} /{} skipped ({reason})",
-                        source.label(),
-                        stem
-                    ));
+                    self.push_command_notice(
+                        stem,
+                        &format!("commands: {} /{} skipped ({reason})", source.label(), stem),
+                    );
                     continue;
                 }
             };
@@ -419,22 +430,24 @@ impl SlashCommandCatalog {
             let parsed = match parse_command_file(&content, stem) {
                 Ok(parsed) => parsed,
                 Err(reason) => {
-                    self.push_command_notice(stem, &format!(
-                        "commands: {} /{} skipped ({reason})",
-                        source.label(),
-                        stem
-                    ));
+                    self.push_command_notice(
+                        stem,
+                        &format!("commands: {} /{} skipped ({reason})", source.label(), stem),
+                    );
                     continue;
                 }
             };
 
             for priv_key in parsed.ignored_privileged_keys {
-                self.push_command_notice(stem, &format!(
-                    "commands: {} /{} ignored privileged frontmatter key '{}'",
-                    source.label(),
+                self.push_command_notice(
                     stem,
-                    priv_key
-                ));
+                    &format!(
+                        "commands: {} /{} ignored privileged frontmatter key '{}'",
+                        source.label(),
+                        stem,
+                        priv_key
+                    ),
+                );
             }
 
             seen_in_dir.insert(key.clone());

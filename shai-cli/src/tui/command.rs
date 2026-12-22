@@ -590,10 +590,17 @@ impl CommandRegistry {
 
 #[derive(Debug, PartialEq, Eq)]
 enum CustomCommandResolution {
-    Expanded { text: String, notices: Vec<String> },
+    Expanded {
+        text: String,
+        notices: Vec<String>,
+    },
     /// The command was found, but expanded to an empty or blank prompt.
-    Empty { notice: String },
-    Rejected { notice: String },
+    Empty {
+        notice: String,
+    },
+    Rejected {
+        notice: String,
+    },
     Unknown,
 }
 
@@ -753,7 +760,10 @@ extra line"#,
         std::fs::create_dir_all(prompts.parent().unwrap()).unwrap();
         symlink(&target, &prompts).unwrap();
         let catalog = SlashCommandCatalog::discover_in(None, Some(&prompts), &[]);
-        assert!(catalog.notices().iter().any(|n| n.contains("/shai/prompts")));
+        assert!(catalog
+            .notices()
+            .iter()
+            .any(|n| n.contains("/shai/prompts")));
 
         for input in ["/prompts", "/shai", "/home", "/prompts x"] {
             assert_eq!(
