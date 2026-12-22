@@ -1431,6 +1431,98 @@ mod model_switch_tests {
     }
 
     #[test]
+    fn session_model_changed_notice_debug_and_log_redact_a_key_shaped_model() {
+        use crate::agent::AgentEventHandler;
+
+        const KEY: &str = "sk-pasted-key-0123456789abcdef";
+        let event = AgentEvent::SessionModelChanged {
+            provider: "openai".to_string(),
+            model: KEY.to_string(),
+            previous: Some(crate::config::model_switch::SessionModel {
+                provider: "openai".to_string(),
+                model: KEY.to_string(),
+            }),
+            role: None,
+            prewalk_cancelled: false,
+        };
+        let notice = crate::agent::notice_text(&event).unwrap();
+        assert!(!notice.contains("pasted-key"), "{notice}");
+        assert!(notice.contains("<redacted>"), "{notice}");
+        let debug = format!("{event:?}");
+        assert!(!debug.contains("pasted-key"), "{debug}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.log");
+        let logger =
+            crate::agent::output::FileEventLogger::new(path.to_string_lossy().into_owned());
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(logger.handle_event(event));
+        let logged = std::fs::read_to_string(&path).unwrap();
+        assert!(logged.contains("SessionModelChanged"), "{logged}");
+        assert!(!logged.contains("pasted-key"), "{logged}");
+    }
+
+    #[tokio::test]
+    async fn an_attached_advisor_hides_the_switched_provider_secrets() {
+        use crate::advisor::{Advisor, AdvisorLimits};
+        use crate::config::config::ShaiConfig;
+
+        const UNUSUAL: &str = "unusual-credential-value-98765";
+        const USUAL: &str = "sk-switched-provider-key-24680";
+        let config: ShaiConfig = serde_json::from_str(&format!(
+            r#"{{"providers":[
+                {{"provider":"openai","env_vars":{{"OPENAI_API_KEY":"sk-start-key-11111"}},"model":"gpt-4o","tool_method":"FunctionCall"}},
+                {{"provider":"openai","env_vars":{{"OPENAI_API_KEY":"{USUAL}","MY_CREDENTIAL":"{UNUSUAL}"}},"model":"gpt-4.1","tool_method":"FunctionCall"}}
+            ],"selected_provider":0}}"#
+        ))
+        .unwrap();
+        let switch = crate::config::model_switch::resolve_model_switch(
+            Some(&config),
+            "openai/gpt-4.1",
+            None,
+        )
+        .unwrap();
+        assert!(
+            switch.secrets().iter().any(|(_, v)| v == UNUSUAL),
+            "an unusual variable name is kept, as at startup"
+        );
+
+        let start_config: ShaiConfig = serde_json::from_str(
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"sk-start-key-11111"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+        let script = Script::new(vec![]);
+        let mut agent = agent_on(&script);
+        let dir = tempfile::tempdir().unwrap();
+        let advisor = Advisor::new(
+            BoundModel::new(script.client("advisor"), "advisor-model"),
+            dir.path(),
+            AdvisorLimits {
+                max_calls: 5,
+                cooldown_turns: 0,
+            },
+            &start_config,
+        )
+        .unwrap();
+        agent.set_advisor(advisor).unwrap();
+        let session = agent.advisor.as_ref().unwrap();
+        assert!(!session.hides_for_test(UNUSUAL));
+
+        // Drive the switch on the agent itself, so it can be inspected after.
+        agent.state = crate::agent::InternalAgentState::Paused;
+        let outcome = agent.switch_session_model(switch).await;
+        assert!(
+            matches!(outcome, ModelSwitchOutcome::Switched { .. }),
+            "{outcome:?}"
+        );
+        let session = agent.advisor.as_ref().expect("advisor stays attached");
+        assert!(session.hides_for_test(UNUSUAL), "unusual variable value");
+        assert!(session.hides_for_test(USUAL), "provider key");
+    }
+
+    #[test]
     fn request_and_event_debug_show_only_provider_and_model() {
         let client = Arc::new(shai_llm::LlmClient::openai(
             "sk-debug-secret-0123456789".to_string(),

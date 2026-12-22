@@ -329,14 +329,16 @@ impl std::fmt::Debug for AgentEvent {
                 previous,
                 role,
                 prewalk_cancelled,
-            } => f
-                .debug_struct("SessionModelChanged")
-                .field("provider", provider)
-                .field("model", model)
-                .field("previous", previous)
-                .field("role", role)
-                .field("prewalk_cancelled", prewalk_cancelled)
-                .finish(),
+            } => {
+                use crate::config::model_switch::redact;
+                f.debug_struct("SessionModelChanged")
+                    .field("provider", &redact(provider))
+                    .field("model", &redact(model))
+                    .field("previous", previous)
+                    .field("role", &role.as_deref().map(redact))
+                    .field("prewalk_cancelled", prewalk_cancelled)
+                    .finish()
+            }
             AgentEvent::AdvisorNote { severity, note } => f
                 .debug_struct("AdvisorNote")
                 .field("severity", severity)

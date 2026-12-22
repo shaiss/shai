@@ -221,6 +221,25 @@ fn role_isolated_settings(
         .map_err(|error| describe_unusable_provider(provider, env_vars, error))
 }
 
+/// The provider's standard API key and its value, when the entry leaves it
+/// out and the client built for this entry takes it from the user's
+/// environment snapshot. `None` otherwise.
+pub(crate) fn env_fallback_key(
+    provider: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> Option<(String, String)> {
+    let (_, source) = complete_role_env(provider, env_vars);
+    if source != Some("env") {
+        return None;
+    }
+    let key = standard_api_key_var(provider)?;
+    let value = super::user_env::user_env_var(key)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), value))
+}
+
 fn bind_role_client(
     provider: &str,
     env_vars: &HashMap<String, String>,

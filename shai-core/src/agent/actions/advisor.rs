@@ -70,6 +70,12 @@ impl AdvisorSession {
                 .map(|(name, value)| (name.as_str(), value.as_str())),
         );
     }
+
+    /// Whether the attached advisor keeps `value` out of what it is sent.
+    #[cfg(test)]
+    pub(crate) fn hides_for_test(&self, value: &str) -> bool {
+        self.advisor.hides_for_test(value)
+    }
 }
 
 impl AgentCore {

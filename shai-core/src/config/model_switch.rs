@@ -63,6 +63,9 @@ pub enum ModelSwitchError {
     /// A bare model name, but the session has no model client to keep.
     #[error("{spec:?} names a model on the current provider, but this session has no model to switch from; use \"<provider>/<model>\"")]
     NoCurrentProvider { spec: String },
+    /// A bare model name, while a step holds the session's model client.
+    #[error("cannot switch model while the agent is busy; wait for the current turn to finish")]
+    Busy,
     /// The role or reference could not be resolved or bound.
     #[error("{0}")]
     Role(String),
@@ -438,22 +441,26 @@ pub fn provider_secret_values(config: Option<&ShaiConfig>) -> Vec<String> {
         .collect()
 }
 
+/// Settings of a provider entry that must stay out of advisor requests.
+///
+/// Same rule as at startup: every non-empty value of the entry, whatever
+/// the variable is named, plus the provider's standard API key when the
+/// entry leaves it out and the client takes it from the user's environment.
 pub(crate) fn credential_values(provider: &ProviderConfig) -> Vec<(String, String)> {
-    provider
+    let mut values: Vec<(String, String)> = provider
         .env_vars
         .iter()
-        .filter(|(name, value)| {
-            value.len() >= 6 && {
-                let upper = name.to_ascii_uppercase();
-                upper.contains("KEY")
-                    || upper.contains("TOKEN")
-                    || upper.contains("SECRET")
-                    || upper.contains("PASSWORD")
-                    || upper.contains("AUTH")
-            }
-        })
+        .filter(|(_, value)| !value.is_empty())
         .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+        .collect();
+    if let Some((name, value)) =
+        crate::config::roles::env_fallback_key(&provider.provider, &provider.env_vars)
+    {
+        if !values.iter().any(|(_, existing)| *existing == value) {
+            values.push((name, value));
+        }
+    }
+    values
 }
 
 static SECRET_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
@@ -791,6 +798,11 @@ mod tests {
         assert!(!debug.contains(SECRET), "{debug}");
 
         let values = provider_secret_values(Some(&cfg));
-        assert_eq!(values, vec![SECRET.to_string()]);
+        assert!(values.contains(&SECRET.to_string()), "{values:?}");
+        // Every non-empty provider setting is kept, whatever its name.
+        assert!(
+            values.contains(&"http://127.0.0.1:11434".to_string()),
+            "{values:?}"
+        );
     }
 }

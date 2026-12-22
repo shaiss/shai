@@ -347,11 +347,15 @@ impl App<'_> {
             provider, model, ..
         } = event
         {
-            // Show the model the user picked with /model.
+            // Show the model the user picked with /model. A key pasted as a
+            // model name must not show up in the header or status bar.
+            use shai_core::config::model_switch::redact;
+            let model = redact(model);
+            let provider = redact(provider);
             self.agent_meta.set_model(model.clone());
             self.agent_meta.set_provider(provider.clone());
-            self.status_bar.set_model(model);
-            self.status_bar.set_provider(provider);
+            self.status_bar.set_model(&model);
+            self.status_bar.set_provider(&provider);
         }
         if let AgentEvent::ModelSwitched { provider, model } = event {
             // Show where the conversation goes from now on.
@@ -1098,24 +1102,19 @@ impl App<'_> {
         match controller.switch_model(resolved).await {
             Ok(ms::ModelSwitchOutcome::Switched {
                 current,
-                role,
                 prewalk_cancelled,
+                ..
             }) => {
-                // The agent's SessionModelChanged event updates the status bar.
-                self.status_bar.set_model(&current.model);
-                self.status_bar.set_provider(&current.provider);
-                self.agent_meta.set_model(current.model.clone());
-                self.agent_meta.set_provider(current.provider.clone());
-                let mut text = format!("Model switched to {}", ms::redact(&current.label()));
-                if let Some(role) = role {
-                    text.push_str(&format!(" (role {})", ms::redact(&role)));
-                }
+                // The agent's SessionModelChanged event updates the status
+                // bar and is the one confirmation in the scrollback; only
+                // update the display here, so it is not announced twice.
+                self.status_bar.set_model(&ms::redact(&current.model));
+                self.status_bar.set_provider(&ms::redact(&current.provider));
+                self.agent_meta.set_model(ms::redact(&current.model));
+                self.agent_meta.set_provider(ms::redact(&current.provider));
                 if prewalk_cancelled {
-                    text.push_str("; pending prewalk handoff cancelled");
                     self.session_options.forget_cancelled_prewalk();
                 }
-                self.show_model_text(&text);
-                self.notify(&text, Duration::from_secs(4));
             }
             Ok(ms::ModelSwitchOutcome::Rejected { reason }) => {
                 let text = ms::redact_with(
@@ -1152,9 +1151,17 @@ async fn resolve_with_current(
     // configured provider reference resolves without one; only a bare model
     // name needs the current client.
     match ms::resolve_model_switch(config, spec, None) {
-        Err(ms::ModelSwitchError::NoCurrentProvider { .. }) => {
-            let current = controller.current_client_snapshot();
-            ms::resolve_model_switch(config, spec, current.as_ref())
+        Err(ms::ModelSwitchError::NoCurrentProvider { spec: shown }) => {
+            // The current client can only be read while no step holds the
+            // brain. While it is held, say the agent is busy rather than
+            // that the session has no model.
+            let Some(current) = controller.current_client_snapshot() else {
+                if controller.brain_is_busy() {
+                    return Err(ms::ModelSwitchError::Busy);
+                }
+                return Err(ms::ModelSwitchError::NoCurrentProvider { spec: shown });
+            };
+            ms::resolve_model_switch(config, spec, Some(&current))
         }
         other => other,
     }
@@ -3215,5 +3222,200 @@ pub(crate) mod tests {
             let _ = agent.controller.terminate().await;
             let _ = agent.handle.await;
         }
+    }
+
+    /// An agent on a coder brain, so `/model` can read and switch its client.
+    fn attach_coder_agent(app: &mut App<'_>) {
+        use shai_core::agent::{Agent, AgentBuilder};
+        use shai_core::runners::coder::CoderBrain;
+
+        let llm = std::sync::Arc::new(shai_llm::LlmClient::openai(
+            "sk-tui-test-key-000".to_string(),
+        ));
+        let brain = CoderBrain::new(llm, "gpt-4o".to_string());
+        let mut agent = AgentBuilder::with_brain(Box::new(brain)).sudo().build();
+        let controller = agent.controller();
+        let events = agent.watch();
+        let handle = tokio::spawn(async move {
+            let _ = agent.run().await;
+        });
+        app.agent = Some(AppRunningAgent {
+            handle,
+            controller,
+            events,
+            tools: Vec::new(),
+            identity: std::sync::Arc::new(()),
+        });
+    }
+
+    fn model_test_home() -> tempfile::TempDir {
+        auth_home(
+            r#"{
+                "providers": [{
+                    "provider": "openai",
+                    "env_vars": {"OPENAI_API_KEY": "sk-tui-test-key-000"},
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }, {
+                    "provider": "openai",
+                    "env_vars": {"OPENAI_API_KEY": "sk-tui-test-key-000"},
+                    "model": "gpt-4.1",
+                    "tool_method": "FunctionCall"
+                }],
+                "selected_provider": 0
+            }"#,
+        )
+    }
+
+    async fn wait_paused(app: &App<'_>) {
+        let controller = app.agent.as_ref().unwrap().controller.clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if matches!(
+                controller.get_state().await,
+                Ok(shai_core::agent::PublicAgentState::Paused)
+            ) {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "agent never paused");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn stop_agent(app: &mut App<'_>) {
+        if let Some(agent) = app.agent.take() {
+            let _ = agent.controller.terminate().await;
+            let _ = agent.handle.await;
+        }
+    }
+
+    fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+        crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+    }
+
+    #[tokio::test]
+    async fn model_command_switches_a_bare_model_with_one_confirmation() {
+        use crate::tui::command::CommandRegistry;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let home = model_test_home();
+        let _home = ConfigHomeGuard::set(home.path());
+        let mut app = App::new();
+        attach_coder_agent(&mut app);
+        wait_paused(&app).await;
+
+        CommandRegistry::dispatch("/model gpt-4.1", &mut app)
+            .await
+            .unwrap();
+        let controller = app.agent.as_ref().unwrap().controller.clone();
+        let current = controller.current_model().await.unwrap().unwrap();
+        assert_eq!(current.model, "gpt-4.1");
+
+        // The agent's event is the one confirmation in the scrollback.
+        let event = AgentEvent::SessionModelChanged {
+            provider: current.provider.clone(),
+            model: current.model.clone(),
+            previous: None,
+            role: None,
+            prewalk_cancelled: false,
+        };
+        app.show_notice(&event);
+        let scrollback = app.renderer.history().raw_text();
+        assert!(!scrollback.contains("Model switched to"), "{scrollback}");
+        assert_eq!(
+            scrollback.matches("model: switched to").count(),
+            1,
+            "{scrollback}"
+        );
+        assert_eq!(app.status_bar.model_for_test(), "gpt-4.1");
+        stop_agent(&mut app).await;
+    }
+
+    #[tokio::test]
+    async fn model_picker_selection_switches_and_esc_cancels() {
+        use crossterm::event::KeyCode;
+
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let home = model_test_home();
+        let _home = ConfigHomeGuard::set(home.path());
+        let mut app = App::new();
+        attach_coder_agent(&mut app);
+        wait_paused(&app).await;
+
+        // Esc closes the picker and changes nothing.
+        app.handle_model_command(&[]).await;
+        assert!(
+            app.ui_state.model_picker.is_some(),
+            "/model opens the picker"
+        );
+        app.handle_key_event(key(KeyCode::Esc)).await.unwrap();
+        assert!(app.ui_state.model_picker.is_none(), "Esc closes the picker");
+        let controller = app.agent.as_ref().unwrap().controller.clone();
+        assert_eq!(
+            controller.current_model().await.unwrap().unwrap().model,
+            "gpt-4o"
+        );
+
+        // Enter picks the highlighted entry.
+        app.handle_model_command(&[]).await;
+        assert!(app.ui_state.model_picker.is_some());
+        app.handle_key_event(key(KeyCode::Down)).await.unwrap();
+        app.handle_key_event(key(KeyCode::Enter)).await.unwrap();
+        assert!(
+            app.ui_state.model_picker.is_none(),
+            "Enter closes the picker"
+        );
+        // The current entry is highlighted first; Down moves to the next one.
+        assert_eq!(
+            controller.current_model().await.unwrap().unwrap().model,
+            "gpt-4.1"
+        );
+        stop_agent(&mut app).await;
+    }
+
+    #[tokio::test]
+    async fn bare_model_while_busy_reports_the_busy_error() {
+        let _guard = CONFIG_HOME_LOCK.lock().await;
+        let home = model_test_home();
+        let _home = ConfigHomeGuard::set(home.path());
+        let mut app = App::new();
+        attach_coder_agent(&mut app);
+        wait_paused(&app).await;
+
+        let controller = app.agent.as_ref().unwrap().controller.clone();
+        let brain = controller.brain.clone().unwrap();
+        {
+            let _held = brain.write().await;
+            assert!(controller.brain_is_busy());
+            app.handle_model_command(&["gpt-4.1"]).await;
+        }
+        let scrollback = app.renderer.history().raw_text();
+        assert!(scrollback.contains("busy"), "{scrollback}");
+        assert!(
+            !scrollback.contains("no model to switch from"),
+            "{scrollback}"
+        );
+        assert_eq!(
+            controller.current_model().await.unwrap().unwrap().model,
+            "gpt-4o"
+        );
+        stop_agent(&mut app).await;
+    }
+
+    #[tokio::test]
+    async fn session_model_changed_updates_the_status_bar_redacted() {
+        let mut app = App::new();
+        let event = AgentEvent::SessionModelChanged {
+            provider: "openai".to_string(),
+            model: "sk-pasted-key-0123456789abcdef".to_string(),
+            previous: None,
+            role: None,
+            prewalk_cancelled: false,
+        };
+        app.show_notice(&event);
+        assert!(!app.status_bar.model_for_test().contains("pasted-key"));
+        assert!(!app.agent_meta.model().contains("pasted-key"));
+        let scrollback = app.renderer.history().raw_text();
+        assert!(!scrollback.contains("pasted-key"), "{scrollback}");
     }
 }

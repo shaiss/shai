@@ -380,6 +380,14 @@ impl AgentController {
             .and_then(|brain| brain.current_model())
     }
 
+    /// True when the agent's brain is held by a step, so
+    /// current_client_snapshot cannot read it right now.
+    pub fn brain_is_busy(&self) -> bool {
+        self.brain
+            .as_ref()
+            .is_some_and(|brain| brain.try_read().is_err())
+    }
+
     /// Get active system prompts
     pub async fn get_active_prompts(&self) -> Result<Vec<String>, AgentError> {
         match self.send(AgentRequest::SetActivePrompts(vec![])).await? {

@@ -25,9 +25,11 @@ pub fn notice_text(event: &AgentEvent) -> Option<String> {
             prewalk_cancelled,
             ..
         } => {
-            let mut text = format!("model: switched to {provider}/{model}");
+            use crate::config::model_switch::redact;
+
+            let mut text = format!("model: switched to {}/{}", redact(provider), redact(model));
             if let Some(role) = role {
-                text.push_str(&format!(" (role {role})"));
+                text.push_str(&format!(" (role {})", redact(role)));
             }
             text.push_str(", the conversation continues there");
             if *prewalk_cancelled {
