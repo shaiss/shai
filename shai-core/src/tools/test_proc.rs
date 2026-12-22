@@ -1,6 +1,9 @@
 //! Helpers shared by tests that check whether spawned processes are gone.
 
+// Only the unix helpers below use these.
+#[cfg(unix)]
 use std::path::Path;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// State letter from `ps`, which works on Linux and the BSDs/macOS.

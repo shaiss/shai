@@ -10,6 +10,7 @@ use shai_llm::ToolCallMethod;
 use std::boxed::Box;
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use tokio_util::sync::CancellationToken;
 
 // Helper functions to make the main loop more readable
 
@@ -362,6 +363,28 @@ pub struct AgentCore {
     /// ID of the latest post-edit verification run: the only one whose
     /// result the agent may be waiting for.
     pub(crate) verification_run_id: u64,
+
+    /// Files of the latest post-edit verification run that are still to be
+    /// verified, shared with the run. A cancel that ends the run hands
+    /// them back at once (see
+    /// [`AgentCore::hand_back_cancelled_verification`]), without waiting
+    /// for the run to finish stopping its check.
+    pub(crate) verification_files: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+
+    /// Cancelled when the agent is dropped: how a verification run learns
+    /// that its agent is gone. The agent's internal channel cannot tell,
+    /// since it stays open while anything else receives from it, a
+    /// background subagent for one.
+    pub(crate) agent_gone: CancellationToken,
+}
+
+impl Drop for AgentCore {
+    fn drop(&mut self) {
+        // A verification run still going learns that its agent is gone and
+        // drops its check, whether or not the internal channel still has
+        // other receivers.
+        self.agent_gone.cancel();
+    }
 }
 
 pub struct AgentSocket {
@@ -421,6 +444,8 @@ impl AgentCore {
             redaction_secrets: Vec::new(),
             next_review_id: 0,
             verification_run_id: 0,
+            verification_files: Default::default(),
+            agent_gone: CancellationToken::new(),
         }
     }
 

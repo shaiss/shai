@@ -17,11 +17,11 @@ impl AgentCore {
         match event {
             InternalAgentEvent::CancelTask => self.cancel_task().await,
             InternalAgentEvent::BrainResult { result } => {
-                self.stop_verification_left_behind();
+                self.stop_verification_left_behind().await;
                 self.process_next_step(result).await
             }
             InternalAgentEvent::ToolsCompleted { any_denied } => {
-                self.stop_verification_left_behind();
+                self.stop_verification_left_behind().await;
                 if any_denied {
                     self.set_state(InternalAgentState::Paused).await;
                 } else if !self.start_verification().await {
@@ -61,12 +61,17 @@ impl AgentCore {
         if !config.enabled || edited_files.is_empty() {
             return false;
         }
+        // Kept by the agent too: a cancel that ends this run hands its
+        // files back itself, before the run has stopped its check.
+        self.verification_files = std::sync::Arc::new(std::sync::Mutex::new(edited_files.clone()));
+        let shared_files = self.verification_files.clone();
 
         self.verification_run_id += 1;
         let run_id = self.verification_run_id;
         let working_dir = self.tool_ctx.working_dir.clone();
         let fs_operation_log = self.tool_ctx.fs_operation_log.clone();
         let results = self.tool_ctx.internal_tx.clone();
+        let agent_gone = self.agent_gone.clone();
         let cancellation_token = CancellationToken::new();
         let cancelled = cancellation_token.clone();
         tokio::spawn(async move {
@@ -75,7 +80,7 @@ impl AgentCore {
                 tokio::pin!(run);
                 tokio::select! {
                     outcome = &mut run => outcome,
-                    _ = results.closed() => {
+                    _ = agent_gone.cancelled() => {
                         if !cancelled.is_cancelled() {
                             // The agent is gone without a cancel (its task
                             // was aborted): dropping the run kills the check
@@ -97,12 +102,19 @@ impl AgentCore {
                 // verified, once a later step's tools are done.
                 VerificationOutcome::Cancelled => {
                     debug!(target: "agent::verification", "verification cancelled");
-                    fs_operation_log.requeue_edited_files(edited_files).await;
+                    // A cancel that ended the phase already handed the
+                    // files back. One that did not (the run was cancelled
+                    // with its agent, which is gone) leaves it to the run.
+                    let files = take_shared_files(&shared_files);
+                    if !files.is_empty() {
+                        fs_operation_log.requeue_edited_files(files).await;
+                    }
                     return;
                 }
             };
             // The agent takes the files with the result: if it stopped
             // waiting meanwhile, it is the one to hand them back.
+            drop(take_shared_files(&shared_files));
             let _ = results.send(InternalAgentEvent::VerificationCompleted {
                 run_id,
                 edited_files,
@@ -181,7 +193,7 @@ impl AgentCore {
     /// leave it without a cancel, and no stop would reach its checks any
     /// more: they are cancelled here instead, and their files are due
     /// again.
-    fn stop_verification_left_behind(&self) {
+    async fn stop_verification_left_behind(&mut self) {
         if let InternalAgentState::Processing {
             task_name,
             cancellation_token,
@@ -190,7 +202,32 @@ impl AgentCore {
         {
             if task_name == VERIFICATION_TASK {
                 cancellation_token.cancel();
+                self.hand_back_cancelled_verification().await;
             }
+        }
+    }
+
+    /// Hands back the files of the verification run in progress once a
+    /// cancel has ended it, so that they are due again from now on.
+    ///
+    /// The run hands them back itself when it ends, but only once it has
+    /// stopped its check, which takes the kill's grace period. By then the
+    /// agent may have gone on: a new input resumes it at once, and the
+    /// tools of its next step can be done, and drain the edited files,
+    /// before the run hands its files back. Those files would then miss
+    /// that step's verification. The agent hands them back here instead,
+    /// and the run, which no longer has them, does not hand them back a
+    /// second time.
+    ///
+    /// The run shares these files with the agent, so that they are still
+    /// handed back by the run if the agent is gone before the run ends.
+    pub(crate) async fn hand_back_cancelled_verification(&mut self) {
+        let files = take_shared_files(&self.verification_files);
+        if !files.is_empty() {
+            self.tool_ctx
+                .fs_operation_log
+                .requeue_edited_files(files)
+                .await;
         }
     }
 
@@ -218,6 +255,11 @@ impl AgentCore {
         };
         if let Some(token) = &token {
             token.cancel();
+            if let InternalAgentState::Processing { task_name, .. } = &self.state {
+                if task_name == VERIFICATION_TASK {
+                    self.hand_back_cancelled_verification().await;
+                }
+            }
         }
         // Stopping the task stops the subagents it left running too.
         self.stop_background_subagents("the task was stopped").await;
@@ -229,4 +271,9 @@ impl AgentCore {
         }
         Ok(())
     }
+}
+
+/// Takes the files a verification run and its agent share, leaving none.
+fn take_shared_files(files: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+    std::mem::take(&mut *files.lock().unwrap_or_else(|p| p.into_inner()))
 }

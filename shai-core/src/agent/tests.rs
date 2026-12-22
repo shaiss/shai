@@ -481,7 +481,7 @@ mod verification {
     use crate::config::roles::BoundModel;
     use crate::runners::coder::CoderBrain;
     use crate::tools::fs::verification::KILL_WAIT;
-    use crate::tools::test_proc::{assert_all_dead, process_is_alive, recorded_pids, KillRecorded};
+    use crate::tools::test_proc::{assert_all_dead, recorded_pids, KillRecorded};
     use crate::tools::{FsOperationLog, FsOperationType};
     use std::collections::HashMap;
     use std::path::Path;
@@ -590,7 +590,15 @@ mod verification {
 
     /// The result of an agent that was told to end.
     async fn ended(handle: JoinHandle<Result<AgentResult, AgentError>>) -> AgentResult {
-        tokio::time::timeout(PROMPT, handle)
+        ended_by(handle, tokio::time::Instant::now() + PROMPT).await
+    }
+
+    /// The result of an agent that was told to end, by `deadline`.
+    async fn ended_by(
+        handle: JoinHandle<Result<AgentResult, AgentError>>,
+        deadline: tokio::time::Instant,
+    ) -> AgentResult {
+        tokio::time::timeout_at(deadline, handle)
             .await
             .expect("the agent must not wait for the check")
             .unwrap()
@@ -668,11 +676,14 @@ mod verification {
             "{state:?}"
         );
 
+        // One bound for the whole stop: `terminate` itself can take up to
+        // the controller's 1 s acknowledgement timeout.
+        let deadline = tokio::time::Instant::now() + PROMPT;
         controller
             .terminate()
             .await
             .expect("terminate is answered while a check runs");
-        let result = ended(handle).await;
+        let result = ended_by(handle, deadline).await;
 
         assert!(!result.success);
         // Neither a pass nor a fail: the model is told nothing.
@@ -768,10 +779,10 @@ mod verification {
         assert_eq!(reports(&result.trace), Vec::<&str>::new());
     }
 
-    /// A stopped verification hands its files back only once the kill of its
-    /// check is over.
+    /// A stopped verification hands its files back as soon as the stop is
+    /// answered, not once the kill of its check is over.
     #[tokio::test]
-    async fn the_files_of_a_stopped_verification_come_back_once_its_check_is_gone() {
+    async fn the_files_of_a_stopped_verification_are_due_before_its_check_is_gone() {
         let dir = tempfile::TempDir::new().unwrap();
         // Deaf to SIGTERM: the check lives through the whole grace period.
         let check = [
@@ -786,24 +797,18 @@ mod verification {
         let pids = recorded_pids(dir.path(), &PID_FILES).await;
         let _cleanup = KillRecorded(pids.clone());
 
-        let stopped = std::time::Instant::now();
         controller
             .stop_current_task()
             .await
             .expect("stop is answered while a check runs");
-        let due = requeued(&edit_log).await;
-
-        // The kill gives up on a check that is not gone after `KILL_WAIT`,
-        // and the files come back then, whatever has become of the check.
-        // It takes a machine that leaves the check without a processor for
-        // about a second, and it is not the order that is tested here.
-        let kill_gave_up = stopped.elapsed() >= KILL_WAIT;
-        assert!(
-            kill_gave_up || !process_is_alive(pids[0]),
-            "the files came back while their check was still there"
-        );
+        // Read once, without waiting: the stop handed the files back
+        // itself, while the check was still being killed.
+        let due = edit_log.drain_edited_files().await;
         assert_eq!(due, edited(dir.path(), &["a.py"]));
         assert_all_dead(&pids).await;
+        // The run ends after the kill and does not hand them back again.
+        tokio::time::sleep(KILL_WAIT).await;
+        assert!(edit_log.drain_edited_files().await.is_empty());
 
         controller.drop().await.unwrap();
         ended(handle).await;
@@ -870,6 +875,62 @@ mod verification {
         assert_eq!(script.remaining(), 0);
     }
 
+    /// A new input during a check resumes the agent at once. The files of
+    /// the interrupted check are due again by then, so the next step's
+    /// tools, however soon they are done, find them and verify them.
+    #[tokio::test]
+    async fn the_files_of_a_verification_a_new_input_interrupts_are_verified_by_the_next_step() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Slow for as long as the file `slow` is there, and deaf to
+        // SIGTERM, so that the kill takes its whole grace period.
+        let check = [
+            "sh",
+            "-c",
+            "[ -e slow ] || { printf 'checked %s\\n' \"$1\"; exit; }; \
+             trap '' TERM; echo $$ > check.pid; exec sleep 60",
+            "sh",
+            "{files}",
+        ];
+        std::fs::write(dir.path().join("slow"), "").unwrap();
+        // The next step's tool returns at once, so its tools can be done
+        // before the interrupted check is gone.
+        let quick_step = call("sleeping_tool", serde_json::json!({ "duration_ms": 0 }));
+        let script = Script::new(vec![step(), quick_step, text("done")]);
+        let files = ["a.py", "b.py"];
+        let mut agent = scripted_agent_with_edits(dir.path(), &files, &check, &script).await;
+        let mut controller = agent.controller();
+        let handle = tokio::spawn(async move { agent.run().await });
+        let pids = recorded_pids(dir.path(), &["check.pid"]).await;
+        let _cleanup = KillRecorded(pids.clone());
+
+        // The user speaks while the check runs, without stopping first.
+        std::fs::remove_file(dir.path().join("slow")).unwrap();
+        controller
+            .send_user_input("go on".to_string())
+            .await
+            .expect("the agent takes the user's input while a check runs");
+        controller
+            .wait_turn(Some(UNHURRIED.as_millis() as u64))
+            .await
+            .expect("the agent finishes its turn");
+        controller.drop().await.unwrap();
+        let result = ended(handle).await;
+
+        let [a, b] = &edited(dir.path(), &files)[..] else {
+            unreachable!("two files");
+        };
+        assert_eq!(
+            reports(&result.trace),
+            vec![format!(
+                "Post-edit verification reported diagnostics:\n\n\
+                 === Verification (python: {a}) ===\nchecked {a}\n\n\
+                 === Verification (python: {b}) ===\nchecked {b}"
+            )]
+        );
+        assert_eq!(script.remaining(), 0);
+        assert_all_dead(&pids).await;
+    }
+
     #[tokio::test]
     async fn an_aborted_agent_does_not_leave_its_check_running() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -879,6 +940,23 @@ mod verification {
         let _cleanup = KillRecorded(pids.clone());
 
         // As when the session that owns the agent is dropped: no cancel.
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert_all_dead(&pids).await;
+    }
+
+    /// The same while something else still receives from the agent's
+    /// internal channel, as a background subagent does: the channel stays
+    /// open, and the check is still stopped.
+    #[tokio::test]
+    async fn an_aborted_agent_does_not_leave_its_check_running_with_another_receiver() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_with_edits(dir.path(), &["a.py"], &SLOW_CHECK).await;
+        let _other_receiver = agent.tool_ctx.internal_tx.subscribe();
+        let handle = tokio::spawn(async move { agent.run().await });
+        let pids = recorded_pids(dir.path(), &PID_FILES).await;
+        let _cleanup = KillRecorded(pids.clone());
+
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
         assert_all_dead(&pids).await;
