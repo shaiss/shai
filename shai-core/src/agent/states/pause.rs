@@ -7,7 +7,9 @@ impl AgentCore {
         event: InternalAgentEvent,
     ) -> Result<(), AgentError> {
         match event {
-            InternalAgentEvent::CancelTask | InternalAgentEvent::AdvisorCompleted { .. } => {
+            InternalAgentEvent::CancelTask
+            | InternalAgentEvent::AdvisorCompleted { .. }
+            | InternalAgentEvent::CompactionCompleted { .. } => {
                 // Silently ignore. An advisor result can arrive after the
                 // agent stopped waiting for it; it is dropped.
                 Ok(())

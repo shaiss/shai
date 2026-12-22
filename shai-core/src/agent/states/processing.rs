@@ -16,6 +16,15 @@ impl AgentCore {
     ) -> Result<(), AgentError> {
         match event {
             InternalAgentEvent::CancelTask => self.cancel_task().await,
+            InternalAgentEvent::CompactionCompleted {
+                run_id,
+                trigger,
+                tokens_before,
+                outcome,
+            } => {
+                self.finish_compaction(run_id, trigger, tokens_before, outcome)
+                    .await
+            }
             InternalAgentEvent::BrainResult { result } => {
                 self.stop_verification_left_behind().await;
                 self.process_next_step(result).await

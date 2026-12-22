@@ -21,7 +21,7 @@ pub use agent::{Agent, AgentCore, AgentResult, EventHandlerTask, TaskAgentRespon
 pub use agent::{ToolBudget, ToolCache, ToolCallInfo};
 pub use states::{InternalAgentState, PublicAgentState};
 
-pub use protocol::{AgentController, AgentRequest, AgentResponse};
+pub use protocol::{AgentController, AgentRequest, AgentResponse, CompactStartOutcome};
 
 pub use actions::advisor::AdvisorAttachError;
 pub use events::{

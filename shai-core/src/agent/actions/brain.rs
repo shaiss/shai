@@ -12,9 +12,17 @@ impl AgentCore {
     /// Launch a brain task to decide next step
     pub async fn spawn_next_step(&mut self) {
         // Every result of the previous step is in the trace and no request is
-        // in flight: the one point where the session may change model.
+        // in flight: the one point where the session may change model or
+        // compact older conversation history.
         self.prewalk_if_due().await;
+        if self.maybe_start_auto_compaction().await {
+            return;
+        }
+        self.spawn_brain_step().await;
+    }
 
+    /// Launch the brain LLM step directly (after any prewalk or compaction).
+    pub(crate) async fn spawn_brain_step(&mut self) {
         let cancellation_token = CancellationToken::new();
         let cancel_token_clone = cancellation_token.clone();
         let trace = self.tool_ctx.trace.read().await.clone();
@@ -76,11 +84,19 @@ impl AgentCore {
         &mut self,
         result: Result<ThinkerDecision, AgentError>,
     ) -> Result<(), AgentError> {
+        if let Err(ref error) = result {
+            if self.try_start_overflow_compaction(error.clone()).await {
+                return Ok(());
+            }
+        }
         let ThinkerDecision {
             message,
             flow,
             token_usage,
         } = self.handle_brain_error(result).await?;
+        self.overflow_retry_used = false;
+        self.last_context_tokens =
+            token_usage.map(|(input, output, _)| (input as usize).saturating_add(output as usize));
         let ChatMessage::Assistant {
             content,
             reasoning_content,
@@ -163,7 +179,7 @@ impl AgentCore {
     }
 
     // Helper method that emits error events before returning the error
-    async fn handle_brain_error<T>(
+    pub(crate) async fn handle_brain_error<T>(
         &mut self,
         result: Result<T, AgentError>,
     ) -> Result<T, AgentError> {

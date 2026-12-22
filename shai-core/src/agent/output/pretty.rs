@@ -155,7 +155,9 @@ impl PrettyFormatter {
             | AgentEvent::AdvisorNote { .. }
             | AgentEvent::AdvisorFailed { .. }
             | AgentEvent::SessionModelChanged { .. }
-            | AgentEvent::SubagentsNotice { .. } => {
+            | AgentEvent::SubagentsNotice { .. }
+            | AgentEvent::ContextSummarized { .. }
+            | AgentEvent::ContextSummarizeFailed { .. } => {
                 // One-line notices, rendered by each front-end (see `notice_text`)
                 None
             }

@@ -60,6 +60,8 @@ pub enum AgentRequest {
     SwitchModel(ModelSwitch),
     /// Get the provider and model this session sends its requests to
     GetCurrentModel,
+    /// Manually summarize older conversation history (only while paused)
+    Compact { focus: Option<String> },
 }
 
 /// Commands that can be sent to a running agent
@@ -94,9 +96,35 @@ pub enum AgentResponse {
     CurrentModel {
         current: Option<SessionModel>,
     },
+    /// Result of [`AgentRequest::Compact`]
+    Compact(CompactStartOutcome),
     Error {
         error: String,
     },
+}
+
+/// Immediate result of a manual `/compact` request.
+#[derive(Clone, PartialEq, Eq)]
+pub enum CompactStartOutcome {
+    /// Compaction task started; completion arrives via
+    /// `AgentEvent::ContextSummarized` or `AgentEvent::ContextSummarizeFailed`.
+    Started,
+    /// Request could not start (e.g. agent not paused or nothing to compact).
+    Rejected { reason: String },
+}
+
+impl std::fmt::Debug for CompactStartOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompactStartOutcome::Started => f.write_str("Started"),
+            CompactStartOutcome::Rejected { reason } => {
+                use crate::runners::compacter::summarize::bound_reason;
+                f.debug_struct("Rejected")
+                    .field("reason", &bound_reason(reason, &[]))
+                    .finish()
+            }
+        }
+    }
 }
 
 /// Commands that can be sent to a running agent
@@ -394,6 +422,18 @@ impl AgentController {
                 Some(current) => CurrentClientState::Client(current),
                 None => CurrentClientState::None,
             },
+        }
+    }
+
+    /// Trigger manual LLM summarization of older conversation history.
+    /// Only accepted while the agent is paused.
+    pub async fn compact(&self, focus: Option<String>) -> Result<CompactStartOutcome, AgentError> {
+        match self.send(AgentRequest::Compact { focus }).await? {
+            AgentResponse::Compact(outcome) => Ok(outcome),
+            AgentResponse::Error { error } => Err(AgentError::ExecutionError(error)),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected Compact response".to_string(),
+            )),
         }
     }
 

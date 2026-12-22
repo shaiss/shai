@@ -49,6 +49,33 @@ pub fn notice_text(event: &AgentEvent) -> Option<String> {
             format!("advisor: review failed ({})", error)
         }),
         AgentEvent::SubagentsNotice { notice } => Some(notice.clone()),
+        AgentEvent::ContextSummarized {
+            trigger,
+            messages_before,
+            messages_after,
+            tokens_before,
+            tokens_after_estimate,
+            summarizer,
+        } => {
+            use crate::config::model_switch::redact;
+            Some(format!(
+                "compaction ({}): summarized {} -> {} messages (~{} -> ~{} tokens, via {})",
+                trigger,
+                messages_before,
+                messages_after,
+                tokens_before,
+                tokens_after_estimate,
+                redact(summarizer)
+            ))
+        }
+        AgentEvent::ContextSummarizeFailed { trigger, reason } => {
+            use crate::runners::compacter::summarize::bound_reason;
+            Some(format!(
+                "compaction ({}): failed ({}); conversation unchanged",
+                trigger,
+                bound_reason(reason, &[])
+            ))
+        }
         _ => None,
     }
 }
