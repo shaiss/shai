@@ -63,8 +63,11 @@ impl AgentCore {
         }
         // Kept by the agent too: a cancel that ends this run hands its
         // files back itself, before the run has stopped its check.
-        self.verification_files = std::sync::Arc::new(std::sync::Mutex::new(edited_files.clone()));
+        self.verification_files =
+            std::sync::Arc::new(tokio::sync::Mutex::new(edited_files.clone()));
         let shared_files = self.verification_files.clone();
+        // A run this one replaces may still be stopping its check.
+        let previous_run = self.verification_task.take();
 
         self.verification_run_id += 1;
         let run_id = self.verification_run_id;
@@ -74,8 +77,24 @@ impl AgentCore {
         let agent_gone = self.agent_gone.clone();
         let cancellation_token = CancellationToken::new();
         let cancelled = cancellation_token.clone();
-        tokio::spawn(async move {
-            let outcome = {
+        self.verification_task = Some(tokio::spawn(async move {
+            // A cancelled run hands its files back before its check is
+            // gone. The check of this run must not overlap that shutdown:
+            // the two could fight over the same locks or files. This run
+            // starts its check only once the previous run has ended, which
+            // it does once its check is gone. The wait is this run's own:
+            // a cancel answers the agent without waiting for it, and a run
+            // cancelled while it waits still ends only after the previous
+            // one, so that the run after it waits for that one too.
+            if let Some(previous_run) = previous_run {
+                let _ = previous_run.await;
+            }
+            let outcome = if cancelled.is_cancelled() {
+                VerificationOutcome::Cancelled
+            } else if agent_gone.is_cancelled() {
+                // The agent went away while this run waited.
+                return;
+            } else {
                 let run = run_verification(&edited_files, &working_dir, &config, &cancelled);
                 tokio::pin!(run);
                 tokio::select! {
@@ -105,22 +124,19 @@ impl AgentCore {
                     // A cancel that ended the phase already handed the
                     // files back. One that did not (the run was cancelled
                     // with its agent, which is gone) leaves it to the run.
-                    let files = take_shared_files(&shared_files);
-                    if !files.is_empty() {
-                        fs_operation_log.requeue_edited_files(files).await;
-                    }
+                    hand_back_shared_files(&shared_files, &fs_operation_log).await;
                     return;
                 }
             };
             // The agent takes the files with the result: if it stopped
             // waiting meanwhile, it is the one to hand them back.
-            drop(take_shared_files(&shared_files));
+            shared_files.lock().await.clear();
             let _ = results.send(InternalAgentEvent::VerificationCompleted {
                 run_id,
                 edited_files,
                 diagnostics,
             });
-        });
+        }));
 
         self.set_state(InternalAgentState::Processing {
             task_name: VERIFICATION_TASK.to_string(),
@@ -143,11 +159,9 @@ impl AgentCore {
         diagnostics: Option<String>,
     ) -> Result<(), AgentError> {
         let waiting = run_id == self.verification_run_id
-            && matches!(
-                &self.state,
-                InternalAgentState::Processing { task_name, cancellation_token, .. }
-                    if task_name == VERIFICATION_TASK && !cancellation_token.is_cancelled()
-            );
+            && self
+                .verification_phase_token()
+                .is_some_and(|token| !token.is_cancelled());
         if !waiting {
             self.drop_verification_result(edited_files).await;
             return Ok(());
@@ -194,16 +208,22 @@ impl AgentCore {
     /// more: they are cancelled here instead, and their files are due
     /// again.
     async fn stop_verification_left_behind(&mut self) {
-        if let InternalAgentState::Processing {
-            task_name,
-            cancellation_token,
-            ..
-        } = &self.state
-        {
-            if task_name == VERIFICATION_TASK {
-                cancellation_token.cancel();
-                self.hand_back_cancelled_verification().await;
-            }
+        if let Some(cancellation_token) = self.verification_phase_token() {
+            cancellation_token.cancel();
+            self.hand_back_cancelled_verification().await;
+        }
+    }
+
+    /// The cancellation token of the phase in progress, if that phase is a
+    /// post-edit verification.
+    fn verification_phase_token(&self) -> Option<CancellationToken> {
+        match &self.state {
+            InternalAgentState::Processing {
+                task_name,
+                cancellation_token,
+                ..
+            } if task_name == VERIFICATION_TASK => Some(cancellation_token.clone()),
+            _ => None,
         }
     }
 
@@ -222,13 +242,7 @@ impl AgentCore {
     /// The run shares these files with the agent, so that they are still
     /// handed back by the run if the agent is gone before the run ends.
     pub(crate) async fn hand_back_cancelled_verification(&mut self) {
-        let files = take_shared_files(&self.verification_files);
-        if !files.is_empty() {
-            self.tool_ctx
-                .fs_operation_log
-                .requeue_edited_files(files)
-                .await;
-        }
+        hand_back_shared_files(&self.verification_files, &self.tool_ctx.fs_operation_log).await;
     }
 
     /// Ends a step: its tools are done, and so is the verification of what
@@ -255,10 +269,8 @@ impl AgentCore {
         };
         if let Some(token) = &token {
             token.cancel();
-            if let InternalAgentState::Processing { task_name, .. } = &self.state {
-                if task_name == VERIFICATION_TASK {
-                    self.hand_back_cancelled_verification().await;
-                }
+            if self.verification_phase_token().is_some() {
+                self.hand_back_cancelled_verification().await;
             }
         }
         // Stopping the task stops the subagents it left running too.
@@ -273,7 +285,20 @@ impl AgentCore {
     }
 }
 
-/// Takes the files a verification run and its agent share, leaving none.
-fn take_shared_files(files: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
-    std::mem::take(&mut *files.lock().unwrap_or_else(|p| p.into_inner()))
+/// Hands back the files a verification run and its agent share, leaving
+/// none, and returns once they are in the operation log.
+///
+/// The lock is held from taking the files until they are back in the log.
+/// The other side, which then finds none left, waits for the lock and so
+/// returns only once the files are due again: it cannot go on, and let a
+/// later step drain the edited files, while the requeue is still under way.
+async fn hand_back_shared_files(
+    files: &tokio::sync::Mutex<Vec<String>>,
+    log: &crate::tools::FsOperationLog,
+) {
+    let mut shared = files.lock().await;
+    if !shared.is_empty() {
+        let taken = std::mem::take(&mut *shared);
+        log.requeue_edited_files(taken).await;
+    }
 }

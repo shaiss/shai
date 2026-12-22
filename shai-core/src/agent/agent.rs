@@ -369,7 +369,12 @@ pub struct AgentCore {
     /// them back at once (see
     /// [`AgentCore::hand_back_cancelled_verification`]), without waiting
     /// for the run to finish stopping its check.
-    pub(crate) verification_files: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub(crate) verification_files: std::sync::Arc<tokio::sync::Mutex<Vec<String>>>,
+
+    /// The latest post-edit verification run. A run ends only once its
+    /// check is gone, so the next run can wait for it before starting its
+    /// own check.
+    pub(crate) verification_task: Option<tokio::task::JoinHandle<()>>,
 
     /// Cancelled when the agent is dropped: how a verification run learns
     /// that its agent is gone. The agent's internal channel cannot tell,
@@ -445,6 +450,7 @@ impl AgentCore {
             next_review_id: 0,
             verification_run_id: 0,
             verification_files: Default::default(),
+            verification_task: None,
             agent_gone: CancellationToken::new(),
         }
     }

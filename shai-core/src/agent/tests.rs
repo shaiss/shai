@@ -481,7 +481,7 @@ mod verification {
     use crate::config::roles::BoundModel;
     use crate::runners::coder::CoderBrain;
     use crate::tools::fs::verification::KILL_WAIT;
-    use crate::tools::test_proc::{assert_all_dead, recorded_pids, KillRecorded};
+    use crate::tools::test_proc::{assert_all_dead, process_is_alive, recorded_pids, KillRecorded};
     use crate::tools::{FsOperationLog, FsOperationType};
     use std::collections::HashMap;
     use std::path::Path;
@@ -805,6 +805,12 @@ mod verification {
         // itself, while the check was still being killed.
         let due = edit_log.drain_edited_files().await;
         assert_eq!(due, edited(dir.path(), &["a.py"]));
+        // The files came back while the check was still being killed: a stop
+        // that waited for the check to be gone would find it dead here.
+        assert!(
+            pids.iter().any(|pid| process_is_alive(*pid)),
+            "the check was gone before its files were handed back"
+        );
         assert_all_dead(&pids).await;
         // The run ends after the kill and does not hand them back again.
         tokio::time::sleep(KILL_WAIT).await;
@@ -842,8 +848,8 @@ mod verification {
             .stop_current_task()
             .await
             .expect("stop is answered while a check runs");
-        // The stopped verification hands its files back once its check is
-        // killed. They are taken here to wait for that, and put back.
+        // The stop hands the files of the stopped verification back as soon
+        // as it is answered. They are taken here to check that, and put back.
         let due = requeued(&edit_log).await;
         assert_eq!(due, edited(dir.path(), &files));
         edit_log.requeue_edited_files(due).await;
@@ -873,6 +879,68 @@ mod verification {
             )]
         );
         assert_eq!(script.remaining(), 0);
+    }
+
+    /// The event of another phase can end a verification and start the next
+    /// one at once, from the files the ended one handed back. The next
+    /// check starts only once the check of the ended one is gone: the two
+    /// would otherwise overlap while the first is being killed.
+    #[tokio::test]
+    async fn a_verification_that_replaces_another_waits_for_its_check_to_be_gone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // Deaf to SIGTERM, so that the kill takes its whole grace period.
+        // Each check records whether the check before it, if any, was still
+        // there when it started.
+        let check = [
+            "sh",
+            "-c",
+            "if [ -e last.pid ] && kill -0 \"$(cat last.pid)\" 2>/dev/null; then \
+             echo overlap >> overlap.log; fi; \
+             echo $$ > last.pid; echo started >> starts.log; \
+             trap '' TERM; echo $$ > check.pid; exec sleep 60",
+        ];
+        let mut agent = agent_with_edits(dir.path(), &["a.py"], &check).await;
+        let late_reports = agent.tool_ctx.internal_tx.clone();
+        let mut controller = agent.controller();
+        let handle = tokio::spawn(async move { agent.run().await });
+        let first = recorded_pids(dir.path(), &["check.pid"]).await;
+        let _cleanup = KillRecorded(first.clone());
+
+        // A tools phase that was cancelled reports late, while the check runs.
+        late_reports
+            .send(InternalAgentEvent::ToolsCompleted { any_denied: false })
+            .expect("the agent is running");
+
+        let deadline = std::time::Instant::now() + PROMPT;
+        while std::fs::read_to_string(dir.path().join("starts.log"))
+            .map(|log| log.lines().count())
+            .unwrap_or(0)
+            < 2
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the replacement check never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let second: Vec<i32> = std::fs::read_to_string(dir.path().join("last.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .into_iter()
+            .collect();
+        let _cleanup_second = KillRecorded(second);
+        assert!(
+            !dir.path().join("overlap.log").exists(),
+            "the replacement check started while the previous one was still there"
+        );
+        assert_all_dead(&first).await;
+
+        controller
+            .terminate()
+            .await
+            .expect("terminate is answered while a check runs");
+        ended(handle).await;
     }
 
     /// A new input during a check resumes the agent at once. The files of
