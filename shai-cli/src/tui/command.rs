@@ -98,6 +98,11 @@ const COMMANDS: &[CommandDef] = &[
         description: "show or switch the session model: /model [role | provider/model | model]",
         args: &[],
     },
+    CommandDef {
+        name: "/compact",
+        description: "summarize older conversation history: /compact [focus]",
+        args: &[],
+    },
 ];
 
 pub struct CommandRegistry;
@@ -553,6 +558,9 @@ impl CommandRegistry {
             }
             "/model" => {
                 app.handle_model_command(&args).await;
+            }
+            "/compact" => {
+                app.handle_compact_command(&args).await;
             }
             _ => {
                 let catalog = Self::discover_custom_commands();

@@ -47,7 +47,13 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
     "max_cached_commands": 20,
     "max_trace_chars": 100000,
     "max_cached_reads": 20,
-    "find_exclude_pattern": []
+    "find_exclude_patterns": [],
+    "auto_summarize": true,
+    "max_context_tokens": 128000,
+    "summarize_threshold_percent": 80,
+    "keep_recent_tokens": 20000,
+    "summarize_role": null,
+    "summarize_timeout_secs": 120
   },
   "verification": {
     "enabled": false,
@@ -95,6 +101,26 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
 `task` in `builtin` also adds `task_wait` and `task_cancel`, which collect and stop [background subagents](subagents.md#background-subagents); `task` in `builtin_excluded` excludes all three.
 
 Unknown names in `builtin` fail config load (the error cites the list index, not the string from the file). Use `"*"` to enable all built-in tools; an unknown name alongside `"*"` is still an error.
+
+### CompactionConfig
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `enabled` | boolean | `true` | Enable per-tool output compaction |
+| `max_output_chars` | integer | `8000` | Maximum characters kept per tool result |
+| `max_tool_calls_per_turn` | integer or null | `100` | Maximum tool calls allowed per turn |
+| `max_cached_commands` | integer | `50` | Cached bash command results for duplicate detection |
+| `max_trace_chars` | integer | `85000` | Character budget for deterministic older tool-output compaction |
+| `max_cached_reads` | integer | `100` | Cached file read results |
+| `find_exclude_patterns` | string[] | `[".git", "target", "node_modules", ".next", "dist"]` | Path substrings excluded by `find` |
+| `auto_summarize` | boolean | `true` | Enable automatic LLM summarization (near `max_context_tokens` and one-shot recovery on provider context-overflow errors). Set to `false` as a hard off switch for all automatic summarization. |
+| `max_context_tokens` | integer or null | `null` | Model context window in tokens. Threshold-based automatic summarization runs only when this is set (must be `> 0`). Manual `/compact [focus]` still works when unset. |
+| `summarize_threshold_percent` | integer | `80` | Trigger threshold as a percentage of `max_context_tokens` (`50` to `95`). |
+| `keep_recent_tokens` | integer | `20000` | Recent conversation tail kept verbatim (capped at 40% of `max_context_tokens` when set). Cut points never split a tool call from its tool results. |
+| `summarize_role` | string or null | `null` | Optional role name from `roles` in `auth.config` used to run summarization instead of the current session model. Fails closed with a redacted error if misconfigured (no silent fallback). **Cross-provider egress notice:** if this role points to a different provider than the session model, redacted conversation transcripts are sent to that provider during compaction. |
+| `summarize_timeout_secs` | integer | `120` | Wall-clock timeout in seconds for a summarization run (`1` to `3600`). |
+
+Summarization rewrites the stored conversation history in place (keeping the summary as a `User` message framed as untrusted reference history, followed by the recent tail). Saved and restored sessions (`/restore`) keep the summarized history. If summarization fails, times out, is cancelled, or does not shrink the conversation, the stored history is left unchanged.
 
 ### AgentVerification
 

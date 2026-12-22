@@ -60,6 +60,16 @@ pub enum InternalAgentEvent {
         request_id: String,
         response: PermissionResponse,
     },
+    /// LLM context compaction finished (auto, overflow, or manual)
+    CompactionCompleted {
+        run_id: u64,
+        trigger: crate::runners::compacter::CompactionTrigger,
+        tokens_before: usize,
+        outcome: Result<
+            crate::runners::compacter::SummarizeSuccess,
+            crate::runners::compacter::SummarizeFailure,
+        >,
+    },
 }
 
 /// Public events emitted to external controllers/UI
@@ -141,6 +151,24 @@ pub enum AgentEvent {
     /// Something about subagents the user should know, such as a project
     /// agent being loaded (see `tools::task`)
     SubagentsNotice { notice: String },
+    /// Conversation history was summarized by an LLM to save context space.
+    /// Never carries summary text or transcript excerpts.
+    ContextSummarized {
+        trigger: crate::runners::compacter::CompactionTrigger,
+        messages_before: usize,
+        messages_after: usize,
+        tokens_before: usize,
+        tokens_after_estimate: usize,
+        /// Redacted `<provider>/<model>` (plus optional role) label.
+        summarizer: String,
+    },
+    /// LLM summarization was attempted and did not update the conversation.
+    /// Never carries raw provider error bodies or summary text.
+    ContextSummarizeFailed {
+        trigger: crate::runners::compacter::CompactionTrigger,
+        /// Redacted, length-bounded reason.
+        reason: String,
+    },
 }
 
 /// Types of user input that an agent can request
@@ -361,6 +389,31 @@ impl std::fmt::Debug for AgentEvent {
                 .debug_struct("SubagentsNotice")
                 .field("notice", notice)
                 .finish(),
+            AgentEvent::ContextSummarized {
+                trigger,
+                messages_before,
+                messages_after,
+                tokens_before,
+                tokens_after_estimate,
+                summarizer,
+            } => {
+                use crate::config::model_switch::redact;
+                f.debug_struct("ContextSummarized")
+                    .field("trigger", trigger)
+                    .field("messages_before", messages_before)
+                    .field("messages_after", messages_after)
+                    .field("tokens_before", tokens_before)
+                    .field("tokens_after_estimate", tokens_after_estimate)
+                    .field("summarizer", &redact(summarizer))
+                    .finish()
+            }
+            AgentEvent::ContextSummarizeFailed { trigger, reason } => {
+                use crate::runners::compacter::summarize::bound_reason;
+                f.debug_struct("ContextSummarizeFailed")
+                    .field("trigger", trigger)
+                    .field("reason", &bound_reason(reason, &[]))
+                    .finish()
+            }
         }
     }
 }

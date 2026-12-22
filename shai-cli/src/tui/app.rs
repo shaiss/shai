@@ -382,6 +382,16 @@ impl App<'_> {
             self.status_bar.set_provider(provider);
         }
         if let Some(notice) = shai_core::agent::notice_text(event) {
+            let notice = if matches!(
+                event,
+                AgentEvent::ContextSummarized { .. } | AgentEvent::ContextSummarizeFailed { .. }
+            ) {
+                use shai_core::config::model_switch as ms;
+                let secrets = ms::provider_secret_values(self.model_switch_config().as_ref());
+                ms::redact_with(&notice, &secrets)
+            } else {
+                notice
+            };
             let stick = self.renderer.history().at_bottom();
             self.renderer.history_mut().add_system_text(&notice);
             if stick {
@@ -1034,6 +1044,42 @@ impl App<'_> {
         self.renderer.history_mut().add_system_text(text);
         if stick {
             self.renderer.history_mut().scroll_to_bottom();
+        }
+    }
+
+    /// Handle `/compact` and `/compact <focus>`.
+    pub(crate) async fn handle_compact_command(&mut self, args: &[&str]) {
+        use shai_core::agent::CompactStartOutcome;
+        use shai_core::config::model_switch as ms;
+        use shai_core::runners::compacter::summarize::bound_reason;
+
+        let Some(agent) = self.agent.as_ref() else {
+            self.notify("No active agent", Duration::from_secs(2));
+            return;
+        };
+        let focus = if args.is_empty() {
+            None
+        } else {
+            Some(args.join(" "))
+        };
+        let secrets = ms::provider_secret_values(self.model_switch_config().as_ref());
+        match agent.controller.compact(focus).await {
+            Ok(CompactStartOutcome::Started) => {
+                self.notify(
+                    "Summarizing older conversation history...",
+                    Duration::from_secs(4),
+                );
+            }
+            Ok(CompactStartOutcome::Rejected { reason }) => {
+                let text = format!("/compact: {}", bound_reason(&reason, &secrets));
+                self.show_model_text(&text);
+                self.notify(&text, Duration::from_secs(5));
+            }
+            Err(error) => {
+                let text = format!("/compact: {}", bound_reason(&error.to_string(), &secrets));
+                self.show_model_text(&text);
+                self.notify(&text, Duration::from_secs(5));
+            }
         }
     }
 

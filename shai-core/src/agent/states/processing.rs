@@ -16,6 +16,15 @@ impl AgentCore {
     ) -> Result<(), AgentError> {
         match event {
             InternalAgentEvent::CancelTask => self.cancel_task().await,
+            InternalAgentEvent::CompactionCompleted {
+                run_id,
+                trigger,
+                tokens_before,
+                outcome,
+            } => {
+                self.finish_compaction(run_id, trigger, tokens_before, outcome)
+                    .await
+            }
             InternalAgentEvent::BrainResult { result } => {
                 self.stop_verification_left_behind().await;
                 self.process_next_step(result).await
@@ -275,6 +284,9 @@ impl AgentCore {
         };
         if let Some(token) = &token {
             token.cancel();
+            // A canceled compaction run must not be applied if its completion
+            // was already queued.
+            self.invalidate_compaction_run();
             if self.verification_phase_token().is_some() {
                 self.hand_back_cancelled_verification().await;
             }

@@ -9,7 +9,7 @@ use crate::config::model_switch::{ModelSwitch, ModelSwitchOutcome, SessionModel}
 use crate::tools::task::ThinkingLevel;
 
 /// Commands that can be sent to a running agent
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AgentRequest {
     /// Stop the Agent
     Terminate,
@@ -65,6 +65,76 @@ pub enum AgentRequest {
     SwitchModel(ModelSwitch),
     /// Get the provider and model this session sends its requests to
     GetCurrentModel,
+    /// Manually summarize older conversation history (only while paused)
+    Compact { focus: Option<String> },
+}
+
+impl std::fmt::Debug for AgentRequest {
+    /// Same output as a derived Debug, except that the /compact focus is
+    /// user text that may hold a credential: only whether it was given is
+    /// shown, never its content.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Terminate => f.write_str("Terminate"),
+            Self::StopCurrentTask => f.write_str("StopCurrentTask"),
+            Self::Regenerate => f.write_str("Regenerate"),
+            Self::GetState => f.write_str("GetState"),
+            Self::GetTrace => f.write_str("GetTrace"),
+            Self::SendUserInput { input } => f
+                .debug_struct("SendUserInput")
+                .field("input", input)
+                .finish(),
+            Self::SendTrace { messages } => f
+                .debug_struct("SendTrace")
+                .field("messages", messages)
+                .finish(),
+            Self::LoadTrace { messages } => f
+                .debug_struct("LoadTrace")
+                .field("messages", messages)
+                .finish(),
+            Self::SwitchToolCallMethod { method } => f
+                .debug_struct("SwitchToolCallMethod")
+                .field("method", method)
+                .finish(),
+            Self::SetTemperature { temperature } => f
+                .debug_struct("SetTemperature")
+                .field("temperature", temperature)
+                .finish(),
+            Self::SetReasoningEffort(effort) => {
+                f.debug_tuple("SetReasoningEffort").field(effort).finish()
+            }
+            Self::GetReasoningEffort => f.write_str("GetReasoningEffort"),
+            Self::UserQueryResponse {
+                request_id,
+                response,
+            } => f
+                .debug_struct("UserQueryResponse")
+                .field("request_id", request_id)
+                .field("response", response)
+                .finish(),
+            Self::UserPermissionResponse {
+                request_id,
+                response,
+            } => f
+                .debug_struct("UserPermissionResponse")
+                .field("request_id", request_id)
+                .field("response", response)
+                .finish(),
+            Self::WaitTurn => f.write_str("WaitTurn"),
+            Self::Sudo(value) => f.debug_tuple("Sudo").field(value).finish(),
+            Self::PlanMode(value) => f.debug_tuple("PlanMode").field(value).finish(),
+            Self::SetActivePrompts(prompts) => {
+                f.debug_tuple("SetActivePrompts").field(prompts).finish()
+            }
+            Self::Droping => f.write_str("Droping"),
+            Self::SwitchModel(switch) => f.debug_tuple("SwitchModel").field(switch).finish(),
+            Self::GetCurrentModel => f.write_str("GetCurrentModel"),
+            Self::Compact { focus } => f
+                .debug_struct("Compact")
+                .field("focus", &focus.as_ref().map(|_| "<redacted>"))
+                .finish(),
+        }
+    }
 }
 
 /// Commands that can be sent to a running agent
@@ -102,9 +172,35 @@ pub enum AgentResponse {
     CurrentModel {
         current: Option<SessionModel>,
     },
+    /// Result of [`AgentRequest::Compact`]
+    Compact(CompactStartOutcome),
     Error {
         error: String,
     },
+}
+
+/// Immediate result of a manual `/compact` request.
+#[derive(Clone, PartialEq, Eq)]
+pub enum CompactStartOutcome {
+    /// Compaction task started; completion arrives via
+    /// `AgentEvent::ContextSummarized` or `AgentEvent::ContextSummarizeFailed`.
+    Started,
+    /// Request could not start (e.g. agent not paused or nothing to compact).
+    Rejected { reason: String },
+}
+
+impl std::fmt::Debug for CompactStartOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompactStartOutcome::Started => f.write_str("Started"),
+            CompactStartOutcome::Rejected { reason } => {
+                use crate::runners::compacter::summarize::bound_reason;
+                f.debug_struct("Rejected")
+                    .field("reason", &bound_reason(reason, &[]))
+                    .finish()
+            }
+        }
+    }
 }
 
 /// Commands that can be sent to a running agent
@@ -428,6 +524,18 @@ impl AgentController {
         }
     }
 
+    /// Trigger manual LLM summarization of older conversation history.
+    /// Only accepted while the agent is paused.
+    pub async fn compact(&self, focus: Option<String>) -> Result<CompactStartOutcome, AgentError> {
+        match self.send(AgentRequest::Compact { focus }).await? {
+            AgentResponse::Compact(outcome) => Ok(outcome),
+            AgentResponse::Error { error } => Err(AgentError::ExecutionError(error)),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected Compact response".to_string(),
+            )),
+        }
+    }
+
     /// Get active system prompts
     pub async fn get_active_prompts(&self) -> Result<Vec<String>, AgentError> {
         match self.send(AgentRequest::SetActivePrompts(vec![])).await? {
@@ -436,5 +544,31 @@ impl AgentController {
                 "Expected PromptsStatus response".to_string(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_request_debug_tests {
+    use super::*;
+
+    #[test]
+    fn compact_focus_is_not_printed_in_debug() {
+        let req = AgentRequest::Compact {
+            focus: Some("sk-secret-focus-token".to_string()),
+        };
+        let dbg = format!("{:?}", req);
+        assert!(!dbg.contains("sk-secret-focus-token"), "{dbg}");
+        assert_eq!(dbg, "Compact { focus: Some(\"<redacted>\") }");
+        assert_eq!(
+            format!("{:?}", AgentRequest::Compact { focus: None }),
+            "Compact { focus: None }"
+        );
+        let sent = format!(
+            "{:?}",
+            AgentRequest::SendUserInput {
+                input: "hello".to_string()
+            }
+        );
+        assert_eq!(sent, "SendUserInput { input: \"hello\" }");
     }
 }

@@ -513,7 +513,7 @@ impl RolesConfig {
 
     /// The reference configured for `role`, if any.
     fn reference(&self, role: &str, known: &[String]) -> Result<Option<String>, RoleError> {
-        validate_role_name(role)?;
+        validate_role_name(role, known)?;
         let entries = self.checked_entries(known)?;
         match entries.into_iter().find(|(name, _)| name == role) {
             None => Ok(None),
@@ -575,11 +575,20 @@ fn is_role_name(role: &str) -> bool {
     !role.is_empty() && role.len() <= MAX_ROLE_NAME_LEN && role.chars().all(is_name_char)
 }
 
-fn validate_role_name(role: &str) -> Result<(), RoleError> {
+/// Checks that the role is a usable role name.
+///
+/// An invalid name is quoted in the error only after it is redacted with
+/// the known values (configured provider values and credential patterns), so
+/// that a secret placed where a role name belongs is removed whole, before
+/// the quoted text is cut to its maximum length.
+fn validate_role_name(role: &str, known: &[String]) -> Result<(), RoleError> {
     if is_role_name(role) {
         Ok(())
     } else {
-        Err(RoleError::InvalidRoleName { role: echo(role) })
+        let redacted = crate::config::model_switch::redact_with(role, known);
+        Err(RoleError::InvalidRoleName {
+            role: echo(&redacted),
+        })
     }
 }
 
@@ -1104,7 +1113,24 @@ impl ShaiConfig {
     /// treat as "the feature is off". A role that is configured but cannot be
     /// resolved is an error, never a fallback.
     pub fn resolve_role(&self, role: &str) -> Result<Option<ResolvedModel>, RoleError> {
-        let known = crate::config::model_switch::provider_secret_values(Some(self));
+        self.resolve_role_with_known(role, &[])
+    }
+
+    /// Same as the role lookup above, but also redacts with extra known
+    /// values supplied by the caller (for example every configured secret an
+    /// agent knows, not only provider values) before any invalid role name or
+    /// key is cut to the maximum quoted length.
+    pub fn resolve_role_with_known(
+        &self,
+        role: &str,
+        extra_known: &[String],
+    ) -> Result<Option<ResolvedModel>, RoleError> {
+        let mut known = crate::config::model_switch::provider_secret_values(Some(self));
+        for value in extra_known {
+            if !known.contains(value) {
+                known.push(value.clone());
+            }
+        }
         match self.roles.reference(role, &known)? {
             Some(reference) => self.resolve(&reference, Origin::Role(role)).map(Some),
             None => Ok(None),

@@ -397,6 +397,47 @@ pub struct AgentCore {
     /// since it stays open while anything else receives from it, a
     /// background subagent for one.
     pub(crate) agent_gone: CancellationToken,
+
+    /// Context size (`prompt_tokens + completion_tokens`) from the latest
+    /// brain step; replaced on each step, never accumulated.
+    pub(crate) last_context_tokens: Option<usize>,
+
+    /// Estimate of the trace snapshot sent with the brain request whose
+    /// usage report is stored in last_context_tokens. Growth of the trace
+    /// since that snapshot is the current estimate minus this value.
+    pub(crate) last_context_trace_estimate: Option<usize>,
+
+    /// Estimate of the trace snapshot of the brain request in flight.
+    pub(crate) pending_brain_snapshot_estimate: Option<usize>,
+
+    /// Length of the trace when the active compaction took its snapshot.
+    /// Messages appended after it (for example a late result of a canceled
+    /// tool) are kept when the compacted trace replaces the snapshot.
+    pub(crate) compaction_snapshot_len: Option<usize>,
+
+    /// Token floor that must be reached before retrying automatic threshold
+    /// summarization after a failure or non-shrinking output.
+    pub(crate) auto_compact_backoff_until_tokens: Option<usize>,
+
+    /// Whether the current step already attempted an overflow-triggered
+    /// compaction and retry.
+    pub(crate) overflow_retry_used: bool,
+
+    /// Monotonic ID of the latest compaction run; stale completions are ignored.
+    pub(crate) compaction_run_id: u64,
+
+    /// ID of the compaction run that is still live, if any. Cleared when the
+    /// run completes, and whenever it is canceled or superseded (stop, new
+    /// input, sent trace, regenerate), so a completion that was queued before
+    /// the cancellation is never applied to a later turn.
+    pub(crate) active_compaction_run_id: Option<u64>,
+
+    /// Original overflow error preserved while an overflow compaction runs so
+    /// it can be surfaced unchanged if compaction fails.
+    pub(crate) pending_overflow_error: Option<AgentError>,
+
+    /// Optional auth config snapshot used to resolve `compaction.summarize_role`.
+    pub(crate) summarize_roles_config: Option<crate::config::config::ShaiConfig>,
 }
 
 impl Drop for AgentCore {
@@ -471,6 +512,16 @@ impl AgentCore {
             verification_files: Default::default(),
             verification_task: None,
             agent_gone: CancellationToken::new(),
+            last_context_tokens: None,
+            last_context_trace_estimate: None,
+            pending_brain_snapshot_estimate: None,
+            compaction_snapshot_len: None,
+            auto_compact_backoff_until_tokens: None,
+            overflow_retry_used: false,
+            compaction_run_id: 0,
+            active_compaction_run_id: None,
+            pending_overflow_error: None,
+            summarize_roles_config: None,
         }
     }
 
@@ -870,6 +921,7 @@ impl AgentCore {
                 .handle_event(InternalAgentEvent::CancelTask)
                 .await
                 .and({
+                    self.invalidate_compaction_run();
                     self.set_state(InternalAgentState::Paused).await;
                     Ok(AgentResponse::Ack)
                 }),
@@ -897,6 +949,12 @@ impl AgentCore {
                             trace.len()
                         };
                         self.advisor_rewound(rewound_to);
+                        // A regenerated step gets a fresh overflow-recovery
+                        // allowance, and the rewound trace is measured again.
+                        self.overflow_retry_used = false;
+                        self.last_context_tokens = None;
+                        self.last_context_trace_estimate = None;
+                        self.invalidate_compaction_run();
                         self.set_state(InternalAgentState::Running).await;
                         Ok(AgentResponse::Ack)
                     })
@@ -946,8 +1004,15 @@ impl AgentCore {
                             name: None,
                         });
 
-                        // Reset tool call counter for the new turn
+                        // Reset tool call counter and compaction backoff for the new turn
                         self.tool_ctx.tool_budget.reset().await;
+                        self.auto_compact_backoff_until_tokens = None;
+                        self.overflow_retry_used = false;
+                        // The trace changed: measure it again instead of
+                        // trusting the previous request's size.
+                        self.last_context_tokens = None;
+                        self.last_context_trace_estimate = None;
+                        self.invalidate_compaction_run();
 
                         self.set_state(InternalAgentState::Running).await;
                         Ok(AgentResponse::Ack)
@@ -964,8 +1029,15 @@ impl AgentCore {
                         // Add all messages to trace at once
                         self.tool_ctx.trace.write().await.extend(messages);
 
-                        // Reset tool call counter for the new turn
+                        // Reset tool call counter and compaction backoff for the new turn
                         self.tool_ctx.tool_budget.reset().await;
+                        self.auto_compact_backoff_until_tokens = None;
+                        self.overflow_retry_used = false;
+                        // The trace changed: measure it again instead of
+                        // trusting the previous request's size.
+                        self.last_context_tokens = None;
+                        self.last_context_trace_estimate = None;
+                        self.invalidate_compaction_run();
 
                         self.set_state(InternalAgentState::Running).await;
                         Ok(AgentResponse::Ack)
@@ -977,8 +1049,18 @@ impl AgentCore {
                     .and({
                         // Add all messages to trace at once
                         self.tool_ctx.trace.write().await.extend(messages);
+                        self.invalidate_compaction_run();
+                        self.last_context_tokens = None;
+                        self.last_context_trace_estimate = None;
+                        self.auto_compact_backoff_until_tokens = None;
+                        self.overflow_retry_used = false;
 
-                        // Stay paused - don't start thinking
+                        // Stay paused - don't start thinking. If a compaction
+                        // was processing, its cancellation suppresses the
+                        // completion, so leave Processing explicitly.
+                        if matches!(self.state, InternalAgentState::Processing { .. }) {
+                            self.set_state(InternalAgentState::Paused).await;
+                        }
                         Ok(AgentResponse::Ack)
                     })
             }
@@ -1022,6 +1104,9 @@ impl AgentCore {
             AgentRequest::SwitchModel(switch) => Ok(AgentResponse::ModelSwitch(
                 self.switch_session_model(switch).await,
             )),
+            AgentRequest::Compact { focus } => Ok(AgentResponse::Compact(
+                self.request_manual_compaction(focus).await,
+            )),
         }
         .unwrap_or_else(|e| AgentResponse::Error {
             error: e.to_string(),
@@ -1034,6 +1119,14 @@ impl AgentCore {
 
     /// The provider and model this agent's brain sends its requests with.
     ///
+    /// Provide an auth config snapshot for resolving `compaction.summarize_role`.
+    pub fn set_summarize_roles_config(&mut self, config: crate::config::config::ShaiConfig) {
+        self.add_display_secrets(crate::config::model_switch::provider_secret_values(Some(
+            &config,
+        )));
+        self.summarize_roles_config = Some(config);
+    }
+
     /// Also keep these configured provider values out of the model this
     /// agent reports.
     pub fn add_display_secrets(&mut self, values: Vec<String>) {
@@ -1046,7 +1139,7 @@ impl AgentCore {
 
     /// The configured values known to this agent: those it was built with,
     /// and those learned from `/model` switches.
-    fn known_display_secrets(&self) -> Vec<String> {
+    pub(crate) fn known_display_secrets(&self) -> Vec<String> {
         let mut known = self.display_secrets.clone();
         for (_, value) in &self.redaction_secrets {
             if !known.contains(value) {
@@ -1142,6 +1235,7 @@ impl AgentCore {
             session.include_secrets(switch.secrets());
         }
 
+        self.auto_compact_backoff_until_tokens = None;
         let mut prewalk_cancelled = false;
         if let Some(prewalk) = self.prewalk.take() {
             prewalk_cancelled = prewalk.cancel();

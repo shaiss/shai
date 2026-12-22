@@ -45,12 +45,21 @@ pub(crate) struct Served {
 pub(crate) enum Reply {
     /// An assistant message.
     Message(ChatMessage),
+    /// An assistant message with explicit token usage.
+    WithUsage {
+        message: ChatMessage,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    },
     /// An error from the provider, of a kind the client does not retry.
     Fail(&'static str),
     /// No answer at all: the request stays pending until it is dropped.
     Hold,
     /// Like [`Reply::Hold`], and sets the flag when the request is dropped.
     HoldUntilDropped(Arc<std::sync::atomic::AtomicBool>),
+    /// Like the hold-until-dropped reply, and notifies the test once the
+    /// provider has received the request.
+    HoldUntilDroppedSignaled(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>),
     /// The message, once the test signals the [`tokio::sync::Notify`].
     After(Arc<tokio::sync::Notify>, Box<ChatMessage>),
 }
@@ -149,8 +158,22 @@ impl LlmProvider for ScriptedProvider {
         };
         // A request the script did not plan for ends the run with a plain
         // reply; tests catch it through `served_by`.
-        let message = match reply {
-            Some(Reply::Message(message)) => message,
+        let (message, usage) = match reply {
+            Some(Reply::Message(message)) => (message, None),
+            Some(Reply::WithUsage {
+                message,
+                prompt_tokens,
+                completion_tokens,
+            }) => (
+                message,
+                Some(openai_dive::v1::resources::shared::Usage {
+                    prompt_tokens: Some(prompt_tokens),
+                    completion_tokens: Some(completion_tokens),
+                    total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                    prompt_tokens_details: None,
+                    completion_tokens_details: None,
+                }),
+            ),
             Some(Reply::Fail(reason)) => {
                 return Err(Box::new(APIError::InvalidRequestError(reason.to_string())));
             }
@@ -159,11 +182,16 @@ impl LlmProvider for ScriptedProvider {
                 let _signal = DropSignal(dropped);
                 std::future::pending().await
             }
+            Some(Reply::HoldUntilDroppedSignaled(dropped, started)) => {
+                let _signal = DropSignal(dropped);
+                started.notify_one();
+                std::future::pending().await
+            }
             Some(Reply::After(go, message)) => {
                 go.notified().await;
-                *message
+                (*message, None)
             }
-            None => text("(script exhausted)"),
+            None => (text("(script exhausted)"), None),
         };
         Ok(ChatCompletionResponse {
             id: None,
@@ -178,7 +206,7 @@ impl LlmProvider for ScriptedProvider {
             service_tier: None,
             system_fingerprint: None,
             object: "chat.completion".to_string(),
-            usage: None,
+            usage,
         })
     }
 

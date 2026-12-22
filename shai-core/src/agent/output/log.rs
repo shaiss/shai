@@ -108,6 +108,33 @@ impl FileEventLogger {
             AgentEvent::SubagentsNotice { notice } => {
                 format!("SubagentsNotice: {}", notice)
             }
+            AgentEvent::ContextSummarized {
+                trigger,
+                messages_before,
+                messages_after,
+                tokens_before,
+                tokens_after_estimate,
+                summarizer,
+            } => {
+                use crate::config::model_switch::redact;
+                format!(
+                    "ContextSummarized ({}): {} -> {} messages (~{} -> ~{} tokens, via {})",
+                    trigger,
+                    messages_before,
+                    messages_after,
+                    tokens_before,
+                    tokens_after_estimate,
+                    redact(summarizer)
+                )
+            }
+            AgentEvent::ContextSummarizeFailed { trigger, reason } => {
+                use crate::runners::compacter::summarize::bound_reason;
+                format!(
+                    "ContextSummarizeFailed ({}): {}",
+                    trigger,
+                    bound_reason(reason, &[])
+                )
+            }
         };
 
         let log_line = format!(

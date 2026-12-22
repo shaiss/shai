@@ -12,12 +12,25 @@ impl AgentCore {
     /// Launch a brain task to decide next step
     pub async fn spawn_next_step(&mut self) {
         // Every result of the previous step is in the trace and no request is
-        // in flight: the one point where the session may change model.
+        // in flight: the one point where the session may change model or
+        // compact older conversation history.
         self.prewalk_if_due().await;
+        if self.maybe_start_auto_compaction().await {
+            return;
+        }
+        self.spawn_brain_step().await;
+    }
 
+    /// Launch the brain LLM step directly (after any prewalk or compaction).
+    pub(crate) async fn spawn_brain_step(&mut self) {
         let cancellation_token = CancellationToken::new();
         let cancel_token_clone = cancellation_token.clone();
         let trace = self.tool_ctx.trace.read().await.clone();
+        // Estimate of exactly the trace this request sends, so a later
+        // threshold check can add whatever was appended after this snapshot.
+        self.pending_brain_snapshot_estimate = Some(
+            crate::runners::compacter::summarize::estimate_trace_tokens(&trace),
+        );
         let tx_clone = self.tool_ctx.internal_tx.clone();
         let available_tools = self.tool_ctx.available_tools.clone();
         let method = self.method;
@@ -78,11 +91,42 @@ impl AgentCore {
         &mut self,
         result: Result<ThinkerDecision, AgentError>,
     ) -> Result<(), AgentError> {
+        if let Err(ref error) = result {
+            if self.try_start_overflow_compaction(error.clone()).await {
+                return Ok(());
+            }
+        }
         let ThinkerDecision {
             message,
             flow,
             token_usage,
         } = self.handle_brain_error(result).await?;
+        self.overflow_retry_used = false;
+        self.last_context_tokens =
+            token_usage.map(|(input, output, _)| (input as usize).saturating_add(output as usize));
+        // Pair the report with the estimate of the snapshot this request
+        // sent, not the live trace, which may have grown meanwhile (for
+        // example by a late result of a canceled tool).
+        // The report already includes the completion tokens of the returned
+        // assistant message, so the baseline includes that message's
+        // estimate. It is added to the snapshot estimate rather than taken
+        // from the live trace, so a late result of a canceled tool appended
+        // while the request was in flight is still counted as growth.
+        self.last_context_trace_estimate = if self.last_context_tokens.is_some() {
+            self.pending_brain_snapshot_estimate.map(|snapshot| {
+                // Only an assistant message is appended to the trace; any
+                // other role is rejected and never stored.
+                let returned = if matches!(message, ChatMessage::Assistant { .. }) {
+                    crate::runners::compacter::summarize::estimate_message_chars(&message)
+                        .div_ceil(crate::runners::compacter::summarize::CHARS_PER_TOKEN_ESTIMATE)
+                } else {
+                    0
+                };
+                snapshot.saturating_add(returned)
+            })
+        } else {
+            None
+        };
         let ChatMessage::Assistant {
             content,
             reasoning_content,
@@ -165,7 +209,7 @@ impl AgentCore {
     }
 
     // Helper method that emits error events before returning the error
-    async fn handle_brain_error<T>(
+    pub(crate) async fn handle_brain_error<T>(
         &mut self,
         result: Result<T, AgentError>,
     ) -> Result<T, AgentError> {
