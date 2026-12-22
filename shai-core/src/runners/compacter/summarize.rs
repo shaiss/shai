@@ -366,32 +366,45 @@ fn escaped_bound(len: usize) -> usize {
     len.saturating_mul(ESCAPE_EXPANSION_BOUND)
 }
 
-/// Characters available for the transcript chunk in one summarizer request
-/// once the (escaped) prior summary is reserved as well.
-pub fn available_input_chars(max_context_tokens: usize, prior_summary: Option<&str>) -> usize {
+/// Escaped characters reserved for the summary carried into a request: the
+/// prior summary, or the rolling summary produced by earlier chunks.
+///
+/// At least the escaped length of the actual prior summary, and always at
+/// least half of the request room (capped at the escaped stored-summary
+/// bound), so that later chunks always have substantial room for the rolling
+/// summary even when there was no prior summary.
+fn summary_reserve_chars(max_context_tokens: usize, prior_summary: Option<&str>) -> usize {
+    let room = request_room_chars(max_context_tokens);
+    let guaranteed = (room / 2).min(escaped_bound(MAX_SUMMARY_OUTPUT_CHARS));
     let prior = prior_summary.map_or(0, |p| escaped_bound(p.len()));
-    request_room_chars(max_context_tokens).saturating_sub(prior) / ESCAPE_EXPANSION_BOUND
+    guaranteed.max(prior)
 }
 
-/// Fit a prior summary into the request room of a configured window.
+/// Characters available for the transcript chunk in one summarizer request
+/// once the rolling summary reserve is set aside.
+pub fn available_input_chars(max_context_tokens: usize, prior_summary: Option<&str>) -> usize {
+    request_room_chars(max_context_tokens)
+        .saturating_sub(summary_reserve_chars(max_context_tokens, prior_summary))
+        / ESCAPE_EXPANSION_BOUND
+}
+
+/// Fit a prior summary into the rolling summary reserve of a configured
+/// window.
 ///
-/// Returns the prior summary unchanged when the chunk plus the prior summary
-/// leaves room for a useful chunk, otherwise a prefix of it (cut on a
-/// character boundary) short enough to leave that room. Returns None when
-/// even an empty prior summary leaves no room for a useful chunk.
+/// Returns the prior summary unchanged when it fits the reserve, otherwise a
+/// prefix of it (cut on a character boundary) that fits. Returns None when
+/// the window leaves no room for a useful chunk beside the reserve.
 fn fit_prior_summary(
     max_context_tokens: usize,
     prior_summary: Option<String>,
 ) -> Option<Option<String>> {
-    let room = request_room_chars(max_context_tokens);
-    let needed = MIN_USEFUL_CHUNK_CHARS * ESCAPE_EXPANSION_BOUND;
-    if room < needed {
+    if available_input_chars(max_context_tokens, None) < MIN_USEFUL_CHUNK_CHARS {
         return None;
     }
-    let prior_room = room - needed;
+    let reserve = summary_reserve_chars(max_context_tokens, None);
     Some(match prior_summary {
-        Some(prev) if escaped_bound(prev.len()) > prior_room => {
-            let cut = truncate_utf8(&prev, prior_room / ESCAPE_EXPANSION_BOUND)
+        Some(prev) if escaped_bound(prev.len()) > reserve => {
+            let cut = truncate_utf8(&prev, reserve / ESCAPE_EXPANSION_BOUND)
                 .trim_end()
                 .to_string();
             if cut.is_empty() {
@@ -409,9 +422,12 @@ fn fit_prior_summary(
 /// With a configured window, the budget is about half the window, kept within
 /// MIN_CHUNK_CHARS..=MAX_CHUNK_CHARS only while the window has room, and never
 /// above the input room left after reserving the requested output, the fixed
-/// prompt overhead, and the actual prior summary (allowing for delimiter
-/// escaping). Returns None when a configured window leaves no room for a
-/// useful chunk, so compaction fails instead of sending fragments.
+/// prompt overhead, and the rolling summary reserve (at least half of the
+/// request room, or the actual prior summary when larger, allowing for
+/// delimiter escaping). The reserve guarantees that every later chunk can
+/// carry a substantial rolling summary. Returns None when a configured
+/// window leaves no room for a useful chunk, so compaction fails instead of
+/// sending fragments.
 pub fn chunk_char_budget(
     max_context_tokens: Option<usize>,
     prior_summary: Option<&str>,
@@ -962,6 +978,7 @@ pub async fn summarize_trace(
     let timeout_secs = params.config.summarize_timeout_secs.max(1);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let total_chunks = chunks.len();
+    let summary_reserve_prior = redacted_prior.clone();
     let mut running_summary = redacted_prior;
 
     for (chunk_idx, chunk) in chunks.iter().enumerate() {
@@ -973,14 +990,19 @@ pub async fn summarize_trace(
             return Err(SummarizeFailure::TimedOut(timeout_secs));
         }
 
-        // Later chunks carry the summary produced so far, which can be
-        // longer than the prior summary the budget was computed from. Bound
-        // it to the room left for a chunk of this size.
+        // Later chunks carry the summary produced so far. The chunk budget
+        // reserved room for it, so it is kept whole up to the room left by
+        // this chunk. A summary produced under a larger output allowance is
+        // also bounded by the rolling summary reserve.
         let sent_summary = match params.config.max_context_tokens {
             Some(max_ctx) if max_ctx > 0 => {
                 let room = request_room_chars(max_ctx).saturating_sub(escaped_bound(chunk.len()));
+                let keep = room.min(
+                    summary_reserve_chars(max_ctx, summary_reserve_prior.as_deref())
+                        .max(escaped_bound(MAX_SUMMARY_OUTPUT_CHARS)),
+                );
                 running_summary.as_deref().map(|prev| {
-                    truncate_utf8(prev, room / ESCAPE_EXPANSION_BOUND)
+                    truncate_utf8(prev, keep / ESCAPE_EXPANSION_BOUND)
                         .trim_end()
                         .to_string()
                 })
@@ -1315,13 +1337,13 @@ mod tests {
         .await
         .expect("summarization should succeed");
 
-        // 1. Zero tools offered to summarizer.
+        // 1. Zero tools offered to summarizer. The middle spans two chunks
+        // because the chunk budget also reserves room for the rolling summary.
         let served = script.served();
-        assert_eq!(served.len(), 1);
-        assert!(
-            served[0].tools.is_empty(),
-            "summarizer must receive zero tools"
-        );
+        assert_eq!(served.len(), 2);
+        for req in &served {
+            assert!(req.tools.is_empty(), "summarizer must receive zero tools");
+        }
 
         // 2. Focus is NEVER in System prompt; only in User message, redacted & bounded.
         let sys_text = match &served[0].messages[0] {
@@ -1764,5 +1786,88 @@ mod tests {
             available_input_chars(32_000, Some(&tags))
                 <= available_input_chars(32_000, Some(&"x".repeat(tags.len())))
         );
+    }
+    fn user_text_of(req: &crate::agent::scripted_llm::Served) -> String {
+        req.messages
+            .iter()
+            .filter_map(|m| match m {
+                ChatMessage::User {
+                    content: ChatMessageContent::Text(t),
+                    ..
+                } => Some(t.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Multi-chunk compaction carries the rolling summary from chunk 1 into
+    /// every later chunk instead of truncating it away.
+    #[tokio::test]
+    async fn multi_chunk_compaction_carries_rolling_summary_forward() {
+        for window in [4_096usize, 32_000] {
+            let rolling = format!("ROLLING-{} ", window).repeat(40);
+            let replies: Vec<Reply> = (0..MAX_CHUNKS_PER_COMPACTION)
+                .map(|_| Reply::Message(assistant_text(rolling.trim())))
+                .collect();
+            let script = Script::with_replies(replies);
+            let llm = script.client("mock");
+            let trace = vec![
+                user_msg(&"older request with many details ".repeat(3_000)),
+                assistant_text(&"older analysis with many details ".repeat(3_000)),
+                user_msg(&"middle request with many details ".repeat(3_000)),
+                assistant_text(&"middle analysis with many details ".repeat(3_000)),
+                user_msg("recent question"),
+                assistant_text("recent answer"),
+            ];
+            let cfg = CompactionConfig {
+                max_context_tokens: Some(window),
+                keep_recent_tokens: 20,
+                ..CompactionConfig::default()
+            };
+            summarize_trace(SummarizeParams {
+                llm,
+                model: "mock-model".to_string(),
+                summarizer_label: "mock/mock-model".to_string(),
+                trace: &trace,
+                tool_metadata: &HashMap::new(),
+                config: &cfg,
+                tokens_before: 100_000,
+                focus: None,
+                redaction_secrets: &[],
+                display_secrets: &[],
+                cancel_token: CancellationToken::new(),
+            })
+            .await
+            .unwrap_or_else(|e| panic!("window {window}: {e:?}"));
+
+            let served = script.served();
+            assert!(
+                served.len() >= 2,
+                "window {window}: expected multiple chunks, got {}",
+                served.len()
+            );
+            let marker = format!("ROLLING-{} ", window);
+            for (i, req) in served.iter().enumerate().skip(1) {
+                let text = user_text_of(req);
+                let carried = text.matches(&marker).count();
+                assert!(
+                    text.contains("<previous_summary>") && carried >= 30,
+                    "window {window}: chunk {} carried only {carried} rolling summary parts",
+                    i + 1
+                );
+                let total = served_request_chars(req);
+                assert!(
+                    total
+                        <= window * CHARS_PER_TOKEN_ESTIMATE
+                            + summary_max_tokens(Some(window)) as usize * CHARS_PER_TOKEN_ESTIMATE,
+                    "window {window}: request {i} too large ({total})"
+                );
+            }
+        }
+    }
+
+    fn served_request_chars(req: &crate::agent::scripted_llm::Served) -> usize {
+        req.messages.iter().map(estimate_message_chars).sum()
     }
 }

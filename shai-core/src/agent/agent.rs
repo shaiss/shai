@@ -410,6 +410,11 @@ pub struct AgentCore {
     /// Estimate of the trace snapshot of the brain request in flight.
     pub(crate) pending_brain_snapshot_estimate: Option<usize>,
 
+    /// Length of the trace when the active compaction took its snapshot.
+    /// Messages appended after it (for example a late result of a canceled
+    /// tool) are kept when the compacted trace replaces the snapshot.
+    pub(crate) compaction_snapshot_len: Option<usize>,
+
     /// Token floor that must be reached before retrying automatic threshold
     /// summarization after a failure or non-shrinking output.
     pub(crate) auto_compact_backoff_until_tokens: Option<usize>,
@@ -510,6 +515,7 @@ impl AgentCore {
             last_context_tokens: None,
             last_context_trace_estimate: None,
             pending_brain_snapshot_estimate: None,
+            compaction_snapshot_len: None,
             auto_compact_backoff_until_tokens: None,
             overflow_retry_used: false,
             compaction_run_id: 0,

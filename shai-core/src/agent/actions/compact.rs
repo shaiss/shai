@@ -106,6 +106,7 @@ impl AgentCore {
         focus: Option<String>,
     ) -> Result<(), SummarizeFailure> {
         let trace = self.tool_ctx.trace.read().await.clone();
+        self.compaction_snapshot_len = Some(trace.len());
         if split_trace_safely(
             &trace,
             self.tool_ctx.compaction_config.keep_recent_tokens,
@@ -350,13 +351,24 @@ impl AgentCore {
 
         match outcome {
             Ok(success) => {
-                // Atomic swap under a single write lock.
-                {
+                // Atomic swap under a single write lock. Messages appended
+                // after the snapshot (for example a late result of a
+                // canceled tool) are kept after the compacted trace.
+                let snapshot_len = self.compaction_snapshot_len.take();
+                let tokens_after_estimate = {
                     let mut trace_guard = self.tool_ctx.trace.write().await;
-                    *trace_guard = success.new_trace;
-                }
-                self.last_context_tokens = Some(success.tokens_after_estimate);
-                self.last_context_trace_estimate = Some(success.tokens_after_estimate);
+                    let late: Vec<ChatMessage> = match snapshot_len {
+                        Some(len) if trace_guard.len() > len => trace_guard[len..].to_vec(),
+                        _ => Vec::new(),
+                    };
+                    let mut new_trace = success.new_trace;
+                    new_trace.extend(late);
+                    let estimate = estimate_trace_tokens(&new_trace);
+                    *trace_guard = new_trace;
+                    estimate
+                };
+                self.last_context_tokens = Some(tokens_after_estimate);
+                self.last_context_trace_estimate = Some(tokens_after_estimate);
                 self.auto_compact_backoff_until_tokens = None;
                 self.pending_overflow_error = None;
 
@@ -556,23 +568,24 @@ mod tests {
                 assert_eq!(*trigger, CompactionTrigger::Auto);
                 assert!(*messages_after < *messages_before);
                 // The report (3300) plus the estimated growth of the trace since the
-                // snapshot that report's request sent (the assistant message and the
-                // tool result appended after it).
-                assert_eq!(*tokens_before, 3_322);
+                // snapshot that report's request sent, after the returned assistant
+                // message (the tool result appended after it). The assistant
+                // message itself is already in the report.
+                assert_eq!(*tokens_before, 3_313);
             }
             _ => unreachable!(),
         }
 
         let served = script.served();
-        // 3 brain steps, 4 summarizer calls (the small window's chunk budget
-        // splits this middle into four chunks), 1 brain step after compaction.
-        assert_eq!(served.len(), 8);
-        // Requests 3 to 6 are the summarizer calls: zero tools!
-        for req in &served[3..7] {
+        // 3 brain steps, 7 summarizer calls (the small window's chunk budget
+        // splits this middle into seven chunks), 1 brain step after compaction.
+        assert_eq!(served.len(), 11);
+        // Requests 3 to 9 are the summarizer calls: zero tools!
+        for req in &served[3..10] {
             assert!(req.tools.is_empty());
         }
         // The brain step after compaction sees the User summary right after system prompt.
-        assert!(is_summary_message(&served[7].messages[1]).is_some());
+        assert!(is_summary_message(&served[10].messages[1]).is_some());
     }
 
     #[tokio::test]
@@ -1091,23 +1104,24 @@ mod tests {
 
     #[tokio::test]
     async fn non_shrinking_backoff_prevents_auto_compaction_loop() {
-        // Step 1 reports 850 tokens (>= 800) -> auto-compaction is attempted.
-        // The 1000-token window leaves no room for a summarizer request, so
-        // the attempt fails before any request is sent and sets backoff.
-        // Step 2 (after failure) runs brain step, returns tool call with 850 tokens -> backoff prevents re-triggering!
-        // The turn finishes. No summarizer call is served.
+        // Window 16_000, threshold 80% = 12_800.
+        // Step 1 reports 13_000 tokens (>= 12_800) -> auto-compaction runs and
+        // the summarizer returns a huge non-shrinking summary -> fails with
+        // NotSmaller and sets backoff.
+        // Step 2 (after failure) runs brain step, returns tool call with 13_000 tokens -> backoff prevents re-triggering!
+        // Step 3 runs brain step directly and finishes.
         let script = Script::with_replies(vec![
             Reply::WithUsage {
                 message: call("todo_read", serde_json::json!({})),
-                prompt_tokens: 750,
+                prompt_tokens: 12_900,
                 completion_tokens: 100,
             },
             // Summarizer returns huge non-shrinking text:
             Reply::Message(text(&"way too long summary ".repeat(100))),
-            // Brain step after failed compaction, still 850 tokens:
+            // Brain step after failed compaction, still 13_000 tokens:
             Reply::WithUsage {
                 message: call("todo_read", serde_json::json!({})),
-                prompt_tokens: 750,
+                prompt_tokens: 12_900,
                 completion_tokens: 100,
             },
             // Next brain step (NO second summarizer call because of backoff!):
@@ -1116,7 +1130,7 @@ mod tests {
         let initial_trace = vec![user_msg("short old"), text("short reply")];
         let cfg = CompactionConfig {
             auto_summarize: true,
-            max_context_tokens: Some(1_000),
+            max_context_tokens: Some(16_000),
             summarize_threshold_percent: 80,
             keep_recent_tokens: 10,
             ..CompactionConfig::default()
@@ -1144,10 +1158,18 @@ mod tests {
         assert!(seen.iter().any(|e| matches!(
             e,
             AgentEvent::ContextSummarizeFailed { reason, .. }
-                if reason.contains("context window too small")
+                if reason.contains("not smaller")
         )));
-        assert_eq!(script.served().len(), 2, "two brain steps, no summarizer");
-        assert!(script.served().iter().all(|r| !r.tools.is_empty()));
+        let served = script.served();
+        assert_eq!(
+            served.len(),
+            4,
+            "brain step, summarizer, brain step, brain step"
+        );
+        assert!(
+            served[1].tools.is_empty(),
+            "the summarizer must actually be called"
+        );
     }
 
     #[tokio::test]
@@ -1438,8 +1460,8 @@ mod tests {
         assert_eq!(start.served().len(), 0, "original client must not be used");
         assert_eq!(
             next.served().len(),
-            6,
-            "brain step, four summarizer chunks, brain step"
+            9,
+            "brain step, seven summarizer chunks, brain step"
         );
         assert!(
             next.served()[1].tools.is_empty(),
@@ -1893,11 +1915,30 @@ mod tests {
 
         *agent.tool_ctx.trace.write().await = snapshot.clone();
         agent.last_context_tokens = Some(reported);
-        agent.last_context_trace_estimate = Some(snapshot_estimate);
-        assert_eq!(agent.effective_context_tokens(&snapshot), reported);
+        // The report includes the returned assistant message, so the baseline
+        // is the snapshot plus that message's estimate.
+        let assistant = call("todo_read", serde_json::json!({}));
+        let assistant_estimate =
+            crate::runners::compacter::summarize::estimate_message_chars(&assistant)
+                .div_ceil(crate::runners::compacter::summarize::CHARS_PER_TOKEN_ESTIMATE);
+        let baseline = snapshot_estimate + assistant_estimate;
+        agent.last_context_trace_estimate = Some(baseline);
+        let mut with_assistant = snapshot.clone();
+        with_assistant.push(assistant);
+        assert_eq!(
+            agent.effective_context_tokens(&with_assistant),
+            reported,
+            "the returned assistant message must not be counted again"
+        );
 
         // A tool result of about 600 estimated tokens is appended.
         let tool_output = "tool output line ".repeat(110);
+        agent
+            .tool_ctx
+            .trace
+            .write()
+            .await
+            .extend(with_assistant.clone());
         agent.tool_ctx.trace.write().await.push(ChatMessage::Tool {
             tool_call_id: "call_1".to_string(),
             content: ChatMessageContent::Text(tool_output.clone()),
@@ -1909,7 +1950,7 @@ mod tests {
             "estimate {grown_estimate} stays below the report {reported}"
         );
         let effective = agent.effective_context_tokens(&grown);
-        assert_eq!(effective, reported + (grown_estimate - snapshot_estimate));
+        assert_eq!(effective, reported + (grown_estimate - baseline));
         assert!(
             effective >= 8_000,
             "reported {reported} + delta must cross 8000, got {effective}"
@@ -1934,5 +1975,73 @@ mod tests {
             "late tool result must still count as growth"
         );
         assert!(after_late_estimate > late_snapshot_estimate);
+    }
+    /// A tool result appended to the trace after compaction took its snapshot
+    /// (for example a late result of a canceled tool) is kept after the
+    /// compacted trace instead of being dropped by the replacement.
+    #[tokio::test]
+    async fn late_tool_result_appended_during_compaction_is_preserved() {
+        use crate::runners::compacter::summarize::{estimate_trace_tokens, SummarizeSuccess};
+
+        let script = Script::with_replies(vec![]);
+        let cfg = CompactionConfig::default();
+        let mut agent = build_agent(&script, cfg);
+        let snapshot = vec![
+            user_msg(&"work ".repeat(100)),
+            text(&"reply ".repeat(100)),
+            user_msg("tail"),
+        ];
+        *agent.tool_ctx.trace.write().await = snapshot.clone();
+        agent.compaction_snapshot_len = Some(snapshot.len());
+        agent.compaction_run_id = 7;
+        agent.active_compaction_run_id = Some(7);
+        agent
+            .set_state(InternalAgentState::Processing {
+                task_name: COMPACTION_TASK.to_string(),
+                tools_exec_at: Utc::now(),
+                cancellation_token: CancellationToken::new(),
+            })
+            .await;
+
+        // The late result lands while the summarizer is running.
+        agent.tool_ctx.trace.write().await.push(ChatMessage::Tool {
+            tool_call_id: "call_late".to_string(),
+            content: ChatMessageContent::Text("late tool result".to_string()),
+        });
+
+        let compacted = vec![user_msg("compacted summary"), user_msg("tail")];
+        agent
+            .finish_compaction(
+                7,
+                CompactionTrigger::Manual,
+                100,
+                Ok(SummarizeSuccess {
+                    new_trace: compacted.clone(),
+                    messages_before: 3,
+                    messages_after: 2,
+                    tokens_before: 100,
+                    tokens_after_estimate: 10,
+                    summarizer: "session/session-model".to_string(),
+                    chunks_used: 1,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let trace = agent.tool_ctx.trace.read().await.clone();
+        assert_eq!(
+            trace.len(),
+            compacted.len() + 1,
+            "late result kept: {:?}",
+            trace
+        );
+        assert!(matches!(
+            trace.last(),
+            Some(ChatMessage::Tool { tool_call_id, .. }) if tool_call_id == "call_late"
+        ));
+        let estimate = estimate_trace_tokens(&trace);
+        assert_eq!(agent.last_context_tokens, Some(estimate));
+        assert_eq!(agent.last_context_trace_estimate, Some(estimate));
+        assert!(estimate > 10, "estimate includes the late result");
     }
 }

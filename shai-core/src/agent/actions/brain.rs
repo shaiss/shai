@@ -107,8 +107,18 @@ impl AgentCore {
         // Pair the report with the estimate of the snapshot this request
         // sent, not the live trace, which may have grown meanwhile (for
         // example by a late result of a canceled tool).
+        // The report already includes the completion tokens of the returned
+        // assistant message, so the baseline includes that message's
+        // estimate. It is added to the snapshot estimate rather than taken
+        // from the live trace, so a late result of a canceled tool appended
+        // while the request was in flight is still counted as growth.
         self.last_context_trace_estimate = if self.last_context_tokens.is_some() {
-            self.pending_brain_snapshot_estimate
+            self.pending_brain_snapshot_estimate.map(|snapshot| {
+                let returned =
+                    crate::runners::compacter::summarize::estimate_message_chars(&message)
+                        .div_ceil(crate::runners::compacter::summarize::CHARS_PER_TOKEN_ESTIMATE);
+                snapshot.saturating_add(returned)
+            })
         } else {
             None
         };
