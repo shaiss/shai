@@ -391,6 +391,11 @@ fn role_error(error: RoleError, quoted: &str, known: &[String]) -> ModelSwitchEr
             message = message.replace(&format!("{cut:?}"), &format!("{safe:?}"));
         }
     }
+    // Bind errors quote the full label, however long.
+    let safe = redact_with(quoted, known);
+    if safe != quoted {
+        message = message.replace(&format!("{quoted:?}"), &format!("{safe:?}"));
+    }
     ModelSwitchError::Role(redact_with(&message, known))
 }
 
@@ -654,11 +659,24 @@ pub fn redact_with(text: &str, known: &[String]) -> String {
             hide(found.start(), found.end(), &mut hidden);
         }
     }
+    // Each configured value, and its Debug-escaped form, which is how a
+    // value holding a quote or a backslash appears inside a Debug-quoted
+    // error. The whole-name rule follows the length of the value itself.
+    let mut forms: Vec<(String, bool)> = Vec::new();
     for value in &known {
         let whole_name_only = value.len() < MIN_SUBSTRING_LEN;
-        for (start, _) in text.match_indices(value) {
-            let end = start + value.len();
-            if whole_name_only && !is_whole_name(text, start, end) {
+        forms.push((value.to_string(), whole_name_only));
+        let escaped = value.escape_debug().to_string();
+        if escaped != *value {
+            forms.push((escaped, whole_name_only));
+        }
+    }
+    forms.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    forms.dedup();
+    for (form, whole_name_only) in &forms {
+        for (start, _) in text.match_indices(form.as_str()) {
+            let end = start + form.len();
+            if *whole_name_only && !is_whole_name(text, start, end) {
                 continue;
             }
             hide(start, end, &mut hidden);
@@ -1235,7 +1253,7 @@ mod tests {
         );
         let cur = current("openai", "gpt-4o");
         // "openai/" is 7 bytes, so 80 - 7 - padding bytes of the secret are
-        // left before the 80-character cut. Padding 66..=71 leaves 7..=2
+        // left before the 80-character cut. Padding 66..=72 leaves 7..=2
         // bytes; the reference error cuts at 80 and ends with an ellipsis.
         for padding in 66..=72 {
             let spec = format!(
@@ -1290,5 +1308,76 @@ mod tests {
         ] {
             assert_eq!(redact_with(prose, &known), prose);
         }
+    }
+
+    /// Pieces of a secret that holds a quote and a backslash, raw or escaped.
+    fn assert_no_quoted_secret(shown: &str, secret: &str) {
+        for piece in ["plain\"conf", "conf\\igured", "configured-secret"] {
+            assert!(!shown.contains(piece), "{piece:?} leaked in {shown}");
+        }
+        assert!(!shown.contains(secret), "secret leaked in {shown}");
+        let escaped = secret.escape_debug().to_string();
+        assert!(
+            !shown.contains(&escaped),
+            "escaped secret leaked in {shown}"
+        );
+    }
+
+    #[test]
+    fn failed_bind_with_long_label_holding_quote_and_backslash_leaks_nothing() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _env = crate::config::test_env::UserEnvGuard::enter(&[]);
+        let secret = r#"plain"configured\secret-value-0123456789"#;
+        // anthropic without a key fails to bind.
+        let cfg = config(
+            vec![
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", secret)]),
+                provider("anthropic", "claude", &[]),
+            ],
+            &[],
+        );
+        let cur = current("openai", "gpt-4o");
+        for pad in [0usize, 10, 60, 90] {
+            let model = format!("{}{}", "m".repeat(pad), secret);
+            let spec = format!("anthropic/{model}");
+            let err = resolve_model_switch(Some(&cfg), &spec, Some(&cur))
+                .err()
+                .unwrap_or_else(|| panic!("bind should fail for pad {pad}"));
+            let shown = format!("{err} {err:?}");
+            assert_no_quoted_secret(&shown, secret);
+        }
+    }
+
+    #[test]
+    fn debug_quoted_secret_with_quote_and_backslash_is_redacted() {
+        let secret = r#"plain"configured\secret-value-0123456789"#;
+        let cfg = config(
+            vec![
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", SECRET)]),
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", secret)]),
+            ],
+            &[],
+        );
+        let known = provider_secret_values(Some(&cfg));
+        // Debug-quoted text, as errors quote a reference.
+        let quoted = format!("{:?}", format!("openai/{secret}"));
+        let shown = redact_with(&quoted, &known);
+        assert_no_quoted_secret(&shown, secret);
+        assert!(shown.contains("<redacted>"), "{shown}");
+        // Raw text still redacted.
+        let shown = redact_with(&format!("openai/{secret}"), &known);
+        assert_no_quoted_secret(&shown, secret);
+        // A short configured value with a quote: redacted when it stands as a
+        // whole name, left alone inside a word.
+        let short = vec![r#"a"b"#.to_string()];
+        assert_eq!(redact_with(r#""a\"b""#, &short), r#""<redacted>""#);
+
+        // Ambiguous reference error quotes the reference with Debug.
+        let cur = current("openai", "gpt-4o");
+        let spec = format!("openai/{secret}");
+        let err = resolve_model_switch(Some(&cfg), &spec, Some(&cur))
+            .expect_err("ambiguous reference should fail");
+        let shown = format!("{err} {err:?}");
+        assert_no_quoted_secret(&shown, secret);
     }
 }
