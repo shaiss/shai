@@ -6,6 +6,7 @@ use tokio::time::{timeout, Duration};
 
 use super::{PermissionResponse, PublicAgentState, UserResponse};
 use crate::config::model_switch::{ModelSwitch, ModelSwitchOutcome, SessionModel};
+use crate::tools::task::ThinkingLevel;
 
 /// Commands that can be sent to a running agent
 #[derive(Debug, Clone)]
@@ -30,6 +31,10 @@ pub enum AgentRequest {
     SwitchToolCallMethod { method: Option<ToolCallMethod> },
     /// Set the LLM sampling temperature
     SetTemperature { temperature: f32 },
+    /// Set the session reasoning effort (`None` is `auto`)
+    SetReasoningEffort(Option<ThinkingLevel>),
+    /// Read the session reasoning effort
+    GetReasoningEffort,
     /// Send user input (cancels current task, adds to trace, resumes agent)
     UserQueryResponse {
         request_id: String,
@@ -73,6 +78,9 @@ pub enum AgentResponse {
     },
     Temperature {
         temperature: f32,
+    },
+    ReasoningEffort {
+        effort: Option<ThinkingLevel>,
     },
     State {
         state: PublicAgentState,
@@ -218,6 +226,29 @@ impl AgentController {
             AgentResponse::Temperature { temperature } => Ok(temperature),
             _ => Err(AgentError::InvalidResponse(
                 "Expected Temperature response".to_string(),
+            )),
+        }
+    }
+
+    /// Set the session reasoning effort. `None` restores `auto`.
+    pub async fn set_reasoning_effort(
+        &self,
+        effort: Option<ThinkingLevel>,
+    ) -> Result<Option<ThinkingLevel>, AgentError> {
+        match self.send(AgentRequest::SetReasoningEffort(effort)).await? {
+            AgentResponse::ReasoningEffort { effort } => Ok(effort),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected ReasoningEffort response".to_string(),
+            )),
+        }
+    }
+
+    /// Current session reasoning effort (`None` is `auto`).
+    pub async fn reasoning_effort(&self) -> Result<Option<ThinkingLevel>, AgentError> {
+        match self.send(AgentRequest::GetReasoningEffort).await? {
+            AgentResponse::ReasoningEffort { effort } => Ok(effort),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected ReasoningEffort response".to_string(),
             )),
         }
     }
