@@ -202,6 +202,29 @@ impl AgentController {
         }
     }
 
+    /// Set the session reasoning effort. `None` restores `auto`.
+    pub async fn set_reasoning_effort(
+        &self,
+        effort: Option<ThinkingLevel>,
+    ) -> Result<Option<ThinkingLevel>, AgentError> {
+        match self.send(AgentRequest::SetReasoningEffort(effort)).await? {
+            AgentResponse::ReasoningEffort { effort } => Ok(effort),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected ReasoningEffort response".to_string(),
+            )),
+        }
+    }
+
+    /// Current session reasoning effort (`None` is `auto`).
+    pub async fn reasoning_effort(&self) -> Result<Option<ThinkingLevel>, AgentError> {
+        match self.send(AgentRequest::GetReasoningEffort).await? {
+            AgentResponse::ReasoningEffort { effort } => Ok(effort),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected ReasoningEffort response".to_string(),
+            )),
+        }
+    }
+
     pub async fn send_user_input(&self, input: String) -> Result<(), AgentError> {
         self.send(AgentRequest::SendUserInput { input })
             .await
