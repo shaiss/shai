@@ -114,9 +114,14 @@ impl AgentCore {
         // while the request was in flight is still counted as growth.
         self.last_context_trace_estimate = if self.last_context_tokens.is_some() {
             self.pending_brain_snapshot_estimate.map(|snapshot| {
-                let returned =
+                // Only an assistant message is appended to the trace; any
+                // other role is rejected and never stored.
+                let returned = if matches!(message, ChatMessage::Assistant { .. }) {
                     crate::runners::compacter::summarize::estimate_message_chars(&message)
-                        .div_ceil(crate::runners::compacter::summarize::CHARS_PER_TOKEN_ESTIMATE);
+                        .div_ceil(crate::runners::compacter::summarize::CHARS_PER_TOKEN_ESTIMATE)
+                } else {
+                    0
+                };
                 snapshot.saturating_add(returned)
             })
         } else {

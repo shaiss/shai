@@ -22,6 +22,43 @@ use crate::runners::compacter::summarize::{
 };
 use openai_dive::v1::resources::chat::ChatMessage;
 
+/// Place a message appended after a compaction snapshot into the compacted
+/// trace.
+///
+/// A late tool result is kept only when the compacted trace still contains
+/// the assistant message that made its call and does not already contain a
+/// result for it. It is inserted right after that assistant message's
+/// contiguous block of tool results, so the call and its results stay
+/// together. Otherwise it is dropped, so the trace never holds an orphaned
+/// or duplicate tool result. Other late messages are appended at the end.
+fn place_late_entry(trace: &mut Vec<ChatMessage>, entry: ChatMessage) {
+    let ChatMessage::Tool { tool_call_id, .. } = &entry else {
+        trace.push(entry);
+        return;
+    };
+    let declares_call = |m: &ChatMessage| {
+        matches!(
+            m,
+            ChatMessage::Assistant { tool_calls: Some(calls), .. }
+                if calls.iter().any(|c| &c.id == tool_call_id)
+        )
+    };
+    let Some(call_idx) = trace.iter().position(declares_call) else {
+        return;
+    };
+    let already_answered = trace
+        .iter()
+        .any(|m| matches!(m, ChatMessage::Tool { tool_call_id: id, .. } if id == tool_call_id));
+    if already_answered {
+        return;
+    }
+    let mut insert_at = call_idx + 1;
+    while matches!(trace.get(insert_at), Some(ChatMessage::Tool { .. })) {
+        insert_at += 1;
+    }
+    trace.insert(insert_at, entry);
+}
+
 /// Processing phase name while LLM context compaction is running.
 pub(crate) const COMPACTION_TASK: &str = "context_compaction";
 
@@ -353,22 +390,26 @@ impl AgentCore {
             Ok(success) => {
                 // Atomic swap under a single write lock. Messages appended
                 // after the snapshot (for example a late result of a
-                // canceled tool) are kept after the compacted trace.
+                // canceled tool) are kept in the compacted trace without
+                // breaking tool call and result pairing.
                 let snapshot_len = self.compaction_snapshot_len.take();
-                let tokens_after_estimate = {
+                let (applied_messages_after, applied_tokens_after) = {
                     let mut trace_guard = self.tool_ctx.trace.write().await;
                     let late: Vec<ChatMessage> = match snapshot_len {
                         Some(len) if trace_guard.len() > len => trace_guard[len..].to_vec(),
                         _ => Vec::new(),
                     };
                     let mut new_trace = success.new_trace;
-                    new_trace.extend(late);
+                    for entry in late {
+                        place_late_entry(&mut new_trace, entry);
+                    }
                     let estimate = estimate_trace_tokens(&new_trace);
+                    let count = new_trace.len();
                     *trace_guard = new_trace;
-                    estimate
+                    (count, estimate)
                 };
-                self.last_context_tokens = Some(tokens_after_estimate);
-                self.last_context_trace_estimate = Some(tokens_after_estimate);
+                self.last_context_tokens = Some(applied_tokens_after);
+                self.last_context_trace_estimate = Some(applied_tokens_after);
                 self.auto_compact_backoff_until_tokens = None;
                 self.pending_overflow_error = None;
 
@@ -376,9 +417,9 @@ impl AgentCore {
                     .emit_event(AgentEvent::ContextSummarized {
                         trigger,
                         messages_before: success.messages_before,
-                        messages_after: success.messages_after,
+                        messages_after: applied_messages_after,
                         tokens_before: success.tokens_before,
-                        tokens_after_estimate: success.tokens_after_estimate,
+                        tokens_after_estimate: applied_tokens_after,
                         summarizer: success.summarizer,
                     })
                     .await;
@@ -1978,21 +2019,37 @@ mod tests {
     }
     /// A tool result appended to the trace after compaction took its snapshot
     /// (for example a late result of a canceled tool) is kept after the
-    /// compacted trace instead of being dropped by the replacement.
-    #[tokio::test]
-    async fn late_tool_result_appended_during_compaction_is_preserved() {
-        use crate::runners::compacter::summarize::{estimate_trace_tokens, SummarizeSuccess};
+    fn tool_result(id: &str, text: &str) -> ChatMessage {
+        ChatMessage::Tool {
+            tool_call_id: id.to_string(),
+            content: ChatMessageContent::Text(text.to_string()),
+        }
+    }
 
+    fn call_id_of(message: &ChatMessage) -> String {
+        match message {
+            ChatMessage::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } => calls[0].id.clone(),
+            other => panic!("expected tool call, got {:?}", other),
+        }
+    }
+
+    /// Apply a compaction result to an agent whose snapshot had the given
+    /// length, after the given late entries were appended.
+    async fn finish_with_late_entries(
+        snapshot: Vec<ChatMessage>,
+        late: Vec<ChatMessage>,
+        compacted: Vec<ChatMessage>,
+    ) -> (AgentCore, tokio::sync::broadcast::Receiver<AgentEvent>) {
         let script = Script::with_replies(vec![]);
-        let cfg = CompactionConfig::default();
-        let mut agent = build_agent(&script, cfg);
-        let snapshot = vec![
-            user_msg(&"work ".repeat(100)),
-            text(&"reply ".repeat(100)),
-            user_msg("tail"),
-        ];
-        *agent.tool_ctx.trace.write().await = snapshot.clone();
-        agent.compaction_snapshot_len = Some(snapshot.len());
+        let mut agent = build_agent(&script, CompactionConfig::default());
+        let snapshot_len = snapshot.len();
+        let mut trace = snapshot;
+        trace.extend(late);
+        *agent.tool_ctx.trace.write().await = trace;
+        agent.compaction_snapshot_len = Some(snapshot_len);
         agent.compaction_run_id = 7;
         agent.active_compaction_run_id = Some(7);
         agent
@@ -2002,23 +2059,16 @@ mod tests {
                 cancellation_token: CancellationToken::new(),
             })
             .await;
-
-        // The late result lands while the summarizer is running.
-        agent.tool_ctx.trace.write().await.push(ChatMessage::Tool {
-            tool_call_id: "call_late".to_string(),
-            content: ChatMessageContent::Text("late tool result".to_string()),
-        });
-
-        let compacted = vec![user_msg("compacted summary"), user_msg("tail")];
+        let events = agent.watch();
         agent
             .finish_compaction(
                 7,
                 CompactionTrigger::Manual,
                 100,
                 Ok(SummarizeSuccess {
-                    new_trace: compacted.clone(),
-                    messages_before: 3,
-                    messages_after: 2,
+                    messages_after: compacted.len(),
+                    new_trace: compacted,
+                    messages_before: 6,
                     tokens_before: 100,
                     tokens_after_estimate: 10,
                     summarizer: "session/session-model".to_string(),
@@ -2027,21 +2077,112 @@ mod tests {
             )
             .await
             .unwrap();
+        (agent, events)
+    }
+
+    fn summarized_metrics(
+        events: &mut tokio::sync::broadcast::Receiver<AgentEvent>,
+    ) -> (usize, usize) {
+        while let Ok(ev) = events.try_recv() {
+            if let AgentEvent::ContextSummarized {
+                messages_after,
+                tokens_after_estimate,
+                ..
+            } = ev
+            {
+                return (messages_after, tokens_after_estimate);
+            }
+        }
+        panic!("no ContextSummarized event");
+    }
+
+    /// A late tool result whose assistant call is kept in the compacted trace
+    /// is inserted right after that call's block of tool results, and the
+    /// event metrics describe the stored trace.
+    #[tokio::test]
+    async fn late_tool_result_appended_during_compaction_is_preserved() {
+        use crate::runners::compacter::summarize::{estimate_trace_tokens, SummarizeSuccess};
+
+        let call_a = call("todo_read", serde_json::json!({}));
+        let id_a = call_id_of(&call_a);
+        let call_b = call("todo_read", serde_json::json!({}));
+        let id_b = call_id_of(&call_b);
+        let snapshot = vec![
+            user_msg(&"work ".repeat(100)),
+            call_a.clone(),
+            call_b.clone(),
+        ];
+        let compacted = vec![
+            user_msg("compacted summary"),
+            call_a,
+            tool_result(&id_a, "result a"),
+            call_b,
+            user_msg("later question"),
+        ];
+        let (agent, mut events) = finish_with_late_entries(
+            snapshot,
+            vec![tool_result(&id_b, "late result b")],
+            compacted,
+        )
+        .await;
 
         let trace = agent.tool_ctx.trace.read().await.clone();
-        assert_eq!(
-            trace.len(),
-            compacted.len() + 1,
-            "late result kept: {:?}",
+        assert_eq!(trace.len(), 6, "late result kept: {:?}", trace);
+        assert!(
+            matches!(&trace[4], ChatMessage::Tool { tool_call_id, .. } if tool_call_id == &id_b),
+            "late result must follow its call group: {:?}",
             trace
         );
-        assert!(matches!(
-            trace.last(),
-            Some(ChatMessage::Tool { tool_call_id, .. }) if tool_call_id == "call_late"
-        ));
+        assert!(matches!(&trace[5], ChatMessage::User { .. }));
         let estimate = estimate_trace_tokens(&trace);
         assert_eq!(agent.last_context_tokens, Some(estimate));
         assert_eq!(agent.last_context_trace_estimate, Some(estimate));
-        assert!(estimate > 10, "estimate includes the late result");
+        assert_eq!(summarized_metrics(&mut events), (trace.len(), estimate));
+    }
+
+    /// A late tool result whose assistant call was summarized away is
+    /// dropped, so the trace never holds an orphaned tool result. A late
+    /// result that is already present is not duplicated.
+    #[tokio::test]
+    async fn late_tool_result_without_its_call_or_already_answered_is_dropped() {
+        use crate::runners::compacter::summarize::{estimate_trace_tokens, SummarizeSuccess};
+
+        let call_a = call("todo_read", serde_json::json!({}));
+        let id_a = call_id_of(&call_a);
+        let snapshot = vec![user_msg(&"work ".repeat(100)), call_a.clone()];
+
+        // Call summarized away.
+        let compacted = vec![user_msg("compacted summary"), user_msg("tail")];
+        let (agent, mut events) = finish_with_late_entries(
+            snapshot.clone(),
+            vec![tool_result("call_gone", "late orphan")],
+            compacted.clone(),
+        )
+        .await;
+        let trace = agent.tool_ctx.trace.read().await.clone();
+        assert_eq!(trace.len(), compacted.len(), "orphan dropped: {:?}", trace);
+        assert!(!trace.iter().any(|m| matches!(m, ChatMessage::Tool { .. })));
+        let estimate = estimate_trace_tokens(&trace);
+        assert_eq!(summarized_metrics(&mut events), (trace.len(), estimate));
+
+        // Result already present for the kept call.
+        let compacted = vec![
+            user_msg("compacted summary"),
+            call_a,
+            tool_result(&id_a, "result a"),
+        ];
+        let (agent, _) = finish_with_late_entries(
+            snapshot,
+            vec![tool_result(&id_a, "late duplicate")],
+            compacted.clone(),
+        )
+        .await;
+        let trace = agent.tool_ctx.trace.read().await.clone();
+        assert_eq!(
+            trace.len(),
+            compacted.len(),
+            "duplicate dropped: {:?}",
+            trace
+        );
     }
 }
