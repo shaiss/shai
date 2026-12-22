@@ -39,6 +39,9 @@ pub struct AgentBuilder {
     /// subagent shares its parent's built-in tools).
     pub shared_tools: Vec<Arc<dyn AnyTool>>,
     redaction_secrets: Vec<(String, String)>,
+    /// Configured provider values that the agent keeps out of the model it
+    /// reports, from every configured provider.
+    display_secrets: Vec<String>,
 }
 
 impl AgentBuilder {
@@ -125,7 +128,8 @@ impl AgentBuilder {
             AgentError::ConfigurationError(format!("Failed to get LLM from config: {}", e))
         })?;
 
-        Ok(Self::default_with_llm(Arc::new(llm_client), model))
+        Ok(Self::default_with_llm(Arc::new(llm_client), model)
+            .with_config_display_secrets(Some(&config)))
     }
 
     /// Like [`AgentBuilder::default`], on an LLM client the caller already
@@ -161,6 +165,7 @@ impl AgentBuilder {
             mcp_status: Vec::new(),
             shared_tools: Vec::new(),
             redaction_secrets: Vec::new(),
+            display_secrets: Vec::new(),
         }
     }
 
@@ -185,6 +190,7 @@ impl AgentBuilder {
             mcp_status: Vec::new(),
             shared_tools: Vec::new(),
             redaction_secrets: Vec::new(),
+            display_secrets: Vec::new(),
         }
     }
 
@@ -356,7 +362,19 @@ impl AgentBuilder {
                 !bound
             }));
         agent.redaction_secrets = self.redaction_secrets;
+        agent.display_secrets = self.display_secrets;
         agent
+    }
+
+    /// Also keep the configured provider values of the given config out of
+    /// the model the agent reports.
+    pub fn with_config_display_secrets(mut self, config: Option<&ShaiConfig>) -> Self {
+        for value in crate::config::model_switch::provider_secret_values(config) {
+            if !self.display_secrets.contains(&value) {
+                self.display_secrets.push(value);
+            }
+        }
+        self
     }
 
     /// Create an AgentBuilder from an AgentConfig
@@ -451,6 +469,12 @@ impl AgentBuilder {
         builder.fs_operation_log = fs_log;
         builder.mcp_status = mcp_status;
         builder.redaction_secrets = agent_redaction_secrets(&config, &resolved_env);
+        builder = builder.with_config_display_secrets(primary_res.ok());
+        for value in config.llm_provider.env_vars.values() {
+            if !value.is_empty() && !builder.display_secrets.contains(value) {
+                builder.display_secrets.push(value.clone());
+            }
+        }
         Ok(builder
             .tools(tools)
             .set_todo_storage(todo_storage)

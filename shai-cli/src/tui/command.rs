@@ -93,6 +93,11 @@ const COMMANDS: &[CommandDef] = &[
         description: "set reasoning effort: [auto | off | none | minimal | low | medium | high]",
         args: &["level"],
     },
+    CommandDef {
+        name: "/model",
+        description: "show or switch the session model: /model [role | provider/model | model]",
+        args: &[],
+    },
 ];
 
 pub struct CommandRegistry;
@@ -545,6 +550,9 @@ impl CommandRegistry {
                         }
                     }
                 }
+            }
+            "/model" => {
+                app.handle_model_command(&args).await;
             }
             _ => {
                 app.notify("command unknown", Duration::from_secs(1));

@@ -180,6 +180,23 @@ jobs:
         run: |
           cp target/${{ matrix.target }}/release/${{ matrix.binary_name }} ${{ matrix.asset_name }}
 
+      # Runtime verification for #81 / #82: shell resolution + Job Object teardown
+      # on a real windows-latest runner (not covered by the Ubuntu lint-and-test job).
+      # `cargo check` first so Send/Sync / dead_code regressions fail before tests.
+      - name: Windows bash tool check
+        if: matrix.os == 'windows-latest'
+        run: cargo check -p shai-core --all-targets
+
+      - name: Windows bash tool tests
+        if: matrix.os == 'windows-latest'
+        run: cargo test -p shai-core --lib -- tools::bash
+
+      - name: Smoke-test Windows binary
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          "./${{ matrix.asset_name }}" --version
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
