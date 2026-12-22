@@ -284,6 +284,9 @@ impl AgentCore {
         };
         if let Some(token) = &token {
             token.cancel();
+            // A canceled compaction run must not be applied if its completion
+            // was already queued.
+            self.invalidate_compaction_run();
             if self.verification_phase_token().is_some() {
                 self.hand_back_cancelled_verification().await;
             }

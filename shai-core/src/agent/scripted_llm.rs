@@ -57,6 +57,9 @@ pub(crate) enum Reply {
     Hold,
     /// Like [`Reply::Hold`], and sets the flag when the request is dropped.
     HoldUntilDropped(Arc<std::sync::atomic::AtomicBool>),
+    /// Like the hold-until-dropped reply, and notifies the test once the
+    /// provider has received the request.
+    HoldUntilDroppedSignaled(Arc<std::sync::atomic::AtomicBool>, Arc<tokio::sync::Notify>),
     /// The message, once the test signals the [`tokio::sync::Notify`].
     After(Arc<tokio::sync::Notify>, Box<ChatMessage>),
 }
@@ -177,6 +180,11 @@ impl LlmProvider for ScriptedProvider {
             Some(Reply::Hold) => std::future::pending().await,
             Some(Reply::HoldUntilDropped(dropped)) => {
                 let _signal = DropSignal(dropped);
+                std::future::pending().await
+            }
+            Some(Reply::HoldUntilDroppedSignaled(dropped, started)) => {
+                let _signal = DropSignal(dropped);
+                started.notify_one();
                 std::future::pending().await
             }
             Some(Reply::After(go, message)) => {

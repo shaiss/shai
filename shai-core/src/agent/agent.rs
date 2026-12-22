@@ -413,6 +413,12 @@ pub struct AgentCore {
     /// Monotonic ID of the latest compaction run; stale completions are ignored.
     pub(crate) compaction_run_id: u64,
 
+    /// ID of the compaction run that is still live, if any. Cleared when the
+    /// run completes, and whenever it is canceled or superseded (stop, new
+    /// input, sent trace, regenerate), so a completion that was queued before
+    /// the cancellation is never applied to a later turn.
+    pub(crate) active_compaction_run_id: Option<u64>,
+
     /// Original overflow error preserved while an overflow compaction runs so
     /// it can be surfaced unchanged if compaction fails.
     pub(crate) pending_overflow_error: Option<AgentError>,
@@ -497,6 +503,7 @@ impl AgentCore {
             auto_compact_backoff_until_tokens: None,
             overflow_retry_used: false,
             compaction_run_id: 0,
+            active_compaction_run_id: None,
             pending_overflow_error: None,
             summarize_roles_config: None,
         }
@@ -898,6 +905,7 @@ impl AgentCore {
                 .handle_event(InternalAgentEvent::CancelTask)
                 .await
                 .and({
+                    self.invalidate_compaction_run();
                     self.set_state(InternalAgentState::Paused).await;
                     Ok(AgentResponse::Ack)
                 }),
@@ -925,6 +933,11 @@ impl AgentCore {
                             trace.len()
                         };
                         self.advisor_rewound(rewound_to);
+                        // A regenerated step gets a fresh overflow-recovery
+                        // allowance, and the rewound trace is measured again.
+                        self.overflow_retry_used = false;
+                        self.last_context_tokens = None;
+                        self.invalidate_compaction_run();
                         self.set_state(InternalAgentState::Running).await;
                         Ok(AgentResponse::Ack)
                     })
@@ -978,6 +991,10 @@ impl AgentCore {
                         self.tool_ctx.tool_budget.reset().await;
                         self.auto_compact_backoff_until_tokens = None;
                         self.overflow_retry_used = false;
+                        // The trace changed: measure it again instead of
+                        // trusting the previous request's size.
+                        self.last_context_tokens = None;
+                        self.invalidate_compaction_run();
 
                         self.set_state(InternalAgentState::Running).await;
                         Ok(AgentResponse::Ack)
@@ -998,6 +1015,10 @@ impl AgentCore {
                         self.tool_ctx.tool_budget.reset().await;
                         self.auto_compact_backoff_until_tokens = None;
                         self.overflow_retry_used = false;
+                        // The trace changed: measure it again instead of
+                        // trusting the previous request's size.
+                        self.last_context_tokens = None;
+                        self.invalidate_compaction_run();
 
                         self.set_state(InternalAgentState::Running).await;
                         Ok(AgentResponse::Ack)
@@ -1009,6 +1030,7 @@ impl AgentCore {
                     .and({
                         // Add all messages to trace at once
                         self.tool_ctx.trace.write().await.extend(messages);
+                        self.invalidate_compaction_run();
                         self.last_context_tokens = None;
                         self.auto_compact_backoff_until_tokens = None;
                         self.overflow_retry_used = false;

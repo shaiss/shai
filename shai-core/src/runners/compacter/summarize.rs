@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use openai_dive::v1::resources::chat::{
-    ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent,
+    ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent, ChatMessageContentPart,
 };
 use serde::{Deserialize, Serialize};
 use shai_llm::client::LlmClient;
@@ -189,6 +189,31 @@ pub fn is_summary_message(msg: &ChatMessage) -> Option<&str> {
     }
 }
 
+/// The text of a message content: plain text, or the text parts of a content
+/// array joined by newlines. Non-text parts (images, audio) are represented by
+/// a short placeholder so they are not silently dropped.
+pub(crate) fn content_text(content: &ChatMessageContent) -> Option<String> {
+    match content {
+        ChatMessageContent::Text(text) => Some(text.clone()),
+        ChatMessageContent::ContentPart(parts) => {
+            let pieces: Vec<String> = parts
+                .iter()
+                .map(|part| match part {
+                    ChatMessageContentPart::Text(t) => t.text.clone(),
+                    ChatMessageContentPart::Image(_) => "[image]".to_string(),
+                    ChatMessageContentPart::Audio(_) => "[audio]".to_string(),
+                })
+                .collect();
+            if pieces.is_empty() {
+                None
+            } else {
+                Some(pieces.join("\n"))
+            }
+        }
+        ChatMessageContent::None => None,
+    }
+}
+
 /// Estimate the character length of one message, including tool call names and
 /// JSON arguments.
 pub fn estimate_message_chars(msg: &ChatMessage) -> usize {
@@ -196,10 +221,9 @@ pub fn estimate_message_chars(msg: &ChatMessage) -> usize {
         ChatMessage::System { content, .. }
         | ChatMessage::User { content, .. }
         | ChatMessage::Tool { content, .. }
-        | ChatMessage::Developer { content, .. } => match content {
-            ChatMessageContent::Text(s) => s.len(),
-            _ => 0,
-        },
+        | ChatMessage::Developer { content, .. } => {
+            content_text(content).map(|s| s.len()).unwrap_or(0)
+        }
         ChatMessage::Assistant {
             content,
             tool_calls,
@@ -207,10 +231,8 @@ pub fn estimate_message_chars(msg: &ChatMessage) -> usize {
         } => {
             let text_len = content
                 .as_ref()
-                .map(|c| match c {
-                    ChatMessageContent::Text(s) => s.len(),
-                    _ => 0,
-                })
+                .and_then(content_text)
+                .map(|s| s.len())
                 .unwrap_or(0);
             let calls_len: usize = tool_calls
                 .as_ref()
@@ -517,7 +539,8 @@ pub(crate) fn render_redacted_entries(
         let turn = idx + 1;
         match msg {
             ChatMessage::User { content, .. } => {
-                if let ChatMessageContent::Text(text) = content {
+                if let Some(text) = content_text(content) {
+                    let text = text.as_str();
                     let clean = redact_text(text, redactor, display_secrets);
                     entries.push(format!(
                         "[item {} | user]
@@ -532,7 +555,8 @@ pub(crate) fn render_redacted_entries(
                 ..
             } => {
                 let mut parts = Vec::new();
-                if let Some(ChatMessageContent::Text(text)) = content {
+                if let Some(text) = content.as_ref().and_then(content_text) {
+                    let text = text.as_str();
                     if !text.trim().is_empty() {
                         let clean = redact_text(text, redactor, display_secrets);
                         parts.push(format!(
@@ -567,7 +591,8 @@ pub(crate) fn render_redacted_entries(
                     .get(tool_call_id)
                     .map(|info| redact_text(&info.tool_name, redactor, display_secrets))
                     .unwrap_or_else(|| "tool".to_string());
-                if let ChatMessageContent::Text(text) = content {
+                if let Some(text) = content_text(content) {
+                    let text = text.as_str();
                     let clean = redact_text(text, redactor, display_secrets);
                     entries.push(format!(
                         "[item {} | tool_result name={}]
@@ -577,7 +602,8 @@ pub(crate) fn render_redacted_entries(
                 }
             }
             ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. } => {
-                if let ChatMessageContent::Text(text) = content {
+                if let Some(text) = content_text(content) {
+                    let text = text.as_str();
                     let clean = redact_text(text, redactor, display_secrets);
                     entries.push(format!(
                         "[item {} | note]
@@ -627,7 +653,7 @@ pub fn chunk_redacted_entries(
 
     let raw_total: usize = entries.iter().map(String::len).sum();
     if raw_total <= content_budget {
-        return split_joined(&entries.join(SEPARATOR), chunk_budget, max_chunks);
+        return split_joined_capped(&entries.join(SEPARATOR), chunk_budget, max_chunks);
     }
 
     // Shorten entries toward a fair share, keeping each header.
@@ -638,7 +664,7 @@ pub fn chunk_redacted_entries(
         .collect();
     let total: usize = shortened.iter().map(String::len).sum();
     if total <= content_budget {
-        return split_joined(&shortened.join(SEPARATOR), chunk_budget, max_chunks);
+        return split_joined_capped(&shortened.join(SEPARATOR), chunk_budget, max_chunks);
     }
 
     // Shorten every entry to its header line.
@@ -648,7 +674,7 @@ pub fn chunk_redacted_entries(
         .collect();
     let total: usize = headers.iter().map(String::len).sum();
     if total <= content_budget {
-        return split_joined(&headers.join(SEPARATOR), chunk_budget, max_chunks);
+        return split_joined_capped(&headers.join(SEPARATOR), chunk_budget, max_chunks);
     }
 
     // Even the headers do not fit: leave out the oldest entries behind an
@@ -671,7 +697,33 @@ pub fn chunk_redacted_entries(
         joined.push_str(SEPARATOR);
         joined.push_str(entry);
     }
-    split_joined(&joined, chunk_budget, max_chunks)
+    split_joined_capped(&joined, chunk_budget, max_chunks)
+}
+
+/// Split joined text into at most the chunk limit. Splitting at UTF-8
+/// boundaries can leave up to 3 bytes unused at the end of a chunk, so
+/// multi-byte text can need more chunks than the byte budget suggests. When
+/// that happens, the joined text is shortened from its end (the oldest
+/// content comes first, so the most recent content is what gets cut) and
+/// marked as truncated, until it fits within the limit. Nothing is dropped
+/// without that marker.
+fn split_joined_capped(joined: &str, chunk_budget: usize, max_chunks: usize) -> Vec<String> {
+    let chunks = split_joined(joined, chunk_budget, max_chunks);
+    if chunks.len() <= max_chunks {
+        return chunks;
+    }
+    let marker = "\n...[truncated]";
+    let mut keep = joined.len();
+    loop {
+        keep = keep.saturating_sub(3.max(chunk_budget / 64));
+        let prefix = truncate_utf8(joined, keep);
+        let mut candidate = prefix.to_string();
+        candidate.push_str(marker);
+        let chunks = split_joined(&candidate, chunk_budget, max_chunks);
+        if chunks.len() <= max_chunks || keep == 0 {
+            return chunks.into_iter().take(max_chunks).collect();
+        }
+    }
 }
 
 const SEPARATOR: &str = "\n\n";
@@ -729,7 +781,7 @@ fn split_joined(joined: &str, chunk_budget: usize, max_chunks: usize) -> Vec<Str
         chunks.push(head.to_string());
         rest = &rest[head.len()..];
     }
-    debug_assert!(chunks.len() <= max_chunks || chunk_budget < 4);
+    // The chunk count is enforced by split_joined_capped.
     let _ = max_chunks;
     chunks
 }
@@ -1384,5 +1436,109 @@ mod tests {
             "env-only secret leaked in output: {output}"
         );
         assert!(input.contains("[redacted]"));
+    }
+    #[test]
+    fn chunk_cap_holds_for_multibyte_utf8_at_exact_boundaries() {
+        // CodeRabbit/Entelligence example: header + 63,994 euro signs + "bb"
+        // is exactly 192,000 bytes = 8 * 24,000.
+        let header = "[item 1 | user]\n";
+        let entry = format!("{}{}bb", header, "\u{20ac}".repeat(63_994));
+        assert_eq!(entry.len(), 8 * DEFAULT_CHUNK_CHARS);
+        let chunks = chunk_redacted_entries(
+            std::slice::from_ref(&entry),
+            DEFAULT_CHUNK_CHARS,
+            MAX_CHUNKS_PER_COMPACTION,
+        );
+        assert!(
+            chunks.len() <= MAX_CHUNKS_PER_COMPACTION,
+            "3-byte chars produced {} chunks",
+            chunks.len()
+        );
+        let joined = chunks.concat();
+        assert!(entry.starts_with(joined.trim_end_matches("\n...[truncated]")));
+
+        // 6,001-byte budget with 48,007 bytes of 3-byte characters.
+        let budget = 6_001usize;
+        let mut body = "\u{20ac}".repeat(48_007 / 3);
+        let mut body = body[..48_007 - header.len()].to_string();
+        body = truncate_utf8(&body, 48_007 - header.len()).to_string();
+        while body.len() + header.len() < 48_007 {
+            body.push('b');
+        }
+        let entry = format!("{}{}", header, body);
+        assert_eq!(entry.len(), 48_007);
+        let chunks = chunk_redacted_entries(
+            std::slice::from_ref(&entry),
+            budget,
+            MAX_CHUNKS_PER_COMPACTION,
+        );
+        assert!(chunks.len() <= MAX_CHUNKS_PER_COMPACTION);
+        let joined_small = chunks.concat();
+        assert!(entry.starts_with(joined_small.trim_end_matches("\n...[truncated]")));
+
+        // 4-byte characters across many entries.
+        let entries: Vec<String> = (0..3_000)
+            .map(|i| format!("[item {} | user]\n{}", i, "\u{1F600}".repeat(15)))
+            .collect();
+        let chunks =
+            chunk_redacted_entries(&entries, DEFAULT_CHUNK_CHARS, MAX_CHUNKS_PER_COMPACTION);
+        assert!(chunks.len() <= MAX_CHUNKS_PER_COMPACTION);
+        let joined = chunks.concat();
+        for i in 0..3_000 {
+            assert!(
+                joined.contains(&format!("[item {} | user]", i)),
+                "entry {} lost",
+                i
+            );
+        }
+        for c in &chunks {
+            assert!(std::str::from_utf8(c.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn content_part_text_is_rendered_and_counted() {
+        use openai_dive::v1::resources::chat::ChatMessageTextContentPart;
+        let parts = |texts: &[&str]| {
+            ChatMessageContent::ContentPart(
+                texts
+                    .iter()
+                    .map(|t| {
+                        ChatMessageContentPart::Text(ChatMessageTextContentPart {
+                            r#type: "text".to_string(),
+                            text: t.to_string(),
+                        })
+                    })
+                    .collect(),
+            )
+        };
+        let mut assistant = assistant_text("placeholder");
+        match &mut assistant {
+            ChatMessage::Assistant { content, .. } => {
+                *content = Some(parts(&["assistant part one", "assistant part two"]));
+            }
+            other => panic!("expected assistant, got {:?}", other),
+        }
+        let user = ChatMessage::User {
+            content: parts(&["user part text"]),
+            name: None,
+        };
+        let redactor = build_compaction_redactor(&[], &[]);
+        let entries = render_redacted_entries(
+            &[user.clone(), assistant.clone()],
+            &HashMap::new(),
+            &redactor,
+            &[],
+        );
+        let rendered = entries.join("\n");
+        assert!(rendered.contains("assistant part one"));
+        assert!(rendered.contains("assistant part two"));
+        assert!(rendered.contains("user part text"));
+
+        assert_eq!(
+            estimate_message_chars(&assistant),
+            "assistant part one".len() + 1 + "assistant part two".len()
+        );
+        assert_eq!(estimate_message_chars(&user), "user part text".len());
     }
 }

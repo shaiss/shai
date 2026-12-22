@@ -130,6 +130,7 @@ impl AgentCore {
 
         self.compaction_run_id = self.compaction_run_id.wrapping_add(1);
         let run_id = self.compaction_run_id;
+        self.active_compaction_run_id = Some(run_id);
         let cancellation_token = CancellationToken::new();
         let task_token = cancellation_token.clone();
 
@@ -304,6 +305,20 @@ impl AgentCore {
         }
     }
 
+    /// Mark any live compaction run as no longer current, so that a
+    /// completion queued before a cancellation or a new turn is dropped.
+    pub(crate) fn invalidate_compaction_run(&mut self) {
+        self.active_compaction_run_id = None;
+    }
+
+    /// Whether the agent is in the compaction phase right now.
+    fn in_compaction_phase(&self) -> bool {
+        matches!(
+            &self.state,
+            InternalAgentState::Processing { task_name, .. } if task_name == COMPACTION_TASK
+        )
+    }
+
     /// Apply the result of a completed compaction run.
     pub(crate) async fn finish_compaction(
         &mut self,
@@ -312,9 +327,13 @@ impl AgentCore {
         tokens_before: usize,
         outcome: Result<SummarizeSuccess, SummarizeFailure>,
     ) -> Result<(), AgentError> {
-        if run_id != self.compaction_run_id {
+        if run_id != self.compaction_run_id
+            || self.active_compaction_run_id != Some(run_id)
+            || !self.in_compaction_phase()
+        {
             return Ok(());
         }
+        self.active_compaction_run_id = None;
 
         match outcome {
             Ok(success) => {
@@ -971,7 +990,11 @@ mod tests {
     async fn cancellation_and_timeout_leave_trace_byte_identical() {
         // 1. Cancellation drops the in-flight request and leaves trace untouched.
         let dropped = Arc::new(AtomicBool::new(false));
-        let script = Script::with_replies(vec![Reply::HoldUntilDropped(dropped.clone())]);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let script = Script::with_replies(vec![Reply::HoldUntilDroppedSignaled(
+            dropped.clone(),
+            started.clone(),
+        )]);
         let initial_trace = vec![
             user_msg(&"work ".repeat(100)),
             text(&"reply ".repeat(100)),
@@ -992,16 +1015,11 @@ mod tests {
             controller.compact(None).await.unwrap(),
             CompactStartOutcome::Started
         );
-        let _ = wait_for(&mut events, |e| {
-            matches!(
-                e,
-                AgentEvent::StatusChanged {
-                    new_status: PublicAgentState::Processing { .. },
-                    ..
-                }
-            )
-        })
-        .await;
+        // Wait until the summarizer request has actually reached the provider,
+        // so the stop below always cancels an in-flight request.
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .expect("summarizer request reached the provider");
         controller.stop_current_task().await.unwrap();
         let _ = wait_for(&mut events, is_paused).await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1485,5 +1503,229 @@ mod tests {
             assert!(!out.contains(&prefix40), "{what} leaks a prefix: {out}");
             assert!(!out.contains("ENDMARK"), "{what} leaks the tail: {out}");
         }
+    }
+    fn brain_error(e: &AgentEvent) -> bool {
+        matches!(
+            e,
+            AgentEvent::BrainResult {
+                thought: Err(_),
+                ..
+            }
+        )
+    }
+
+    fn message_text(m: &ChatMessage) -> Option<&str> {
+        match m {
+            ChatMessage::User {
+                content: ChatMessageContent::Text(t),
+                ..
+            }
+            | ChatMessage::Assistant {
+                content: Some(ChatMessageContent::Text(t)),
+                ..
+            } => Some(t.as_str()),
+            _ => None,
+        }
+    }
+
+    /// After an overflow whose recovery failed, regenerating the step gives it
+    /// a fresh overflow-recovery allowance.
+    #[tokio::test]
+    async fn regenerate_restores_overflow_recovery_allowance() {
+        let script = Script::with_replies(vec![
+            Reply::Fail("context_length_exceeded: first overflow"),
+            Reply::Fail("summarizer unavailable"),
+            Reply::Fail("context_length_exceeded: overflow after regenerate"),
+            Reply::Message(text("Summary after regenerate.")),
+            Reply::Message(text("Recovered after regenerate.")),
+        ]);
+        let initial_trace = vec![
+            user_msg(&"long history ".repeat(120)),
+            text(&"long assistant ".repeat(120)),
+        ];
+        let cfg = CompactionConfig {
+            auto_summarize: true,
+            keep_recent_tokens: 50,
+            ..CompactionConfig::default()
+        };
+        let mut agent = build_agent(&script, cfg);
+        let controller = agent.controller();
+        let mut events = agent.watch();
+        let handle = tokio::spawn(async move { agent.run().await });
+
+        let _ = wait_for(&mut events, is_paused).await;
+        controller.load_trace(initial_trace).await.unwrap();
+        controller.send_user_input("go".to_string()).await.unwrap();
+        let _ = wait_for(&mut events, brain_error).await;
+        assert_eq!(script.served().len(), 2);
+
+        controller.regenerate().await.unwrap();
+        let seen = wait_for(&mut events, |e| {
+            brain_error(e) || matches!(e, AgentEvent::BrainResult { thought: Ok(_), .. })
+        })
+        .await;
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                AgentEvent::ContextSummarized {
+                    trigger: CompactionTrigger::Overflow,
+                    ..
+                }
+            )),
+            "regenerated step must be allowed to recover from overflow"
+        );
+        assert_eq!(script.served().len(), 5);
+    }
+
+    /// A compaction completion queued before SendUserInput canceled the run
+    /// must not be applied once the new turn is processing: the new user
+    /// message stays in the trace.
+    #[tokio::test]
+    async fn stale_compaction_completion_after_new_input_is_ignored() {
+        use crate::runners::compacter::summarize::SummarizeSuccess;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let script = Script::with_replies(vec![
+            Reply::HoldUntilDroppedSignaled(dropped.clone(), started.clone()),
+            Reply::Message(text("answer to the new message")),
+        ]);
+        let initial_trace = vec![
+            user_msg(&"work ".repeat(100)),
+            text(&"reply ".repeat(100)),
+            user_msg("tail"),
+        ];
+        let cfg = CompactionConfig {
+            keep_recent_tokens: 20,
+            ..CompactionConfig::default()
+        };
+        let mut agent = build_agent(&script, cfg);
+        let tx = agent.tool_ctx.internal_tx.clone();
+        let controller = agent.controller();
+        let mut events = agent.watch();
+        let handle = tokio::spawn(async move { agent.run().await });
+
+        let _ = wait_for(&mut events, is_paused).await;
+        controller.load_trace(initial_trace.clone()).await.unwrap();
+        assert_eq!(
+            controller.compact(None).await.unwrap(),
+            CompactStartOutcome::Started
+        );
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .expect("summarizer request reached the provider");
+
+        // New input cancels the manual compaction and starts a new turn.
+        controller
+            .send_user_input("brand new user message".to_string())
+            .await
+            .unwrap();
+        let _ = wait_for(&mut events, |e| {
+            matches!(
+                e,
+                AgentEvent::StatusChanged {
+                    new_status: PublicAgentState::Processing { .. },
+                    ..
+                }
+            )
+        })
+        .await;
+
+        // The canceled run's completion arrives late, while the new turn runs.
+        tx.send(InternalAgentEvent::CompactionCompleted {
+            run_id: 1,
+            trigger: CompactionTrigger::Manual,
+            tokens_before: 100,
+            outcome: Ok(SummarizeSuccess {
+                new_trace: vec![user_msg("stale compacted snapshot")],
+                messages_before: 3,
+                messages_after: 1,
+                tokens_before: 100,
+                tokens_after_estimate: 10,
+                summarizer: "session/session-model".to_string(),
+                chunks_used: 1,
+            }),
+        })
+        .unwrap();
+        let _ = wait_for(&mut events, is_paused).await;
+        let trace = controller.get_trace().await.unwrap();
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+
+        assert!(
+            trace
+                .iter()
+                .any(|m| message_text(m) == Some("brand new user message")),
+            "new user message must be preserved: {:?}",
+            trace
+        );
+        assert!(
+            !trace
+                .iter()
+                .any(|m| message_text(m) == Some("stale compacted snapshot")),
+            "stale completion must not replace the trace"
+        );
+        assert!(trace.len() > initial_trace.len());
+    }
+
+    /// A trace replaced or extended after a step reported a small context size
+    /// is measured again, so threshold compaction still triggers.
+    #[tokio::test]
+    async fn send_trace_clears_stale_context_size_before_threshold_check() {
+        let script = Script::with_replies(vec![
+            Reply::WithUsage {
+                message: text("short answer"),
+                prompt_tokens: 90,
+                completion_tokens: 10,
+            },
+            Reply::Message(text("Summary of the large trace.")),
+            Reply::Message(text("done")),
+        ]);
+        let cfg = CompactionConfig {
+            auto_summarize: true,
+            max_context_tokens: Some(4_000),
+            summarize_threshold_percent: 80,
+            keep_recent_tokens: 100,
+            ..CompactionConfig::default()
+        };
+        let mut agent = build_agent(&script, cfg);
+        let controller = agent.controller();
+        let mut events = agent.watch();
+        let handle = tokio::spawn(async move { agent.run().await });
+
+        let _ = wait_for(&mut events, is_paused).await;
+        controller
+            .send_user_input("hello".to_string())
+            .await
+            .unwrap();
+        let _ = wait_for(&mut events, is_paused).await;
+        assert_eq!(script.served().len(), 1);
+
+        // SendTrace appends a large conversation while the cached size is 100.
+        controller
+            .send_trace(vec![
+                user_msg(&"large earlier request ".repeat(400)),
+                text(&"large earlier answer ".repeat(400)),
+                user_msg("please continue"),
+            ])
+            .await
+            .unwrap();
+        let seen = wait_for(&mut events, is_paused).await;
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+
+        assert!(
+            seen.iter().any(|e| matches!(
+                e,
+                AgentEvent::ContextSummarized {
+                    trigger: CompactionTrigger::Auto,
+                    ..
+                }
+            )),
+            "threshold compaction must use the updated trace size"
+        );
     }
 }
