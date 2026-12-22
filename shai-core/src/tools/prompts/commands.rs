@@ -122,7 +122,17 @@ pub struct SlashCommand {
 #[derive(Debug, Clone, Default)]
 pub struct SlashCommandCatalog {
     commands: Vec<SlashCommand>,
-    notices: Vec<String>,
+    notices: Vec<Notice>,
+}
+
+/// A sanitized discovery notice, with the command it is about, if any.
+#[derive(Debug, Clone)]
+struct Notice {
+    text: String,
+    /// Lowercase command name for command-specific notices (shadowing,
+    /// duplicates, skipped or partly ignored command files). None for
+    /// directory-level notices, whose paths can contain "/<word>" segments.
+    command_name: Option<String>,
 }
 
 impl SlashCommandCatalog {
@@ -178,8 +188,8 @@ impl SlashCommandCatalog {
     }
 
     /// Sanitized notices emitted while scanning prompt directories.
-    pub fn notices(&self) -> &[String] {
-        &self.notices
+    pub fn notices(&self) -> Vec<&str> {
+        self.notices.iter().map(|n| n.text.as_str()).collect()
     }
 
     /// Look up a custom command by name (with or without leading `/`),
@@ -194,45 +204,35 @@ impl SlashCommandCatalog {
             .find(|cmd| cmd.name.eq_ignore_ascii_case(needle))
     }
 
-    /// Return notices relevant to a specific command name (with or without
-    /// leading `/`), case-insensitively.
+    /// Return notices about a specific command name (with or without
+    /// leading '/'), case-insensitively. Directory-level notices are never
+    /// returned, even if their paths contain the name.
     pub fn notices_for(&self, name: &str) -> Vec<&str> {
         let needle = name.trim().trim_start_matches('/').to_ascii_lowercase();
         if needle.is_empty() {
             return Vec::new();
         }
-        let token = format!("/{needle}");
         self.notices
             .iter()
-            .filter(|notice| {
-                let lower = notice.to_ascii_lowercase();
-                let mut search_from = 0;
-                while let Some(pos) = lower[search_from..].find(&token) {
-                    let abs = search_from + pos;
-                    let after = abs + token.len();
-                    let before_ok = abs == 0
-                        || !lower[..abs]
-                            .chars()
-                            .next_back()
-                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-                    let after_ok = after == lower.len()
-                        || !lower[after..]
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-                    if before_ok && after_ok {
-                        return true;
-                    }
-                    search_from = after;
-                }
-                false
-            })
-            .map(String::as_str)
+            .filter(|notice| notice.command_name.as_deref() == Some(needle.as_str()))
+            .map(|notice| notice.text.as_str())
             .collect()
     }
 
+    /// Record a directory-level notice, not tied to any command.
     fn push_notice(&mut self, msg: &str) {
-        self.notices.push(sanitize_notice(msg));
+        self.notices.push(Notice {
+            text: sanitize_notice(msg),
+            command_name: None,
+        });
+    }
+
+    /// Record a notice about the command file named 'name'.
+    fn push_command_notice(&mut self, name: &str, msg: &str) {
+        self.notices.push(Notice {
+            text: sanitize_notice(msg),
+            command_name: Some(name.to_ascii_lowercase()),
+        });
     }
 
     fn load_dir(
@@ -366,7 +366,7 @@ impl SlashCommandCatalog {
             };
 
             if let Err(reason) = validate_command_name(stem) {
-                self.push_notice(&format!(
+                self.push_command_notice(stem, &format!(
                     "commands: {} '{}' skipped ({reason})",
                     source.label(),
                     file_name
@@ -377,7 +377,7 @@ impl SlashCommandCatalog {
             let key = stem.to_ascii_lowercase();
 
             if reserved.contains(&key) {
-                self.push_notice(&format!(
+                self.push_command_notice(stem, &format!(
                     "commands: {} /{} skipped (cannot shadow built-in /{})",
                     source.label(),
                     stem,
@@ -387,7 +387,7 @@ impl SlashCommandCatalog {
             }
 
             if seen_in_dir.contains(&key) {
-                self.push_notice(&format!(
+                self.push_command_notice(stem, &format!(
                     "commands: {} '{}' skipped (duplicate command name /{})",
                     source.label(),
                     file_name,
@@ -397,7 +397,7 @@ impl SlashCommandCatalog {
             }
 
             if seen_global.contains(&key) {
-                self.push_notice(&format!(
+                self.push_command_notice(stem, &format!(
                     "commands: project /{} skipped (user command /{} takes precedence)",
                     stem, stem
                 ));
@@ -407,7 +407,7 @@ impl SlashCommandCatalog {
             let content = match read_command_file(&path, root.as_deref()) {
                 Ok(content) => content,
                 Err(reason) => {
-                    self.push_notice(&format!(
+                    self.push_command_notice(stem, &format!(
                         "commands: {} /{} skipped ({reason})",
                         source.label(),
                         stem
@@ -419,7 +419,7 @@ impl SlashCommandCatalog {
             let parsed = match parse_command_file(&content, stem) {
                 Ok(parsed) => parsed,
                 Err(reason) => {
-                    self.push_notice(&format!(
+                    self.push_command_notice(stem, &format!(
                         "commands: {} /{} skipped ({reason})",
                         source.label(),
                         stem
@@ -429,7 +429,7 @@ impl SlashCommandCatalog {
             };
 
             for priv_key in parsed.ignored_privileged_keys {
-                self.push_notice(&format!(
+                self.push_command_notice(stem, &format!(
                     "commands: {} /{} ignored privileged frontmatter key '{}'",
                     source.label(),
                     stem,
@@ -1399,5 +1399,65 @@ mod tests {
 
         // Shell-like ! prefix is never executed, stays literal text
         assert_eq!(expand_command_body("!rm -rf / $1", "arg"), "!rm -rf / arg");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_notices_do_not_match_path_segments() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Build .../home/u/.config/shai/prompts as a symlinked project folder so
+        // the directory-level notice text contains /home, /shai and /prompts.
+        let target = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        let prompts = tmp
+            .path()
+            .join("home")
+            .join("u")
+            .join(".config")
+            .join("shai")
+            .join("prompts");
+        std::fs::create_dir_all(prompts.parent().unwrap()).unwrap();
+        symlink(&target, &prompts).unwrap();
+
+        let catalog = SlashCommandCatalog::discover_in(None, Some(&prompts), &[]);
+        assert!(!catalog.notices().is_empty());
+        assert!(catalog
+            .notices()
+            .iter()
+            .any(|n| n.contains("/shai/prompts")));
+        for name in ["prompts", "shai", "home", "/prompts"] {
+            assert!(
+                catalog.notices_for(name).is_empty(),
+                "{name}: {:?}",
+                catalog.notices_for(name)
+            );
+        }
+    }
+
+    #[test]
+    fn command_notices_match_only_their_command() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let user = tmp.path().join("user");
+        let project = tmp.path().join("project");
+        write_file(&user, "review.md", "User review");
+        write_file(&project, "review.md", "Project review");
+        write_file(&user, "exit.md", "Shadow exit");
+        write_file(&project, "lint.md", "---\nmodel: gpt-5\n---\nLint $1\n");
+
+        let catalog = SlashCommandCatalog::discover_in(Some(&user), Some(&project), &["/exit"]);
+        let review = catalog.notices_for("review");
+        assert_eq!(review.len(), 1, "{review:?}");
+        assert!(review[0].contains("project /review skipped"));
+        assert!(catalog.notices_for("/REVIEW").len() == 1);
+        let exit = catalog.notices_for("exit");
+        assert_eq!(exit.len(), 1, "{exit:?}");
+        assert!(exit[0].contains("cannot shadow built-in"));
+        let lint = catalog.notices_for("lint");
+        assert_eq!(lint.len(), 1, "{lint:?}");
+        assert!(lint[0].contains("privileged frontmatter key 'model'"));
+        for name in ["deploy", "revie", "reviewx", "commands"] {
+            assert!(catalog.notices_for(name).is_empty(), "{name}");
+        }
     }
 }
