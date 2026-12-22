@@ -132,7 +132,7 @@ impl ModelPicker {
                         Style::default().fg(self.palette.placeholder),
                     ),
                     Span::styled(
-                        format!("{:<40} ", choice.spec),
+                        format!("{:<40} ", choice.display),
                         Style::default().fg(self.palette.input_text),
                     ),
                     Span::styled(

@@ -106,6 +106,17 @@ pub struct SentCommand {
     pub backchannel: oneshot::Sender<AgentResponse>,
 }
 
+/// What a front-end can read of the agent's current client right now.
+#[derive(Clone)]
+pub enum CurrentClientState {
+    /// The client and model the brain uses.
+    Client((std::sync::Arc<shai_llm::LlmClient>, String)),
+    /// A step holds the brain, so it cannot be read right now.
+    Busy,
+    /// The brain has no model client, or the controller has no brain.
+    None,
+}
+
 /// Controller for sending commands to an agent
 #[derive(Clone)]
 pub struct AgentController {
@@ -371,21 +382,19 @@ impl AgentController {
         }
     }
 
-    /// The client and model the agent's brain uses now, if it has one and
-    /// is not busy with a step.
-    pub fn current_client_snapshot(&self) -> Option<(std::sync::Arc<shai_llm::LlmClient>, String)> {
-        self.brain
-            .as_ref()
-            .and_then(|brain| brain.try_read().ok())
-            .and_then(|brain| brain.current_model())
-    }
-
-    /// True when the agent's brain is held by a step, so
-    /// current_client_snapshot cannot read it right now.
-    pub fn brain_is_busy(&self) -> bool {
-        self.brain
-            .as_ref()
-            .is_some_and(|brain| brain.try_read().is_err())
+    /// The client and model the agent's brain uses now, read with a single
+    /// `try_read`, so the answer cannot change between two lock attempts.
+    pub fn current_client_state(&self) -> CurrentClientState {
+        let Some(brain) = self.brain.as_ref() else {
+            return CurrentClientState::None;
+        };
+        match brain.try_read() {
+            Err(_) => CurrentClientState::Busy,
+            Ok(brain) => match brain.current_model() {
+                Some(current) => CurrentClientState::Client(current),
+                None => CurrentClientState::None,
+            },
+        }
     }
 
     /// Get active system prompts

@@ -475,6 +475,25 @@ impl SessionOptions {
         }
     }
 
+    /// Give up a prewalk handoff still to come that this session holds,
+    /// because the user switched the session model with `/model`.
+    ///
+    /// The agent gives up a handoff it holds itself; this also covers a
+    /// handoff the current agent could not be armed with, which would
+    /// otherwise be armed on a later agent. Returns true if this call gave
+    /// the handoff up.
+    pub fn cancel_pending_prewalk(&mut self) -> bool {
+        let cancelled = self
+            .prewalk
+            .as_ref()
+            .is_some_and(|prewalk| prewalk.cancel());
+        if cancelled {
+            self.prewalk = None;
+            self.announced = None;
+        }
+        cancelled
+    }
+
     /// Start the prewalk trigger over, keeping the one-shot latch.
     ///
     /// Call this before starting the agent that will load a restored

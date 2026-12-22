@@ -2394,7 +2394,7 @@ mod tests {
     #[tokio::test]
     async fn incomplete_provider_entry_cannot_back_a_role() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[]);
+        let _guard = crate::config::test_env::UserEnvGuard::enter(&[]);
         let cfg = config(
             vec![provider("anthropic", "claude-sonnet-4-5", &[])],
             &[("planner", "anthropic/claude-haiku-4-5")],
@@ -2538,49 +2538,11 @@ mod tests {
     const CONFIG_KEY: &str = "config-key-for-role-fallback";
     const EXPORTED_KEY: &str = "post-export-key-must-not-be-used";
 
-    /// Serializes process-env and snapshot mutations with tests that call
-    /// [`ShaiConfig::set_env_vars`].
-    struct UserEnvGuard {
-        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl UserEnvGuard {
-        fn enter(vars: &[(&'static str, Option<&str>)]) -> Self {
-            user_env::reset_user_env_snapshot();
-            let previous = user_env::SNAPSHOTTED_KEYS
-                .iter()
-                .copied()
-                .map(|key| (key, std::env::var_os(key)))
-                .collect();
-            for key in user_env::SNAPSHOTTED_KEYS {
-                std::env::remove_var(key);
-            }
-            for (key, value) in vars {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for UserEnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.previous.drain(..) {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            user_env::reset_user_env_snapshot();
-        }
-    }
-
     #[tokio::test]
     async fn env_fallback_works_on_an_official_endpoint() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2604,7 +2566,8 @@ mod tests {
     #[tokio::test]
     async fn orcarouter_key_comes_from_the_env_like_the_main_agent() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("ORCAROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("ORCAROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         // A subagent that pins `orcarouter/<model>` while the key is only in
@@ -2657,7 +2620,7 @@ mod tests {
     #[tokio::test]
     async fn orcarouter_without_any_key_names_both_places_and_no_value() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[]);
+        let _guard = crate::config::test_env::UserEnvGuard::enter(&[]);
         user_env::capture_user_env();
         let cfg = config(
             vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])],
@@ -2676,7 +2639,8 @@ mod tests {
     #[tokio::test]
     async fn env_fallback_is_refused_when_base_url_is_overridden() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2708,7 +2672,8 @@ mod tests {
     #[tokio::test]
     async fn a_cross_provider_env_var_is_not_used() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2733,7 +2698,7 @@ mod tests {
     #[tokio::test]
     async fn a_var_that_only_exists_post_export_is_not_used() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[]);
+        let _guard = crate::config::test_env::UserEnvGuard::enter(&[]);
 
         // Selected provider will export OPENROUTER_API_KEY; the role names
         // a second entry of the same provider that has no key of its own.
@@ -2778,7 +2743,8 @@ mod tests {
     #[tokio::test]
     async fn config_beats_env_for_a_role_key() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2810,7 +2776,8 @@ mod tests {
     #[tokio::test]
     async fn a_cased_config_key_is_used_under_the_canonical_name() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2862,7 +2829,8 @@ mod tests {
     #[tokio::test]
     async fn unrecognized_url_or_host_keys_refuse_env_fallback() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         for (name, value) in [
@@ -2887,7 +2855,8 @@ mod tests {
     #[tokio::test]
     async fn a_whitespace_only_base_url_refuses_env_fallback() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2916,7 +2885,8 @@ mod tests {
                 if other_key == own_key {
                     continue;
                 }
-                let _guard = UserEnvGuard::enter(&[(other_key, Some(USER_KEY))]);
+                let _guard =
+                    crate::config::test_env::UserEnvGuard::enter(&[(other_key, Some(USER_KEY))]);
                 user_env::capture_user_env();
                 let cfg = config(
                     vec![provider(provider_name, model, &[])],
@@ -2969,7 +2939,8 @@ mod tests {
         );
         std::env::set_var("OPENAI_COMPATIBLE_API_KEY", USER_KEY);
         std::env::set_var("OPENAI_COMPATIBLE_BASE_URL", "http://127.0.0.1:9/v1");
-        let _guard = UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let empty = config(

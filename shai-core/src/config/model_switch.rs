@@ -102,6 +102,8 @@ pub struct ModelSwitch {
     role: Option<String>,
     /// Credential-like values of the provider entry, for the advisor redactor.
     secrets: Vec<(String, String)>,
+    /// Configured provider values that must not be shown, for display only.
+    display_secrets: Vec<String>,
 }
 
 impl ModelSwitch {
@@ -111,7 +113,42 @@ impl ModelSwitch {
             bound: BoundModel::new(llm, model),
             role: None,
             secrets: Vec::new(),
+            display_secrets: Vec::new(),
         }
+    }
+
+    /// Also keep `secrets` out of the label and other text shown for this
+    /// switch. The bound model sent with requests is not changed.
+    pub fn with_display_secrets(mut self, secrets: Vec<String>) -> Self {
+        self.display_secrets = secrets;
+        self
+    }
+
+    /// Configured provider values kept out of text shown for this switch.
+    pub fn display_secrets(&self) -> &[String] {
+        &self.display_secrets
+    }
+
+    /// `text`, with credential-shaped text and configured provider values
+    /// replaced by `<redacted>`.
+    pub fn redact_for_display(&self, text: &str) -> String {
+        redact_with(text, &self.display_secrets)
+    }
+
+    /// This switch shown for display, with configured provider values
+    /// replaced by `<redacted>` as well.
+    pub fn redacted_for_display(&self) -> SessionModel {
+        SessionModel {
+            provider: self.redact_for_display(self.provider()),
+            model: self.redact_for_display(self.model()),
+        }
+    }
+
+    /// The role this switch was asked for through, redacted for display.
+    pub fn display_role(&self) -> Option<String> {
+        self.role
+            .as_deref()
+            .map(|role| self.redact_for_display(role))
     }
 
     /// The client to send later requests with.
@@ -131,7 +168,7 @@ impl ModelSwitch {
 
     /// `<provider>/<model>`, safe to show.
     pub fn label(&self) -> String {
-        redact(&self.bound.label())
+        self.redact_for_display(&self.bound.label())
     }
 
     /// The role this switch was asked for through, if any.
@@ -154,7 +191,7 @@ impl fmt::Debug for ModelSwitch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ModelSwitch")
             .field("target", &self.label())
-            .field("role", &self.role)
+            .field("role", &self.display_role())
             .finish()
     }
 }
@@ -188,7 +225,7 @@ impl fmt::Display for SessionModel {
 }
 
 /// Outcome of applying a [`ModelSwitch`] to the running agent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ModelSwitchOutcome {
     /// The session now runs on this model. `prewalk_cancelled` is true when
     /// a prewalk handoff that had not happened yet was given up.
@@ -201,16 +238,50 @@ pub enum ModelSwitchOutcome {
     Rejected { reason: String },
 }
 
+impl fmt::Debug for ModelSwitchOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Switched {
+                current,
+                role,
+                prewalk_cancelled,
+            } => f
+                .debug_struct("Switched")
+                .field("current", current)
+                .field("role", &role.as_deref().map(redact))
+                .field("prewalk_cancelled", prewalk_cancelled)
+                .finish(),
+            Self::Rejected { reason } => f
+                .debug_struct("Rejected")
+                .field("reason", &redact(reason))
+                .finish(),
+        }
+    }
+}
+
 /// One entry of the `/model` list or picker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ModelChoice {
     /// What to pass to `/model` to pick this entry: a role name or
-    /// `<provider>/<model>`.
+    /// `<provider>/<model>`, exactly as configured.
     pub spec: String,
+    /// `spec` as shown to the user, with credential-shaped text and
+    /// configured provider values replaced by `<redacted>`.
+    pub display: String,
     /// Short description shown next to `spec`.
     pub detail: String,
     /// True when the session runs on this entry now.
     pub current: bool,
+}
+
+impl fmt::Debug for ModelChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelChoice")
+            .field("display", &self.display)
+            .field("detail", &self.detail)
+            .field("current", &self.current)
+            .finish()
+    }
 }
 
 /// Load the config that roles and provider references resolve against.
@@ -239,14 +310,20 @@ pub fn resolve_model_switch(
     if let Some(config) = config {
         if !spec.contains('/') && is_role_like(spec) {
             match config.resolve_role(spec) {
-                Ok(Some(resolved)) => return bind(resolved, Some(spec.to_string())),
+                Ok(Some(resolved)) => {
+                    return bind(resolved, Some(spec.to_string())).map(|switch| {
+                        switch.with_display_secrets(provider_secret_values(Some(config)))
+                    });
+                }
                 Ok(None) => {}
                 Err(error) => return Err(role_error(error)),
             }
         } else if let Some((provider, _)) = spec.split_once('/') {
             if config.providers.iter().any(|p| p.provider == provider) {
                 let resolved = config.resolve_model_ref(spec).map_err(role_error)?;
-                return bind(resolved, None);
+                return bind(resolved, None).map(|switch| {
+                    switch.with_display_secrets(provider_secret_values(Some(config)))
+                });
             }
         }
     } else if spec.contains('/') {
@@ -262,6 +339,7 @@ pub fn resolve_model_switch(
     }
 
     bare_model(spec, current)
+        .map(|switch| switch.with_display_secrets(provider_secret_values(config)))
 }
 
 fn bind(resolved: ResolvedModel, role: Option<String>) -> Result<ModelSwitch, ModelSwitchError> {
@@ -270,6 +348,7 @@ fn bind(resolved: ResolvedModel, role: Option<String>) -> Result<ModelSwitch, Mo
     Ok(ModelSwitch {
         bound,
         role,
+        display_secrets: secrets.iter().map(|(_, value)| value.clone()).collect(),
         secrets,
     })
 }
@@ -358,6 +437,7 @@ pub fn model_choices(
     let Some(config) = config else {
         return Vec::new();
     };
+    let secrets = provider_secret_values(Some(config));
     let mut choices = Vec::new();
     for role in config.roles.names() {
         let target = config.resolve_role(&role).ok().flatten();
@@ -372,8 +452,9 @@ pub fn model_choices(
             None => ("role (cannot be resolved)".to_string(), false),
         };
         choices.push(ModelChoice {
-            spec: redact(&role),
-            detail: redact(&detail),
+            display: redact_with(&role, &secrets),
+            spec: role,
+            detail: redact_with(&detail, &secrets),
             current: current_here,
         });
     }
@@ -385,10 +466,19 @@ pub fn model_choices(
         }
         seen.push(key);
         let spec = format!("{}/{}", provider.provider, provider.model);
+        // Two entries for the same provider and model with different
+        // settings cannot be told apart by this reference: leave it out.
+        if matches!(
+            config.resolve_model_ref(&spec),
+            Err(crate::config::roles::RoleError::AmbiguousProvider { .. })
+        ) {
+            continue;
+        }
         let is_current =
             current.is_some_and(|c| c.provider == provider.provider && c.model == provider.model);
         choices.push(ModelChoice {
-            spec: redact(&spec),
+            display: redact_with(&spec, &secrets),
+            spec,
             detail: "configured provider".to_string(),
             current: is_current,
         });
@@ -397,17 +487,21 @@ pub fn model_choices(
 }
 
 /// Text shown by `/model` without an argument, when no picker is opened.
-pub fn format_model_listing(current: Option<&SessionModel>, choices: &[ModelChoice]) -> String {
+pub fn format_model_listing(
+    current: Option<&SessionModel>,
+    choices: &[ModelChoice],
+    secrets: &[String],
+) -> String {
     let mut lines = Vec::new();
     match current {
         Some(current) => {
             let role = choices
                 .iter()
                 .find(|choice| choice.current && !choice.spec.contains('/'))
-                .map(|choice| format!(" (role {})", choice.spec));
+                .map(|choice| format!(" (role {})", choice.display));
             lines.push(format!(
                 "Current model: {}{}",
-                redact(&current.label()),
+                redact_with(&current.label(), secrets),
                 role.unwrap_or_default()
             ));
         }
@@ -419,7 +513,10 @@ pub fn format_model_listing(current: Option<&SessionModel>, choices: &[ModelChoi
         lines.push("Available:".to_string());
         for choice in choices {
             let marker = if choice.current { "*" } else { " " };
-            lines.push(format!("  {marker} {:<40} {}", choice.spec, choice.detail));
+            lines.push(format!(
+                "  {marker} {:<40} {}",
+                choice.display, choice.detail
+            ));
         }
     }
     lines.push(format!(
@@ -660,6 +757,10 @@ mod tests {
 
     #[test]
     fn unknown_providers_roles_and_missing_credentials_fail_without_fallback() {
+        // A key exported by the user would otherwise fill the missing
+        // credential from the user-environment snapshot.
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let _env = crate::config::test_env::UserEnvGuard::enter(&[]);
         let cfg = sample();
         let cur = current("openai", "gpt-4o");
 
@@ -714,7 +815,7 @@ mod tests {
         assert!(choices[0].current, "role fast is openai/gpt-4o-mini");
         assert!(!choices[2].current);
 
-        let text = format_model_listing(Some(&now), &choices);
+        let text = format_model_listing(Some(&now), &choices, &[]);
         assert!(
             text.contains("Current model: openai/gpt-4o-mini (role fast)"),
             "{text}"
@@ -727,14 +828,14 @@ mod tests {
             model: "qwen3:8b".to_string(),
         };
         let choices = model_choices(Some(&cfg), Some(&now));
-        let text = format_model_listing(Some(&now), &choices);
+        let text = format_model_listing(Some(&now), &choices, &[]);
         assert!(
             text.contains("Current model: ollama/qwen3:8b (role local)"),
             "{text}"
         );
 
         assert!(model_choices(None, None).is_empty());
-        let text = format_model_listing(None, &[]);
+        let text = format_model_listing(None, &[], &[]);
         assert!(text.contains("Current model: unknown"), "{text}");
     }
 
@@ -804,5 +905,69 @@ mod tests {
             values.contains(&"http://127.0.0.1:11434".to_string()),
             "{values:?}"
         );
+    }
+
+    #[test]
+    fn choices_keep_the_real_target_apart_from_the_redacted_label() {
+        let cfg = config(
+            vec![provider("openai", "gpt-4o", &[("OPENAI_API_KEY", SECRET)])],
+            &[
+                ("sk-prod", "openai/gpt-4o-mini"),
+                ("ghp_fast", "openai/gpt-4.1"),
+            ],
+        );
+        let choices = model_choices(Some(&cfg), None);
+        let specs: Vec<&str> = choices.iter().map(|c| c.spec.as_str()).collect();
+        assert_eq!(specs, vec!["ghp_fast", "sk-prod", "openai/gpt-4o"]);
+        for choice in &choices[..2] {
+            assert_eq!(choice.display, "<redacted>", "{choice:?}");
+            let debug = format!("{choice:?}");
+            assert!(!debug.contains(&choice.spec), "{debug}");
+        }
+        let text = format_model_listing(None, &choices, &[]);
+        assert!(!text.contains("sk-prod"), "{text}");
+        assert!(!text.contains("ghp_fast"), "{text}");
+
+        // The real target still resolves to the role.
+        let cur = current("openai", "gpt-4o");
+        let switch = resolve_model_switch(Some(&cfg), &choices[1].spec, Some(&cur)).unwrap();
+        assert_eq!(switch.role(), Some("sk-prod"));
+        assert_eq!(switch.model(), "gpt-4o-mini");
+    }
+
+    #[test]
+    fn ambiguous_provider_models_are_left_out_of_the_choices() {
+        let cfg = config(
+            vec![
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", SECRET)]),
+                provider(
+                    "openai",
+                    "gpt-4o",
+                    &[("OPENAI_API_KEY", "sk-other-key-0123456789")],
+                ),
+                provider("ollama", "qwen3:8b", &[]),
+            ],
+            &[],
+        );
+        let specs: Vec<String> = model_choices(Some(&cfg), None)
+            .into_iter()
+            .map(|c| c.spec)
+            .collect();
+        assert!(!specs.contains(&"openai/gpt-4o".to_string()), "{specs:?}");
+        assert!(specs.contains(&"ollama/qwen3:8b".to_string()), "{specs:?}");
+
+        // Two entries that agree are still offered.
+        let same = config(
+            vec![
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", SECRET)]),
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", SECRET)]),
+            ],
+            &[],
+        );
+        let specs: Vec<String> = model_choices(Some(&same), None)
+            .into_iter()
+            .map(|c| c.spec)
+            .collect();
+        assert_eq!(specs, vec!["openai/gpt-4o"]);
     }
 }

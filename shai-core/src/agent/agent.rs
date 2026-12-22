@@ -1064,11 +1064,32 @@ impl AgentCore {
             prewalk_cancelled = prewalk.cancel();
         }
 
-        let current = SessionModel {
+        // Remember the new model, so it is reported even while the next
+        // step holds the brain.
+        *self.last_session_model.lock().unwrap() = Some(SessionModel {
             provider: switch.provider().to_string(),
             model: switch.model().to_string(),
+        });
+
+        // What is shown or logged never carries a configured provider
+        // value, even one without a known key prefix. The model the brain
+        // sends with requests is unchanged.
+        let mut known: Vec<String> = switch.display_secrets().to_vec();
+        for (_, value) in &self.redaction_secrets {
+            if !known.contains(value) {
+                known.push(value.clone());
+            }
+        }
+        let shown = |text: &str| crate::config::model_switch::redact_with(text, &known);
+        let current = SessionModel {
+            provider: shown(switch.provider()),
+            model: shown(switch.model()),
         };
-        let role = switch.role().map(str::to_string);
+        let previous = previous.map(|previous| SessionModel {
+            provider: shown(&previous.provider),
+            model: shown(&previous.model),
+        });
+        let role = switch.role().map(&shown);
         let _ = self
             .emit_event(AgentEvent::SessionModelChanged {
                 provider: current.provider.clone(),
@@ -1265,7 +1286,11 @@ mod model_switch_tests {
 
         let current = controller.current_model().await.unwrap().unwrap();
         assert_eq!(current.label(), "next/next-model");
-        let snapshot = controller.current_client_snapshot().unwrap();
+        let crate::agent::protocol::CurrentClientState::Client(snapshot) =
+            controller.current_client_state()
+        else {
+            panic!("client readable")
+        };
         assert_eq!(snapshot.1, "next-model");
 
         // Trace preserved.
@@ -1546,5 +1571,121 @@ mod model_switch_tests {
             notice,
             "model: switched to openai/gpt-4o (role fast), the conversation continues there"
         );
+    }
+
+    #[tokio::test]
+    async fn a_configured_key_without_a_known_prefix_is_redacted_everywhere_shown() {
+        use crate::agent::AgentEventHandler;
+        use crate::config::config::ShaiConfig;
+        use crate::config::model_switch::resolve_model_switch;
+
+        const KEY: &str = "my-unprefixed-secret-value-999";
+        let config: ShaiConfig = serde_json::from_str(&format!(
+            r#"{{"providers":[
+                {{"provider":"openai","env_vars":{{"OPENAI_API_KEY":"sk-start-key-11111"}},"model":"gpt-4o","tool_method":"FunctionCall"}},
+                {{"provider":"openai_compatible","env_vars":{{"OPENAI_COMPATIBLE_API_KEY":"{KEY}","OPENAI_COMPATIBLE_BASE_URL":"http://127.0.0.1:9/v1"}},"model":"custom","tool_method":"FunctionCall"}}
+            ],"selected_provider":0}}"#
+        ))
+        .unwrap();
+        let script = Script::new(vec![text("answer")]);
+        let cur = (script.client(START), "start-model".to_string());
+        let switch = resolve_model_switch(Some(&config), KEY, Some(&cur)).unwrap();
+        // The model sent with requests is the one the user named.
+        assert_eq!(switch.model(), KEY);
+        assert!(!switch.label().contains(KEY), "{}", switch.label());
+        assert!(switch.label().contains("<redacted>"), "{}", switch.label());
+        let debug = format!("{switch:?}");
+        assert!(!debug.contains(KEY), "{debug}");
+
+        let mut agent = agent_on(&script);
+        let controller = agent.controller();
+        let mut events = agent.watch();
+        let handle = tokio::spawn(async move { agent.run().await });
+        wait_for(&mut events, paused).await;
+        let outcome = controller.switch_model(switch).await.unwrap();
+        let debug = format!("{outcome:?}");
+        assert!(!debug.contains(KEY), "{debug}");
+        match &outcome {
+            ModelSwitchOutcome::Switched { current, .. } => {
+                assert!(!current.model.contains(KEY), "{}", current.model);
+            }
+            other => panic!("expected switched, got {other:?}"),
+        }
+        // The brain still sends the model the user named.
+        let sent = controller.current_model().await.unwrap().unwrap();
+        assert_eq!(sent.model, KEY);
+
+        let seen = wait_for(&mut events, |e| {
+            matches!(e, AgentEvent::SessionModelChanged { .. })
+        })
+        .await;
+        let event = seen
+            .into_iter()
+            .find(|e| matches!(e, AgentEvent::SessionModelChanged { .. }))
+            .unwrap();
+        let notice = crate::agent::notice_text(&event).unwrap();
+        assert!(!notice.contains(KEY), "{notice}");
+        assert!(notice.contains("<redacted>"), "{notice}");
+        let debug = format!("{event:?}");
+        assert!(!debug.contains(KEY), "{debug}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.log");
+        let logger =
+            crate::agent::output::FileEventLogger::new(path.to_string_lossy().into_owned());
+        logger.handle_event(event).await;
+        let logged = std::fs::read_to_string(&path).unwrap();
+        assert!(logged.contains("SessionModelChanged"), "{logged}");
+        assert!(!logged.contains(KEY), "{logged}");
+
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn session_model_reports_the_new_model_while_the_next_turn_holds_the_brain() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let script = Script::with_replies(vec![crate::agent::scripted_llm::Reply::After(
+            gate.clone(),
+            Box::new(text("late answer")),
+        )]);
+        let (mut agent, controller, mut events) = start(&script).await;
+        let handle = tokio::spawn(async move { agent.run().await });
+        wait_for(&mut events, paused).await;
+        // Cache the model before the switch.
+        assert_eq!(
+            controller.current_model().await.unwrap().unwrap().label(),
+            "start/start-model"
+        );
+
+        let outcome = controller
+            .switch_model(ModelSwitch::new(script.client(NEXT), "next-model"))
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ModelSwitchOutcome::Switched { .. }));
+
+        // The first request after the switch, with no model query in between.
+        controller
+            .send_user_input("hello".to_string())
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while script.served().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(
+            controller.current_client_state(),
+            crate::agent::protocol::CurrentClientState::Busy
+        ));
+        assert_eq!(
+            controller.current_model().await.unwrap().unwrap().label(),
+            "next/next-model"
+        );
+
+        gate.notify_one();
+        wait_for(&mut events, paused).await;
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
     }
 }

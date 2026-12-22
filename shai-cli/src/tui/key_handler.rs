@@ -37,11 +37,19 @@ impl App<'_> {
                     .modifiers
                     .contains(crossterm::event::KeyModifiers::CONTROL);
                 match key_event.code {
-                    KeyCode::PageUp => {
+                    // While the model picker is open and no permission
+                    // prompt is waiting, PageUp/PageDown move its selection.
+                    KeyCode::PageUp
+                        if self.ui_state.model_picker.is_none()
+                            || self.permission_prompt_open() =>
+                    {
                         self.renderer.history_mut().scroll_up(3);
                         return Ok(());
                     }
-                    KeyCode::PageDown => {
+                    KeyCode::PageDown
+                        if self.ui_state.model_picker.is_none()
+                            || self.permission_prompt_open() =>
+                    {
                         self.renderer.history_mut().scroll_down(3);
                         return Ok(());
                     }
@@ -156,6 +164,14 @@ impl App<'_> {
         Ok(())
     }
 
+    /// True while a permission prompt is waiting for an answer.
+    fn permission_prompt_open(&self) -> bool {
+        matches!(
+            self.ui_state.modal_state,
+            AppModalState::PermissionModal { .. }
+        )
+    }
+
     async fn handle_model_picker_key(
         &mut self,
         key_event: crossterm::event::KeyEvent,
@@ -193,7 +209,8 @@ impl App<'_> {
             return self.handle_agent_picker_key(key_event).await;
         }
 
-        if self.ui_state.model_picker.is_some() {
+        // A permission prompt is answered before the model picker sees keys.
+        if self.ui_state.model_picker.is_some() && !self.permission_prompt_open() {
             return self.handle_model_picker_key(key_event).await;
         }
 
@@ -640,7 +657,17 @@ impl App<'_> {
                     picker.draw(frame, picker_area);
                 }
 
-                if let Some(ref mut picker) = self.ui_state.model_picker {
+                // A waiting permission prompt is drawn instead of the picker.
+                let permission_open = matches!(
+                    self.ui_state.modal_state,
+                    AppModalState::PermissionModal { .. }
+                );
+                if let Some(picker) = self
+                    .ui_state
+                    .model_picker
+                    .as_mut()
+                    .filter(|_| !permission_open)
+                {
                     let picker_area = Rect {
                         x: 2,
                         y: 1,
