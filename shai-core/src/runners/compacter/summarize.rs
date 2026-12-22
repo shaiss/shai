@@ -126,6 +126,7 @@ pub enum SummarizeFailure {
     RequestFailed,
     EmptySummary,
     NotSmaller,
+    WindowTooSmall,
 }
 
 impl SummarizeFailure {
@@ -148,6 +149,9 @@ impl SummarizeFailure {
             SummarizeFailure::EmptySummary => "summarizer returned an empty summary".to_string(),
             SummarizeFailure::NotSmaller => {
                 "summary was not smaller than the replaced messages".to_string()
+            }
+            SummarizeFailure::WindowTooSmall => {
+                "context window too small for a summarizer request".to_string()
             }
         };
         bound_reason(&raw, known_secrets)
@@ -327,53 +331,103 @@ pub fn summary_max_tokens(max_context_tokens: Option<usize>) -> u32 {
     }
 }
 
+/// Upper bound on how much delimiter escaping can expand text: each '<' or
+/// '>' becomes a four-character entity, so escaped text is at most four
+/// times as long as the original.
+const ESCAPE_EXPANSION_BOUND: usize = 4;
+
+/// Smallest transcript chunk worth sending: more than the truncation marker,
+/// so a request always carries real transcript content.
+const MIN_USEFUL_CHUNK_CHARS: usize = TRUNCATION_MARKER.len() + 64;
+
 /// Characters reserved for everything in a summarizer request other than the
-/// transcript chunk: the system prompt, the message framing, a prior summary,
-/// the focus text (bounded by MAX_FOCUS_CHARS plus escaping, which can expand
-/// a character to a few), and a margin for message overhead.
-///
-/// A prior summary is at most the stored summary bound and, for a configured
-/// window, at most what the previous call could produce within its output
-/// limit, so the reserve scales down for small windows.
-fn prompt_overhead_chars(max_context_tokens: usize) -> usize {
+/// transcript chunk and the prior summary: the system prompt, the message
+/// framing, and the focus text (bounded by MAX_FOCUS_CHARS, allowing for
+/// delimiter escaping).
+fn fixed_overhead_chars() -> usize {
     const FRAMING_CHARS: usize = 512;
-    let prior_summary_chars = MAX_SUMMARY_OUTPUT_CHARS.min(
-        (summary_max_tokens(Some(max_context_tokens)) as usize)
-            .saturating_mul(CHARS_PER_TOKEN_ESTIMATE),
-    );
-    SUMMARY_SYSTEM_PROMPT.len() + prior_summary_chars + 2 * MAX_FOCUS_CHARS + FRAMING_CHARS
+    SUMMARY_SYSTEM_PROMPT.len() + ESCAPE_EXPANSION_BOUND * MAX_FOCUS_CHARS + FRAMING_CHARS
 }
 
-/// Characters available for the transcript chunk in one summarizer request:
-/// the window minus the requested output and the prompt overhead.
-pub fn available_input_chars(max_context_tokens: usize) -> usize {
+/// Characters available for the transcript chunk and the prior summary in
+/// one summarizer request: the window minus the requested output and the
+/// fixed overhead.
+fn request_room_chars(max_context_tokens: usize) -> usize {
     let window_chars = max_context_tokens.saturating_mul(CHARS_PER_TOKEN_ESTIMATE);
     let output_chars = (summary_max_tokens(Some(max_context_tokens)) as usize)
         .saturating_mul(CHARS_PER_TOKEN_ESTIMATE);
     window_chars
         .saturating_sub(output_chars)
-        .saturating_sub(prompt_overhead_chars(max_context_tokens))
+        .saturating_sub(fixed_overhead_chars())
+}
+
+/// Upper bound on the escaped length of a prior summary of len bytes.
+fn escaped_bound(len: usize) -> usize {
+    len.saturating_mul(ESCAPE_EXPANSION_BOUND)
+}
+
+/// Characters available for the transcript chunk in one summarizer request
+/// once the (escaped) prior summary is reserved as well.
+pub fn available_input_chars(max_context_tokens: usize, prior_summary: Option<&str>) -> usize {
+    let prior = prior_summary.map_or(0, |p| escaped_bound(p.len()));
+    request_room_chars(max_context_tokens).saturating_sub(prior) / ESCAPE_EXPANSION_BOUND
+}
+
+/// Fit a prior summary into the request room of a configured window.
+///
+/// Returns the prior summary unchanged when the chunk plus the prior summary
+/// leaves room for a useful chunk, otherwise a prefix of it (cut on a
+/// character boundary) short enough to leave that room. Returns None when
+/// even an empty prior summary leaves no room for a useful chunk.
+fn fit_prior_summary(
+    max_context_tokens: usize,
+    prior_summary: Option<String>,
+) -> Option<Option<String>> {
+    let room = request_room_chars(max_context_tokens);
+    let needed = MIN_USEFUL_CHUNK_CHARS * ESCAPE_EXPANSION_BOUND;
+    if room < needed {
+        return None;
+    }
+    let prior_room = room - needed;
+    Some(match prior_summary {
+        Some(prev) if escaped_bound(prev.len()) > prior_room => {
+            let cut = truncate_utf8(&prev, prior_room / ESCAPE_EXPANSION_BOUND)
+                .trim_end()
+                .to_string();
+            if cut.is_empty() {
+                None
+            } else {
+                Some(cut)
+            }
+        }
+        other => other,
+    })
 }
 
 /// Per-chunk character budget for the summarizer.
 ///
 /// With a configured window, the budget is about half the window, kept within
 /// MIN_CHUNK_CHARS..=MAX_CHUNK_CHARS only while the window has room, and never
-/// above the input room left after reserving the requested output and the
-/// prompt overhead. So for small windows a chunk plus that overhead fits in
-/// the window.
-pub fn chunk_char_budget(max_context_tokens: Option<usize>) -> usize {
+/// above the input room left after reserving the requested output, the fixed
+/// prompt overhead, and the actual prior summary (allowing for delimiter
+/// escaping). Returns None when a configured window leaves no room for a
+/// useful chunk, so compaction fails instead of sending fragments.
+pub fn chunk_char_budget(
+    max_context_tokens: Option<usize>,
+    prior_summary: Option<&str>,
+) -> Option<usize> {
     match max_context_tokens {
         Some(max_ctx) if max_ctx > 0 => {
-            let available = available_input_chars(max_ctx);
+            let available = available_input_chars(max_ctx, prior_summary);
+            if available < MIN_USEFUL_CHUNK_CHARS {
+                return None;
+            }
             // Roughly half the context window in characters, clamped to safe bounds.
             let half_window_chars = max_ctx.saturating_mul(CHARS_PER_TOKEN_ESTIMATE) / 2;
             let desired = half_window_chars.clamp(MIN_CHUNK_CHARS, MAX_CHUNK_CHARS);
-            // Never above the input room that is left; at least one character
-            // so that chunking always makes progress.
-            desired.min(available).max(1)
+            Some(desired.min(available))
         }
-        _ => DEFAULT_CHUNK_CHARS,
+        _ => Some(DEFAULT_CHUNK_CHARS),
     }
 }
 
@@ -877,6 +931,14 @@ pub async fn summarize_trace(
         let clean = redact_text(prev, &redactor, params.display_secrets);
         truncate_utf8(&clean, MAX_SUMMARY_OUTPUT_CHARS).to_string()
     });
+    // Keep the prior summary within the room of a configured window, so a
+    // summary restored from a larger window cannot push requests past it.
+    let redacted_prior = match params.config.max_context_tokens {
+        Some(max_ctx) if max_ctx > 0 => {
+            fit_prior_summary(max_ctx, redacted_prior).ok_or(SummarizeFailure::WindowTooSmall)?
+        }
+        _ => redacted_prior,
+    };
     let clean_focus = sanitize_focus(params.focus, &redactor, params.display_secrets);
 
     // Redact every middle message in full BEFORE chunking or cutting.
@@ -890,7 +952,8 @@ pub async fn summarize_trace(
         return Err(SummarizeFailure::NothingToCompact);
     }
 
-    let budget = chunk_char_budget(params.config.max_context_tokens);
+    let budget = chunk_char_budget(params.config.max_context_tokens, redacted_prior.as_deref())
+        .ok_or(SummarizeFailure::WindowTooSmall)?;
     let chunks = chunk_redacted_entries(&entries, budget, MAX_CHUNKS_PER_COMPACTION);
     if chunks.is_empty() {
         return Err(SummarizeFailure::NothingToCompact);
@@ -910,8 +973,23 @@ pub async fn summarize_trace(
             return Err(SummarizeFailure::TimedOut(timeout_secs));
         }
 
+        // Later chunks carry the summary produced so far, which can be
+        // longer than the prior summary the budget was computed from. Bound
+        // it to the room left for a chunk of this size.
+        let sent_summary = match params.config.max_context_tokens {
+            Some(max_ctx) if max_ctx > 0 => {
+                let room = request_room_chars(max_ctx).saturating_sub(escaped_bound(chunk.len()));
+                running_summary.as_deref().map(|prev| {
+                    truncate_utf8(prev, room / ESCAPE_EXPANSION_BOUND)
+                        .trim_end()
+                        .to_string()
+                })
+            }
+            _ => running_summary.clone(),
+        };
+
         let user_content = build_summary_user_message(
-            running_summary.as_deref(),
+            sent_summary.as_deref(),
             clean_focus.as_deref(),
             chunk,
             chunk_idx,
@@ -1612,32 +1690,79 @@ mod tests {
         assert_eq!(summary_max_tokens(Some(128_000)), SUMMARY_MAX_TOKENS);
     }
 
+    /// Worst-case escaped length of a request's user content for a chunk and
+    /// a prior summary, plus the system prompt, focus, framing, and output.
+    fn worst_case_request_chars(
+        window: usize,
+        chunk_budget: usize,
+        prior_summary: Option<&str>,
+    ) -> usize {
+        let prior = prior_summary.map_or(0, |p| escaped_bound(p.len()));
+        fixed_overhead_chars()
+            + prior
+            + escaped_bound(chunk_budget)
+            + summary_max_tokens(Some(window)) as usize * CHARS_PER_TOKEN_ESTIMATE
+    }
+
     #[test]
     fn chunk_budget_fits_small_windows_with_overhead() {
-        for window in [512usize, 1_000, 2_048, 4_096, 8_000, 16_384] {
-            let budget = chunk_char_budget(Some(window));
-            assert!(budget >= 1, "window {window}");
-            let available = available_input_chars(window);
-            if available > 0 {
-                assert!(
-                    budget <= available,
-                    "window {window}: chunk {budget} exceeds available input {available}"
-                );
-            } else {
-                // No room is left only for windows too small to hold the
-                // summarizer prompt itself; keep the budget minimal.
-                assert_eq!(budget, 1, "window {window}");
-                continue;
-            }
-            let out_chars = summary_max_tokens(Some(window)) as usize * CHARS_PER_TOKEN_ESTIMATE;
-            let total = budget + prompt_overhead_chars(window) + out_chars;
+        for window in [2_048usize, 4_096, 8_000, 16_384] {
+            let budget = chunk_char_budget(Some(window), None)
+                .unwrap_or_else(|| panic!("window {window} has room for a chunk"));
+            assert!(budget >= MIN_USEFUL_CHUNK_CHARS, "window {window}");
+            assert!(
+                budget <= available_input_chars(window, None),
+                "window {window}"
+            );
+            let total = worst_case_request_chars(window, budget, None);
             assert!(
                 total <= window * CHARS_PER_TOKEN_ESTIMATE,
                 "window {window}: chunk {budget} + overhead does not fit ({total})"
             );
         }
         // Large windows keep the previous bounds.
-        assert_eq!(chunk_char_budget(Some(128_000)), MAX_CHUNK_CHARS);
-        assert_eq!(chunk_char_budget(None), DEFAULT_CHUNK_CHARS);
+        assert_eq!(
+            chunk_char_budget(Some(128_000), None),
+            Some(MAX_CHUNK_CHARS)
+        );
+        assert_eq!(chunk_char_budget(None, None), Some(DEFAULT_CHUNK_CHARS));
+    }
+
+    #[test]
+    fn zero_input_room_windows_are_rejected() {
+        for window in [1usize, 256, 512, 1_000] {
+            assert_eq!(
+                chunk_char_budget(Some(window), None),
+                None,
+                "window {window} leaves no room for a useful chunk"
+            );
+            assert_eq!(fit_prior_summary(window, None), None, "window {window}");
+        }
+    }
+
+    #[test]
+    fn large_restored_prior_summary_fits_smaller_window() {
+        let prior = "p".repeat(MAX_SUMMARY_OUTPUT_CHARS);
+        for window in [4_096usize, 8_000, 16_384, 32_000] {
+            let fitted = fit_prior_summary(window, Some(prior.clone()))
+                .unwrap_or_else(|| panic!("window {window} has room"));
+            let budget = chunk_char_budget(Some(window), fitted.as_deref())
+                .unwrap_or_else(|| panic!("window {window} has room for a chunk"));
+            assert!(budget >= MIN_USEFUL_CHUNK_CHARS, "window {window}");
+            let total = worst_case_request_chars(window, budget, fitted.as_deref());
+            assert!(
+                total <= window * CHARS_PER_TOKEN_ESTIMATE,
+                "window {window}: chunk {budget} + prior summary does not fit ({total})"
+            );
+        }
+        // A window with room keeps a 16000-character prior summary whole.
+        let fitted = fit_prior_summary(128_000, Some(prior.clone())).unwrap();
+        assert_eq!(fitted.as_deref(), Some(prior.as_str()));
+        // Escaped prior summaries are reserved at their worst-case length.
+        let tags = "<focus>".repeat(100);
+        assert!(
+            available_input_chars(32_000, Some(&tags))
+                <= available_input_chars(32_000, Some(&"x".repeat(tags.len())))
+        );
     }
 }

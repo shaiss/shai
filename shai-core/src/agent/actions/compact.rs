@@ -20,6 +20,7 @@ use crate::runners::compacter::summarize::{
     estimate_trace_tokens, next_backoff_floor, should_auto_summarize, split_trace_safely,
     summarize_trace, CompactionTrigger, SummarizeFailure, SummarizeParams, SummarizeSuccess,
 };
+use openai_dive::v1::resources::chat::ChatMessage;
 
 /// Processing phase name while LLM context compaction is running.
 pub(crate) const COMPACTION_TASK: &str = "context_compaction";
@@ -171,6 +172,24 @@ impl AgentCore {
         Ok(())
     }
 
+    /// Context size for compaction decisions.
+    ///
+    /// With a provider usage report, this is the report plus the estimated
+    /// growth of the trace since the snapshot that request sent. The report
+    /// includes the system prompt, tool schemas, and framing, which the trace
+    /// estimate does not, so growth is measured as a delta between estimates
+    /// rather than by comparing the estimate with the report. Without a
+    /// report, the estimate of the current trace is used.
+    pub(crate) fn effective_context_tokens(&self, trace: &[ChatMessage]) -> usize {
+        let estimate = estimate_trace_tokens(trace);
+        match self.last_context_tokens {
+            Some(reported) => reported.saturating_add(
+                estimate.saturating_sub(self.last_context_trace_estimate.unwrap_or(estimate)),
+            ),
+            None => estimate,
+        }
+    }
+
     /// Check whether threshold-based automatic summarization should run before
     /// the next brain step, and start it if due.
     ///
@@ -179,9 +198,7 @@ impl AgentCore {
     pub(crate) async fn maybe_start_auto_compaction(&mut self) -> bool {
         let config = self.tool_ctx.compaction_config.clone();
         let trace = self.tool_ctx.trace.read().await.clone();
-        let current_tokens = self
-            .last_context_tokens
-            .unwrap_or_else(|| estimate_trace_tokens(&trace));
+        let current_tokens = self.effective_context_tokens(&trace);
 
         if !should_auto_summarize(
             &config,
@@ -236,9 +253,7 @@ impl AgentCore {
         self.overflow_retry_used = true;
 
         let trace = self.tool_ctx.trace.read().await.clone();
-        let current_tokens = self
-            .last_context_tokens
-            .unwrap_or_else(|| estimate_trace_tokens(&trace));
+        let current_tokens = self.effective_context_tokens(&trace);
 
         self.pending_overflow_error = Some(original_error);
         match self
@@ -279,9 +294,7 @@ impl AgentCore {
         }
 
         let trace = self.tool_ctx.trace.read().await.clone();
-        let current_tokens = self
-            .last_context_tokens
-            .unwrap_or_else(|| estimate_trace_tokens(&trace));
+        let current_tokens = self.effective_context_tokens(&trace);
 
         match self
             .start_compaction(CompactionTrigger::Manual, current_tokens, focus)
@@ -343,6 +356,7 @@ impl AgentCore {
                     *trace_guard = success.new_trace;
                 }
                 self.last_context_tokens = Some(success.tokens_after_estimate);
+                self.last_context_trace_estimate = Some(success.tokens_after_estimate);
                 self.auto_compact_backoff_until_tokens = None;
                 self.pending_overflow_error = None;
 
@@ -541,20 +555,24 @@ mod tests {
             } => {
                 assert_eq!(*trigger, CompactionTrigger::Auto);
                 assert!(*messages_after < *messages_before);
-                assert_eq!(*tokens_before, 3_300);
+                // The report (3300) plus the estimated growth of the trace since the
+                // snapshot that report's request sent (the assistant message and the
+                // tool result appended after it).
+                assert_eq!(*tokens_before, 3_322);
             }
             _ => unreachable!(),
         }
 
         let served = script.served();
-        // 3 brain steps, 2 summarizer calls (the small window's chunk budget
-        // splits this middle into two chunks), 1 brain step after compaction.
-        assert_eq!(served.len(), 6);
-        // Requests 3 and 4 are the summarizer calls: zero tools!
-        assert!(served[3].tools.is_empty());
-        assert!(served[4].tools.is_empty());
+        // 3 brain steps, 4 summarizer calls (the small window's chunk budget
+        // splits this middle into four chunks), 1 brain step after compaction.
+        assert_eq!(served.len(), 8);
+        // Requests 3 to 6 are the summarizer calls: zero tools!
+        for req in &served[3..7] {
+            assert!(req.tools.is_empty());
+        }
         // The brain step after compaction sees the User summary right after system prompt.
-        assert!(is_summary_message(&served[5].messages[1]).is_some());
+        assert!(is_summary_message(&served[7].messages[1]).is_some());
     }
 
     #[tokio::test]
@@ -1073,9 +1091,11 @@ mod tests {
 
     #[tokio::test]
     async fn non_shrinking_backoff_prevents_auto_compaction_loop() {
-        // Step 1 reports 850 tokens (>= 800) -> auto-compaction runs and returns a huge non-shrinking summary -> fails + sets backoff.
+        // Step 1 reports 850 tokens (>= 800) -> auto-compaction is attempted.
+        // The 1000-token window leaves no room for a summarizer request, so
+        // the attempt fails before any request is sent and sets backoff.
         // Step 2 (after failure) runs brain step, returns tool call with 850 tokens -> backoff prevents re-triggering!
-        // Step 3 runs brain step directly and finishes.
+        // The turn finishes. No summarizer call is served.
         let script = Script::with_replies(vec![
             Reply::WithUsage {
                 message: call("todo_read", serde_json::json!({})),
@@ -1121,7 +1141,13 @@ mod tests {
             fail_count, 1,
             "backoff must prevent repeated compaction attempts"
         );
-        assert_eq!(script.served().len(), 4);
+        assert!(seen.iter().any(|e| matches!(
+            e,
+            AgentEvent::ContextSummarizeFailed { reason, .. }
+                if reason.contains("context window too small")
+        )));
+        assert_eq!(script.served().len(), 2, "two brain steps, no summarizer");
+        assert!(script.served().iter().all(|r| !r.tools.is_empty()));
     }
 
     #[tokio::test]
@@ -1412,8 +1438,8 @@ mod tests {
         assert_eq!(start.served().len(), 0, "original client must not be used");
         assert_eq!(
             next.served().len(),
-            4,
-            "brain step, two summarizer chunks, brain step"
+            6,
+            "brain step, four summarizer chunks, brain step"
         );
         assert!(
             next.served()[1].tools.is_empty(),
@@ -1780,6 +1806,17 @@ mod tests {
         let seen = wait_for(&mut events, is_paused).await;
         assert!(seen.iter().any(is_paused), "agent must return to Paused");
 
+        // The in-flight summarizer request must actually be dropped, not
+        // left pending. Poll with a bound so the check cannot hang.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "LoadTrace must drop the in-flight summarizer request"
+        );
+
         // Late completion from the canceled run (the first compaction run).
         tx.send(InternalAgentEvent::CompactionCompleted {
             run_id: 1,
@@ -1821,5 +1858,81 @@ mod tests {
             "agent must not be stuck in Processing: {:?}",
             again
         );
+    }
+    /// Tool results appended after a usage report raise the context size by
+    /// the estimated growth since the snapshot that request sent, even when
+    /// the trace estimate stays below the report. A result appended after the
+    /// next request took its snapshot is still counted on the check after it.
+    #[tokio::test]
+    async fn tool_result_growth_counts_reported_plus_delta_across_threshold() {
+        use crate::runners::compacter::summarize::estimate_trace_tokens;
+
+        // Window 10_000, threshold 80% = 8_000.
+        let cfg = CompactionConfig {
+            auto_summarize: true,
+            max_context_tokens: Some(10_000),
+            summarize_threshold_percent: 80,
+            keep_recent_tokens: 100,
+            ..CompactionConfig::default()
+        };
+        let script = Script::with_replies(vec![]);
+        let mut agent = build_agent(&script, cfg);
+
+        let snapshot = vec![
+            user_msg(&"Initial detailed request ".repeat(80)),
+            text(&"Earlier detailed analysis ".repeat(80)),
+        ];
+        let snapshot_estimate = estimate_trace_tokens(&snapshot);
+        // The report is well above the trace estimate (system prompt, tool
+        // schemas, framing) but below the threshold.
+        let reported = 7_500.max(snapshot_estimate + 1_000);
+        assert!(
+            reported < 8_000,
+            "reported {reported} must start below 8000"
+        );
+
+        *agent.tool_ctx.trace.write().await = snapshot.clone();
+        agent.last_context_tokens = Some(reported);
+        agent.last_context_trace_estimate = Some(snapshot_estimate);
+        assert_eq!(agent.effective_context_tokens(&snapshot), reported);
+
+        // A tool result of about 600 estimated tokens is appended.
+        let tool_output = "tool output line ".repeat(110);
+        agent.tool_ctx.trace.write().await.push(ChatMessage::Tool {
+            tool_call_id: "call_1".to_string(),
+            content: ChatMessageContent::Text(tool_output.clone()),
+        });
+        let grown = agent.tool_ctx.trace.read().await.clone();
+        let grown_estimate = estimate_trace_tokens(&grown);
+        assert!(
+            grown_estimate < reported,
+            "estimate {grown_estimate} stays below the report {reported}"
+        );
+        let effective = agent.effective_context_tokens(&grown);
+        assert_eq!(effective, reported + (grown_estimate - snapshot_estimate));
+        assert!(
+            effective >= 8_000,
+            "reported {reported} + delta must cross 8000, got {effective}"
+        );
+
+        // Late result: the next brain request snapshots the trace, then a
+        // canceled tool appends its result, then that request reports usage.
+        let late_snapshot_estimate = grown_estimate;
+        agent.pending_brain_snapshot_estimate = Some(late_snapshot_estimate);
+        agent.tool_ctx.trace.write().await.push(ChatMessage::Tool {
+            tool_call_id: "call_late".to_string(),
+            content: ChatMessageContent::Text(tool_output),
+        });
+        // The response stores the snapshot estimate, not the live trace.
+        agent.last_context_tokens = Some(reported);
+        agent.last_context_trace_estimate = agent.pending_brain_snapshot_estimate;
+        let after_late = agent.tool_ctx.trace.read().await.clone();
+        let after_late_estimate = estimate_trace_tokens(&after_late);
+        assert_eq!(
+            agent.effective_context_tokens(&after_late),
+            reported + (after_late_estimate - late_snapshot_estimate),
+            "late tool result must still count as growth"
+        );
+        assert!(after_late_estimate > late_snapshot_estimate);
     }
 }

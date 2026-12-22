@@ -323,10 +323,6 @@ pub struct ToolContext {
     // Caching & budget
     pub tool_cache: ToolCache,
     pub tool_budget: ToolBudget,
-    /// Set when tool results were appended to the trace after the latest
-    /// provider usage report, so the cached context size no longer describes
-    /// the trace.
-    pub(crate) trace_grew_since_usage: Arc<std::sync::atomic::AtomicBool>,
     /// A subagent's setting: a tool call refused because the session is
     /// non-interactive ends the agent's turn, as a denied call does.
     pub(crate) stop_on_headless_denial: bool,
@@ -405,6 +401,14 @@ pub struct AgentCore {
     /// Context size (`prompt_tokens + completion_tokens`) from the latest
     /// brain step; replaced on each step, never accumulated.
     pub(crate) last_context_tokens: Option<usize>,
+
+    /// Estimate of the trace snapshot sent with the brain request whose
+    /// usage report is stored in last_context_tokens. Growth of the trace
+    /// since that snapshot is the current estimate minus this value.
+    pub(crate) last_context_trace_estimate: Option<usize>,
+
+    /// Estimate of the trace snapshot of the brain request in flight.
+    pub(crate) pending_brain_snapshot_estimate: Option<usize>,
 
     /// Token floor that must be reached before retrying automatic threshold
     /// summarization after a failure or non-shrinking output.
@@ -491,7 +495,6 @@ impl AgentCore {
                 prewalk_signals: Arc::new(PrewalkSignals::default()),
                 tool_cache,
                 tool_budget,
-                trace_grew_since_usage: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 stop_on_headless_denial: false,
             },
             prewalk: None,
@@ -505,6 +508,8 @@ impl AgentCore {
             verification_task: None,
             agent_gone: CancellationToken::new(),
             last_context_tokens: None,
+            last_context_trace_estimate: None,
+            pending_brain_snapshot_estimate: None,
             auto_compact_backoff_until_tokens: None,
             overflow_retry_used: false,
             compaction_run_id: 0,
@@ -942,6 +947,7 @@ impl AgentCore {
                         // allowance, and the rewound trace is measured again.
                         self.overflow_retry_used = false;
                         self.last_context_tokens = None;
+                        self.last_context_trace_estimate = None;
                         self.invalidate_compaction_run();
                         self.set_state(InternalAgentState::Running).await;
                         Ok(AgentResponse::Ack)
@@ -999,6 +1005,7 @@ impl AgentCore {
                         // The trace changed: measure it again instead of
                         // trusting the previous request's size.
                         self.last_context_tokens = None;
+                        self.last_context_trace_estimate = None;
                         self.invalidate_compaction_run();
 
                         self.set_state(InternalAgentState::Running).await;
@@ -1023,6 +1030,7 @@ impl AgentCore {
                         // The trace changed: measure it again instead of
                         // trusting the previous request's size.
                         self.last_context_tokens = None;
+                        self.last_context_trace_estimate = None;
                         self.invalidate_compaction_run();
 
                         self.set_state(InternalAgentState::Running).await;
@@ -1037,6 +1045,7 @@ impl AgentCore {
                         self.tool_ctx.trace.write().await.extend(messages);
                         self.invalidate_compaction_run();
                         self.last_context_tokens = None;
+                        self.last_context_trace_estimate = None;
                         self.auto_compact_backoff_until_tokens = None;
                         self.overflow_retry_used = false;
 

@@ -15,22 +15,6 @@ impl AgentCore {
         // in flight: the one point where the session may change model or
         // compact older conversation history.
         self.prewalk_if_due().await;
-        // Tool results appended since the last usage report are not in that
-        // report. Count them by estimating the current trace, and keep the
-        // reported size when it is larger.
-        if self
-            .tool_ctx
-            .trace_grew_since_usage
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            if let Some(reported) = self.last_context_tokens {
-                let estimated = {
-                    let trace = self.tool_ctx.trace.read().await;
-                    crate::runners::compacter::summarize::estimate_trace_tokens(&trace)
-                };
-                self.last_context_tokens = Some(reported.max(estimated));
-            }
-        }
         if self.maybe_start_auto_compaction().await {
             return;
         }
@@ -42,6 +26,11 @@ impl AgentCore {
         let cancellation_token = CancellationToken::new();
         let cancel_token_clone = cancellation_token.clone();
         let trace = self.tool_ctx.trace.read().await.clone();
+        // Estimate of exactly the trace this request sends, so a later
+        // threshold check can add whatever was appended after this snapshot.
+        self.pending_brain_snapshot_estimate = Some(
+            crate::runners::compacter::summarize::estimate_trace_tokens(&trace),
+        );
         let tx_clone = self.tool_ctx.internal_tx.clone();
         let available_tools = self.tool_ctx.available_tools.clone();
         let method = self.method;
@@ -115,9 +104,14 @@ impl AgentCore {
         self.overflow_retry_used = false;
         self.last_context_tokens =
             token_usage.map(|(input, output, _)| (input as usize).saturating_add(output as usize));
-        self.tool_ctx
-            .trace_grew_since_usage
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        // Pair the report with the estimate of the snapshot this request
+        // sent, not the live trace, which may have grown meanwhile (for
+        // example by a late result of a canceled tool).
+        self.last_context_trace_estimate = if self.last_context_tokens.is_some() {
+            self.pending_brain_snapshot_estimate
+        } else {
+            None
+        };
         let ChatMessage::Assistant {
             content,
             reasoning_content,
@@ -180,10 +174,6 @@ impl AgentCore {
                         content: ChatMessageContent::Text(wrap_up.clone()),
                     });
                 }
-                // The trace grew after the last usage report.
-                self.tool_ctx
-                    .trace_grew_since_usage
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 self.set_state(InternalAgentState::Running).await;
                 return Ok(());
             }
