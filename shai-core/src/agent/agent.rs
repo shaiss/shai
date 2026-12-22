@@ -366,8 +366,9 @@ pub struct AgentCore {
         std::sync::Mutex<Option<crate::config::model_switch::SessionModel>>,
 
     /// Configured provider values that `/model` keeps out of what it shows,
-    /// learned from the switches made in this session, so the current model
-    /// can be shown without them too.
+    /// seeded at startup from the configured providers and extended by the
+    /// switches made in this session, so the current model can be shown
+    /// without them too.
     pub(crate) display_secrets: Vec<String>,
 
     /// ID of the latest post-edit verification run: the only one whose
@@ -1146,12 +1147,9 @@ impl AgentCore {
         // What is shown or logged never carries a configured provider
         // value, even one without a known key prefix. The model the brain
         // sends with requests is unchanged.
-        let mut known: Vec<String> = switch.display_secrets().to_vec();
-        for (_, value) in &self.redaction_secrets {
-            if !known.contains(value) {
-                known.push(value.clone());
-            }
-        }
+        // The switch's display secrets were recorded above, so this holds
+        // them, the values seeded at startup, and the redaction secrets.
+        let known = self.known_display_secrets();
         let shown = |text: &str| crate::config::model_switch::redact_with(text, &known);
         let current = SessionModel::new(shown(switch.provider()), shown(switch.model()));
         let previous = previous
@@ -1561,6 +1559,63 @@ mod model_switch_tests {
         };
         let debug = format!("{response:?}");
         assert!(!debug.contains(UNUSUAL), "{debug}");
+
+        controller.terminate().await.unwrap();
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn switch_outcome_and_event_hide_a_secret_known_only_from_startup() {
+        // A configured value of another provider, with no known key prefix,
+        // known to the agent only from its startup registration.
+        const UNUSUAL: &str = "unusual-credential-value-98765";
+        let script = Script::new(vec![text("first answer")]);
+        let (tools, todos) = AgentBuilder::create_default_tools(Arc::new(FsOperationLog::new()));
+        let brain = CoderBrain::new(script.client(START), "start-model".to_string());
+        let mut agent = AgentBuilder::with_brain(Box::new(brain))
+            .tools(tools)
+            .set_todo_storage(todos)
+            .sudo()
+            .build();
+        agent.add_display_secrets(vec![UNUSUAL.to_string()]);
+        let controller = agent.controller();
+        let mut events = agent.watch();
+        let handle = tokio::spawn(async move { agent.run().await });
+        wait_for(&mut events, paused).await;
+
+        // A bare switch carries no display secrets of its own.
+        let outcome = controller
+            .switch_model(ModelSwitch::new(script.client(START), UNUSUAL))
+            .await
+            .unwrap();
+        let ModelSwitchOutcome::Switched { current, .. } = &outcome else {
+            panic!("not switched: {outcome:?}");
+        };
+        let debug = format!("{outcome:?}");
+        assert!(!debug.contains(UNUSUAL), "{debug}");
+        assert!(!format!("{current:?}").contains(UNUSUAL), "{current:?}");
+        assert!(!format!("{current}").contains(UNUSUAL), "{current}");
+
+        let seen = wait_for(&mut events, |event| {
+            matches!(event, AgentEvent::SessionModelChanged { .. })
+        })
+        .await;
+        let event = seen.last().unwrap();
+        let AgentEvent::SessionModelChanged {
+            model, previous, ..
+        } = event
+        else {
+            unreachable!()
+        };
+        let debug = format!("{event:?}");
+        assert!(!debug.contains(UNUSUAL), "{debug}");
+        assert!(!model.contains(UNUSUAL), "{model}");
+        assert!(!format!("{previous:?}").contains(UNUSUAL), "{previous:?}");
+        let notice = crate::agent::notice_text(event).unwrap();
+        assert!(!notice.contains(UNUSUAL), "{notice}");
+
+        let current = controller.current_model().await.unwrap().unwrap();
+        assert_eq!(current.model, UNUSUAL, "the raw model is kept");
 
         controller.terminate().await.unwrap();
         let _ = handle.await;

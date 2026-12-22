@@ -208,8 +208,17 @@ pub struct SessionModel {
     pub provider: String,
     /// Model name.
     pub model: String,
-    /// `label()` redacted with the configured provider values, when known.
-    display: Option<String>,
+    /// The names as they were when `redacted_with` ran, `label()` redacted
+    /// with the configured provider values, and those values, when known.
+    display: Option<CachedDisplay>,
+}
+
+#[derive(Clone)]
+struct CachedDisplay {
+    provider: String,
+    model: String,
+    shown: String,
+    known: Vec<String>,
 }
 
 impl PartialEq for SessionModel {
@@ -234,7 +243,12 @@ impl SessionModel {
     /// The same model, with Debug and Display also hiding the configured
     /// provider values in `known`.
     pub fn redacted_with(mut self, known: &[String]) -> Self {
-        self.display = Some(redact_with(&self.label(), known));
+        self.display = Some(CachedDisplay {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            shown: redact_with(&self.label(), known),
+            known: known.to_vec(),
+        });
         self
     }
 
@@ -243,10 +257,15 @@ impl SessionModel {
         format!("{}/{}", self.provider, self.model)
     }
 
-    /// `label()`, safe to show.
+    /// `label()`, safe to show. If the public names were changed after
+    /// `redacted_with`, the cached label is not used: the current label is
+    /// redacted again with the same configured values.
     fn shown(&self) -> String {
         match &self.display {
-            Some(display) => display.clone(),
+            Some(display) if display.provider == self.provider && display.model == self.model => {
+                display.shown.clone()
+            }
+            Some(display) => redact_with(&self.label(), &display.known),
             None => redact(&self.label()),
         }
     }
@@ -1409,6 +1428,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn changing_a_session_model_after_redacted_with_does_not_show_the_stale_label() {
+        const UNUSUAL: &str = "unusual-credential-value-98765";
+        let known = vec![UNUSUAL.to_string()];
+        let mut sm = SessionModel::new("openai", "gpt-4o").redacted_with(&known);
+        assert_eq!(sm.to_string(), "openai/gpt-4o");
+
+        sm.model = "gpt-4.1".to_string();
+        assert_eq!(sm.to_string(), "openai/gpt-4.1");
+        assert_eq!(format!("{sm:?}"), "SessionModel(openai/gpt-4.1)");
+
+        // The new names are redacted with the same configured values.
+        sm.model = UNUSUAL.to_string();
+        assert!(!sm.to_string().contains(UNUSUAL), "{sm}");
+        assert!(!format!("{sm:?}").contains(UNUSUAL), "{sm:?}");
+        sm.provider = UNUSUAL.to_string();
+        sm.model = "gpt-4o".to_string();
+        assert!(!sm.to_string().contains(UNUSUAL), "{sm}");
+        assert_eq!(sm.model, "gpt-4o", "the raw model is kept");
     }
 
     #[test]
