@@ -490,6 +490,12 @@ impl SessionOptions {
         if cancelled {
             self.prewalk = None;
             self.announced = None;
+        } else {
+            // A handoff that was already taken, but whose switch failed, is
+            // spent without having switched: let go of it too, so a later
+            // agent does not report it as already tried after the user's
+            // choice.
+            self.forget_cancelled_prewalk();
         }
         cancelled
     }
@@ -1951,5 +1957,29 @@ mod tests {
             other => panic!("an invalid setting must be rejected, got {other:?}"),
         }
         assert_eq!(snapshot_model(&options), "old");
+    }
+
+    #[tokio::test]
+    async fn a_switch_lets_go_of_a_handoff_that_was_taken_but_failed_to_switch() {
+        let cfg = config(Some(URL_A), "");
+        let mut options = SessionOptions::resolve_from(Some("cheap"), false, Ok(&cfg)).unwrap();
+        let handoff = options.prewalk.clone().expect("a handoff to come");
+        // An agent takes the handoff and its brain then fails to switch.
+        test_support::hand_off(&handoff, false).await;
+        assert!(handoff.is_spent() && !handoff.has_switched());
+
+        // The user switches the model with /model.
+        assert!(!options.cancel_pending_prewalk());
+        assert!(options.prewalk().is_none(), "the spent handoff is let go");
+
+        // A later agent is not told that the handoff was already tried.
+        let mut next = agent(&[]);
+        let notice = options.arm_prewalk(&mut next);
+        assert!(
+            !notice
+                .as_deref()
+                .is_some_and(|n| n.contains("already tried")),
+            "{notice:?}"
+        );
     }
 }

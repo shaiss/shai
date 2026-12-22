@@ -321,6 +321,13 @@ impl AgentCore {
 
         if switched {
             prewalk.state.store(SWITCHED, Ordering::SeqCst);
+            // Remember the new model, so it is reported even while the next
+            // step holds the brain.
+            *self.last_session_model.lock().unwrap() =
+                Some(crate::config::model_switch::SessionModel {
+                    provider: target.provider().to_string(),
+                    model: target.model().to_string(),
+                });
             info!(target: "agent::prewalk", to = %target.label(), "session handed off");
             let _ = self
                 .emit_event(AgentEvent::ModelSwitched {
@@ -1266,5 +1273,30 @@ mod tests {
         // The latch is shared: spending one spends the other.
         assert!(before.trigger_is_due());
         assert!(!before.is_spent());
+    }
+
+    #[tokio::test]
+    async fn a_prewalk_switch_is_reported_while_the_next_request_holds_the_brain() {
+        let script = Script::new(vec![]);
+        let mut agent = coder_agent(&script, default_tools());
+        let prewalk = target(&script);
+        agent.arm_prewalk(prewalk.clone()).unwrap();
+
+        // Seen while the brain is free, so the cache holds the start model.
+        let before = agent.session_model().await.expect("a model");
+        assert_eq!(before.provider, START);
+        assert_eq!(before.model, START_MODEL);
+
+        make_due(&agent);
+        agent.prewalk_if_due().await;
+        assert!(prewalk.has_switched());
+
+        // The prewalk request holds the brain: the cache answers.
+        let brain = agent.brain.clone();
+        let busy = brain.write().await;
+        let during = agent.session_model().await.expect("a model");
+        assert_eq!(during.provider, TARGET);
+        assert_eq!(during.model, TARGET_MODEL);
+        drop(busy);
     }
 }

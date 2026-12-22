@@ -305,23 +305,26 @@ pub fn resolve_model_switch(
     spec: &str,
     current: Option<&(Arc<LlmClient>, String)>,
 ) -> Result<ModelSwitch, ModelSwitchError> {
-    check_spec(spec)?;
+    let known = provider_secret_values(config);
+    check_spec(spec, &known)?;
 
     if let Some(config) = config {
         if !spec.contains('/') && is_role_like(spec) {
             match config.resolve_role(spec) {
                 Ok(Some(resolved)) => {
-                    return bind(resolved, Some(spec.to_string())).map(|switch| {
+                    return bind(resolved, Some(spec.to_string()), &known).map(|switch| {
                         switch.with_display_secrets(provider_secret_values(Some(config)))
                     });
                 }
                 Ok(None) => {}
-                Err(error) => return Err(role_error(error)),
+                Err(error) => return Err(role_error(error, spec, &known)),
             }
         } else if let Some((provider, _)) = spec.split_once('/') {
             if config.providers.iter().any(|p| p.provider == provider) {
-                let resolved = config.resolve_model_ref(spec).map_err(role_error)?;
-                return bind(resolved, None).map(|switch| {
+                let resolved = config
+                    .resolve_model_ref(spec)
+                    .map_err(|error| role_error(error, spec, &known))?;
+                return bind(resolved, None, &known).map(|switch| {
                     switch.with_display_secrets(provider_secret_values(Some(config)))
                 });
             }
@@ -338,13 +341,19 @@ pub fn resolve_model_switch(
         }
     }
 
-    bare_model(spec, current)
-        .map(|switch| switch.with_display_secrets(provider_secret_values(config)))
+    bare_model(spec, current, &known).map(|switch| switch.with_display_secrets(known))
 }
 
-fn bind(resolved: ResolvedModel, role: Option<String>) -> Result<ModelSwitch, ModelSwitchError> {
+fn bind(
+    resolved: ResolvedModel,
+    role: Option<String>,
+    known: &[String],
+) -> Result<ModelSwitch, ModelSwitchError> {
     let secrets = resolved.credential_values();
-    let bound = resolved.bind().map_err(role_error)?;
+    let label = resolved.label();
+    let bound = resolved
+        .bind()
+        .map_err(|error| role_error(error, &label, known))?;
     Ok(ModelSwitch {
         bound,
         role,
@@ -353,29 +362,58 @@ fn bind(resolved: ResolvedModel, role: Option<String>) -> Result<ModelSwitch, Mo
     })
 }
 
-fn role_error(error: RoleError) -> ModelSwitchError {
-    ModelSwitchError::Role(redact(&error.to_string()))
+/// 'quoted' as the role and reference errors quote a piece of input: cut to
+/// ROLES_ECHO_LEN characters and ended with an ellipsis when longer.
+fn roles_echo(quoted: &str) -> String {
+    if quoted.chars().count() <= ROLES_ECHO_LEN {
+        quoted.to_string()
+    } else {
+        let cut: String = quoted.chars().take(ROLES_ECHO_LEN).collect();
+        format!("{cut}\u{2026}")
+    }
+}
+
+/// Longest piece of input the role and reference errors quote.
+const ROLES_ECHO_LEN: usize = 80;
+
+/// A role, reference or bind error, safe to show.
+///
+/// These errors quote 'quoted' (the input, or the resolved model) cut to a
+/// fixed length. When it was cut, the quoted text is replaced by 'quoted'
+/// redacted in full and only then cut, so no start of a configured value is
+/// left. The whole message is then redacted with the configured values.
+fn role_error(error: RoleError, quoted: &str, known: &[String]) -> ModelSwitchError {
+    let mut message = error.to_string();
+    let cut = roles_echo(quoted);
+    if cut != quoted {
+        let safe = roles_echo(&redact_with(quoted, known));
+        if safe != cut {
+            message = message.replace(&format!("{cut:?}"), &format!("{safe:?}"));
+        }
+    }
+    ModelSwitchError::Role(redact_with(&message, known))
 }
 
 fn bare_model(
     spec: &str,
     current: Option<&(Arc<LlmClient>, String)>,
+    known: &[String],
 ) -> Result<ModelSwitch, ModelSwitchError> {
     let Some((llm, _)) = current else {
         return Err(ModelSwitchError::NoCurrentProvider {
-            spec: redact(&echo(spec)),
+            spec: echo_redacted(spec, known),
         });
     };
     if spec.len() > MAX_MODEL_LEN {
         return Err(ModelSwitchError::InvalidSpec {
-            spec: redact(&echo(spec)),
+            spec: echo_redacted(spec, known),
             reason: "the model name is too long",
         });
     }
     Ok(ModelSwitch::new(llm.clone(), spec))
 }
 
-fn check_spec(spec: &str) -> Result<(), ModelSwitchError> {
+fn check_spec(spec: &str, known: &[String]) -> Result<(), ModelSwitchError> {
     if spec.is_empty() {
         return Err(ModelSwitchError::InvalidSpec {
             spec: String::new(),
@@ -390,13 +428,13 @@ fn check_spec(spec: &str) -> Result<(), ModelSwitchError> {
     }
     if !spec.chars().all(|c| c.is_ascii_graphic()) {
         return Err(ModelSwitchError::InvalidSpec {
-            spec: redact(&echo(spec)),
+            spec: echo_redacted(spec, known),
             reason: "use visible ASCII characters, without spaces",
         });
     }
     if spec.starts_with('/') || spec.split('/').any(|segment| segment == "..") {
         return Err(ModelSwitchError::InvalidSpec {
-            spec: redact(&echo(spec)),
+            spec: echo_redacted(spec, known),
             reason: "must not start with '/' or contain a '..' segment",
         });
     }
@@ -590,17 +628,83 @@ pub fn redact(text: &str) -> String {
 }
 
 /// [`redact`], and also replace every occurrence of each value in `known`.
+///
+/// The credential patterns run first, on the text as given, and the known
+/// values are then matched longest first, so a shorter known value inside a
+/// longer secret never splits that secret and leaves a fragment. Known values
+/// of at least six bytes are replaced wherever they occur. Shorter ones are
+/// replaced only where they stand as a whole name: the whole text, a
+/// `/`-separated part of it, or a quoted name in a message, so that a
+/// short configured value does not mangle ordinary words in prose.
 pub fn redact_with(text: &str, known: &[String]) -> String {
-    let mut out = text.to_string();
-    for value in known {
-        if value.len() >= 6 && out.contains(value.as_str()) {
-            out = out.replace(value.as_str(), "<redacted>");
+    let mut known: Vec<&str> = known
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .collect();
+    known.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    known.dedup();
+
+    let mut hidden = vec![false; text.len()];
+    let hide = |start: usize, end: usize, hidden: &mut [bool]| {
+        hidden[start..end].iter_mut().for_each(|byte| *byte = true);
+    };
+    for pattern in SECRET_PATTERNS.iter() {
+        for found in pattern.find_iter(text) {
+            hide(found.start(), found.end(), &mut hidden);
         }
     }
-    for pattern in SECRET_PATTERNS.iter() {
-        out = pattern.replace_all(&out, "<redacted>").into_owned();
+    for value in &known {
+        let whole_name_only = value.len() < MIN_SUBSTRING_LEN;
+        for (start, _) in text.match_indices(value) {
+            let end = start + value.len();
+            if whole_name_only && !is_whole_name(text, start, end) {
+                continue;
+            }
+            hide(start, end, &mut hidden);
+        }
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < text.len() {
+        if hidden[index] {
+            out.push_str("<redacted>");
+            while index < text.len() && hidden[index] {
+                index += 1;
+            }
+            continue;
+        }
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("index on a char boundary");
+        out.push(ch);
+        index += ch.len_utf8();
     }
     out
+}
+
+/// Known values shorter than this (in bytes) are only replaced where they
+/// stand as a whole name.
+const MIN_SUBSTRING_LEN: usize = 6;
+
+/// True when `text[start..end]` is a whole name in `text`: the whole text, a
+/// part between `/`, or a name quoted with `"` or `` ` ``.
+fn is_whole_name(text: &str, start: usize, end: usize) -> bool {
+    let separator = |c: char| c == '/';
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    let opens = before.is_none_or(|c| separator(c) || c == '"' || c == '`');
+    let closes = after.is_none_or(|c| separator(c) || c == '"' || c == '`');
+    opens && closes
+}
+
+/// 'text' as quoted in a message: configured values and credential-shaped
+/// text are replaced first, on the whole of 'text', and only then is it cut
+/// to MAX_ECHO_LEN, so a cut never leaves the start of a configured value.
+fn echo_redacted(text: &str, known: &[String]) -> String {
+    echo(&redact_with(text, known))
 }
 
 fn echo(text: &str) -> String {
@@ -969,5 +1073,222 @@ mod tests {
             .map(|c| c.spec)
             .collect();
         assert_eq!(specs, vec!["openai/gpt-4o"]);
+    }
+
+    #[test]
+    fn short_configured_values_are_redacted_where_they_stand_as_a_name() {
+        let cfg = config(
+            vec![provider(
+                "openai",
+                "gpt-4o",
+                &[("OPENAI_API_KEY", SECRET), ("X_TAG", "abc")],
+            )],
+            &[("abc", "openai/gpt-4o-mini")],
+        );
+        let secrets = provider_secret_values(Some(&cfg));
+        assert!(secrets.contains(&"abc".to_string()), "{secrets:?}");
+
+        // The role list and picker show the role name and the detail.
+        let choices = model_choices(Some(&cfg), None);
+        let role = choices.iter().find(|c| c.spec == "abc").expect("role abc");
+        assert_eq!(role.display, "<redacted>", "{role:?}");
+        let listing = format_model_listing(None, &choices, &secrets);
+        assert!(!listing.contains("abc"), "{listing}");
+
+        // A model or provider that is the short value, and a '/'-separated part.
+        assert_eq!(redact_with("abc", &secrets), "<redacted>");
+        assert_eq!(redact_with("openai/abc", &secrets), "openai/<redacted>");
+        assert_eq!(redact_with("abc/gpt-4o", &secrets), "<redacted>/gpt-4o");
+        // A quoted name in a role or reference error.
+        assert_eq!(
+            redact_with("role \"abc\" is not configured", &secrets),
+            "role \"<redacted>\" is not configured"
+        );
+        // Inside a longer word in prose, a short value is left alone.
+        assert_eq!(
+            redact_with("the abcdef model is unchanged", &secrets),
+            "the abcdef model is unchanged"
+        );
+        // An empty known value hides nothing.
+        assert_eq!(redact_with("gpt-4o", &[String::new()]), "gpt-4o");
+    }
+
+    #[test]
+    fn a_shorter_configured_value_does_not_split_a_longer_secret() {
+        // A configured value inside a key-shaped secret.
+        let shown = redact_with("model sk-ant-api03-ABCDEFghijkl", &["ant-api".to_string()]);
+        assert_eq!(shown, "model <redacted>", "{shown}");
+
+        // A shorter configured value inside a longer configured value, in
+        // either order.
+        let long = "plain-long-secret-value";
+        let short = "long-secret";
+        for known in [
+            vec![short.to_string(), long.to_string()],
+            vec![long.to_string(), short.to_string()],
+        ] {
+            let shown = redact_with(&format!("x {long} y"), &known);
+            assert_eq!(shown, "x <redacted> y", "{shown}");
+        }
+
+        // A key-shaped secret that contains a configured value is hidden whole
+        // in the label of a switch too.
+        let shown = redact_with("sk-abcdef123456", &["bcdef".to_string()]);
+        assert!(!shown.contains("123456"), "{shown}");
+    }
+
+    #[test]
+    fn a_long_configured_value_echoed_in_an_error_is_redacted_before_it_is_cut() {
+        let key: String = "Q".to_string() + &"w7Zk".repeat(25); // 101 chars, no known prefix
+        assert!(key.len() > 80 && key.len() < 200);
+        let cfg = config(
+            vec![provider("openai", "gpt-4o", &[("OPENAI_API_KEY", &key)])],
+            &[],
+        );
+        let cur = current("openai", "gpt-4o");
+        let leaks = |shown: &str| shown.contains("Qw7") || shown.contains("w7Zk");
+
+        // Leading slash: check_spec.
+        let spec = format!("/{key}");
+        let err = resolve_model_switch(Some(&cfg), &spec, Some(&cur)).unwrap_err();
+        assert!(
+            matches!(err, ModelSwitchError::InvalidSpec { .. }),
+            "{err:?}"
+        );
+        assert!(!leaks(&err.to_string()), "{err}");
+
+        // Non-visible ASCII: check_spec.
+        let spec = format!("{key}\u{7}");
+        let err = resolve_model_switch(Some(&cfg), &spec, Some(&cur)).unwrap_err();
+        assert!(
+            matches!(err, ModelSwitchError::InvalidSpec { .. }),
+            "{err:?}"
+        );
+        assert!(!leaks(&err.to_string()), "{err}");
+
+        // No current client: NoCurrentProvider.
+        let err = resolve_model_switch(Some(&cfg), &key, None).unwrap_err();
+        assert!(
+            matches!(err, ModelSwitchError::NoCurrentProvider { .. }),
+            "{err:?}"
+        );
+        assert!(!leaks(&err.to_string()), "{err}");
+
+        // Over-length bare model name.
+        let longer: String = "Q".to_string() + &"w7Zk".repeat(55); // 221 chars
+        let cfg2 = config(
+            vec![provider("openai", "gpt-4o", &[("OPENAI_API_KEY", &longer)])],
+            &[],
+        );
+        let err = resolve_model_switch(Some(&cfg2), &longer, Some(&cur)).unwrap_err();
+        assert!(
+            matches!(err, ModelSwitchError::InvalidSpec { .. }),
+            "{err:?}"
+        );
+        assert!(!leaks(&err.to_string()), "{err}");
+
+        // Ordinary invalid input keeps its reason and its echo.
+        let err = resolve_model_switch(Some(&cfg), "/gpt-4o", Some(&cur)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid model \"/gpt-4o\": must not start with '/' or contain a '..' segment"
+        );
+    }
+
+    #[test]
+    fn a_long_configured_value_cut_in_a_reference_error_leaves_no_prefix() {
+        let key: String = "openai/".to_string() + "Q" + &"w7Zk".repeat(30);
+        let cfg = config(
+            vec![
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", SECRET)]),
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", &key)]),
+            ],
+            &[],
+        );
+        // Malformed reference to a configured provider: the role resolver
+        // quotes it cut to 80 characters.
+        // The model part is over 200 bytes, so the reference is malformed.
+        let spec = format!("{}{}", key, "z9".repeat(60));
+        assert!(spec.len() <= 256);
+        let cur = current("openai", "gpt-4o");
+        let err = resolve_model_switch(Some(&cfg), &spec, Some(&cur)).unwrap_err();
+        assert!(matches!(err, ModelSwitchError::Role(_)), "{err:?}");
+        let shown = err.to_string();
+        assert!(
+            shown.contains("<redacted>"),
+            "the cut reference is redacted: {shown}"
+        );
+        assert!(!shown.contains("Qw7"), "{shown}");
+    }
+
+    #[test]
+    fn a_configured_secret_cut_after_one_to_six_bytes_leaves_no_prefix_in_reference_errors() {
+        // A 121-character configured value with no known key prefix.
+        let secret: String = "Q".to_string() + &"w7Zk".repeat(30);
+        assert_eq!(secret.len(), 121);
+        let cfg = config(
+            vec![
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", SECRET)]),
+                provider("openai", "gpt-4o", &[("OPENAI_API_KEY", &secret)]),
+            ],
+            &[],
+        );
+        let cur = current("openai", "gpt-4o");
+        // "openai/" is 7 bytes, so 80 - 7 - padding bytes of the secret are
+        // left before the 80-character cut. Padding 66..=71 leaves 7..=2
+        // bytes; the reference error cuts at 80 and ends with an ellipsis.
+        for padding in 66..=72 {
+            let spec = format!(
+                "openai/{}{}{}",
+                "a".repeat(padding),
+                secret,
+                "z9".repeat(20)
+            );
+            assert!(spec.len() <= 256, "{}", spec.len());
+            let err = resolve_model_switch(Some(&cfg), &spec, Some(&cur)).unwrap_err();
+            assert!(
+                matches!(err, ModelSwitchError::Role(_)),
+                "{padding}: {err:?}"
+            );
+            let shown = err.to_string();
+            // The cut can fall inside the marker itself, so only require that
+            // something was hidden and that the reference was cut.
+            assert!(
+                shown.contains('<') && shown.contains('\u{2026}'),
+                "padding {padding}: not redacted: {shown}"
+            );
+            for len in 1..=secret.len() {
+                assert!(
+                    !shown.contains(&secret[..len]),
+                    "padding {padding}: {len} bytes of the secret leaked: {shown}"
+                );
+            }
+            assert!(!shown.contains("w7Z"), "padding {padding}: {shown}");
+        }
+
+        // Ordinary malformed references keep their echo and reason.
+        let err = resolve_model_switch(Some(&cfg), "openai/", Some(&cur)).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid model reference \"openai/\": the model name is empty"
+        );
+    }
+
+    #[test]
+    fn redaction_leaves_ordinary_prose_alone_when_short_values_are_configured() {
+        let known = vec![
+            "abc".to_string(),
+            "the".to_string(),
+            "model".to_string(),
+            "Qw7Zk-long-value".to_string(),
+        ];
+        for prose in [
+            "the model is unchanged",
+            "invalid model reference \"openai/\": the model name is empty",
+            "cannot switch model while the agent is busy",
+            "abcdef and abcdefg and modelling",
+        ] {
+            assert_eq!(redact_with(prose, &known), prose);
+        }
     }
 }
