@@ -89,6 +89,10 @@ Previous versions of Shai used `{name}.config` (without `.json` extension). If `
 | `builtin` | string[] | List of built-in tools to enable |
 | `builtin_excluded` | string[] | List of built-in tools to exclude |
 | `mcp` | object&lt;string, object&gt; | MCP server tool configurations |
+| `bash` | object | Bash tool limits (`default_timeout_secs`, `max_timeout_secs`) |
+| `task` | object | Subagent limits: `max_running`, the number of subagents (blocking and background) that may run at once, 1 to 16, default 4. Over that a `task` call is refused. See [Subagents](subagents.md#how-many-run-at-once). |
+
+`task` in `builtin` also adds `task_wait` and `task_cancel`, which collect and stop [background subagents](subagents.md#background-subagents); `task` in `builtin_excluded` excludes all three.
 
 Unknown names in `builtin` fail config load (the error cites the list index, not the string from the file). Use `"*"` to enable all built-in tools; an unknown name alongside `"*"` is still an error.
 
@@ -103,6 +107,10 @@ Post-edit verification runs a command after each tool batch that edited files, a
 | `commands` | object&lt;string, string[]&gt; | per-language defaults | Verification command per language (`rust`, `go`, `python`, `typescript`, `javascript`, `perl`, `ruby`, `bash`, `php`, `lua`) |
 
 Commands are keyed by language, detected from the edited files' extensions. A command containing the `{files}` placeholder runs once per edited file of that language (recommended for file-scoped checkers like `bash -n` or `ruby -c`, which only check their first file argument). Commands without the placeholder run once as-is, suited to project-scoped verifiers like `cargo check`. A nonzero exit status is always reported as diagnostics, even without output. Missing verifier binaries are skipped with a warning.
+
+Verification can be interrupted: stopping the agent or its current task while a command runs kills that command, skips the remaining ones and reports no diagnostics. The edited files stay due and are verified after a later tool batch. A command that exceeds `timeout_secs` is killed and reported as timed out: it does not go on in the background, so the timeout has to cover the command's slowest run, such as a first `cargo check`. Commands get no standard input.
+
+On unix a command runs in a process group of its own, as `bash` tool commands do. Killing it signals the whole group (`SIGTERM`, then `SIGKILL` after a short grace period), so what the command started is killed with it, except for processes that left the group. In return, a command that reads from the terminal itself, to ask for a password for instance, is suspended there until its timeout, and a signal sent to shai itself does not reach the command: if shai is killed while a command runs, for instance with Ctrl-C in headless mode, that command is not stopped. It goes on in the background until it ends or, as a rule, until it next writes to its output, which nobody reads any more. Quitting shai while a command runs sends the command's group `SIGTERM` and stops reading its output, but does not wait for it: shai is usually gone before the `SIGKILL` would follow.
 
 The stdlib-friendly defaults are: `cargo check` (rust), `go build ./...` (go), a syntax-only `compile()` check (python, no `__pycache__` artifacts), `tsc --noEmit {files}` (typescript), `node --check` (javascript), `perl -c`, `ruby -c`, `bash -n`, `php -l` and `luac -p`.
 

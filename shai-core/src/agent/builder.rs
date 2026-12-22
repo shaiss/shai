@@ -39,6 +39,9 @@ pub struct AgentBuilder {
     /// subagent shares its parent's built-in tools).
     pub shared_tools: Vec<Arc<dyn AnyTool>>,
     redaction_secrets: Vec<(String, String)>,
+    /// Configured provider values that the agent keeps out of the model it
+    /// reports, from every configured provider.
+    display_secrets: Vec<String>,
 }
 
 impl AgentBuilder {
@@ -125,7 +128,8 @@ impl AgentBuilder {
             AgentError::ConfigurationError(format!("Failed to get LLM from config: {}", e))
         })?;
 
-        Ok(Self::default_with_llm(Arc::new(llm_client), model))
+        Ok(Self::default_with_llm(Arc::new(llm_client), model)
+            .with_config_display_secrets(Some(&config)))
     }
 
     /// Like [`AgentBuilder::default`], on an LLM client the caller already
@@ -161,6 +165,7 @@ impl AgentBuilder {
             mcp_status: Vec::new(),
             shared_tools: Vec::new(),
             redaction_secrets: Vec::new(),
+            display_secrets: Vec::new(),
         }
     }
 
@@ -185,6 +190,7 @@ impl AgentBuilder {
             mcp_status: Vec::new(),
             shared_tools: Vec::new(),
             redaction_secrets: Vec::new(),
+            display_secrets: Vec::new(),
         }
     }
 
@@ -246,9 +252,9 @@ impl AgentBuilder {
 
     /// Add tool instances that are already shared with another agent.
     ///
-    /// A `TaskTool` is bound to the one agent that runs it, so it cannot be
-    /// shared: one passed here is ignored with a warning when the agent is
-    /// built.
+    /// A `TaskTool`, `TaskWaitTool` or `TaskCancelTool` is bound to the one
+    /// agent that runs it, so it cannot be shared: one passed here is
+    /// ignored with a warning when the agent is built.
     pub fn shared_tools(mut self, tools: Vec<Arc<dyn AnyTool>>) -> Self {
         self.shared_tools = tools;
         self
@@ -308,26 +314,67 @@ impl AgentBuilder {
             self.working_dir,
             todo_storage,
         );
-        // A TaskTool holds a link to the agent that runs it; sharing one
-        // would let a later agent rebind it under the first one.
+        // One `task` tool per agent, and one of each companion: they are
+        // bound to the first `task` tool's background tasks, so a second
+        // one would start tasks its `task_wait` cannot find.
+        let mut seen = [false; 3];
+        agent.tool_ctx.available_tools.retain(|t| {
+            let any = t.as_any();
+            let kind = if any.downcast_ref::<crate::tools::TaskTool>().is_some() {
+                0
+            } else if any.downcast_ref::<crate::tools::TaskWaitTool>().is_some() {
+                1
+            } else if any.downcast_ref::<crate::tools::TaskCancelTool>().is_some() {
+                2
+            } else {
+                return true;
+            };
+            if std::mem::replace(&mut seen[kind], true) {
+                tracing::warn!(
+                    target: "agent::subagent",
+                    tool = %t.name(),
+                    "an agent has one {} tool; the second one is ignored",
+                    t.name()
+                );
+                return false;
+            }
+            true
+        });
+        // A TaskTool holds a link to the agent that runs it, and its
+        // companions are bound to that agent's background tasks; sharing one
+        // would let a later agent rebind it under the first one, or act on
+        // the first one's tasks. Each agent gets its own.
         agent
             .tool_ctx
             .available_tools
             .extend(self.shared_tools.into_iter().filter(|t| {
-                let task = t
-                    .as_any()
-                    .downcast_ref::<crate::tools::TaskTool>()
-                    .is_some();
-                if task {
+                let any = t.as_any();
+                let bound = any.downcast_ref::<crate::tools::TaskTool>().is_some()
+                    || any.downcast_ref::<crate::tools::TaskWaitTool>().is_some()
+                    || any.downcast_ref::<crate::tools::TaskCancelTool>().is_some();
+                if bound {
                     tracing::warn!(
                         target: "agent::subagent",
-                        "a TaskTool cannot be shared between agents; ignored"
+                        tool = %t.name(),
+                        "a task tool cannot be shared between agents; ignored"
                     );
                 }
-                !task
+                !bound
             }));
         agent.redaction_secrets = self.redaction_secrets;
+        agent.display_secrets = self.display_secrets;
         agent
+    }
+
+    /// Also keep the configured provider values of the given config out of
+    /// the model the agent reports.
+    pub fn with_config_display_secrets(mut self, config: Option<&ShaiConfig>) -> Self {
+        for value in crate::config::model_switch::provider_secret_values(config) {
+            if !self.display_secrets.contains(&value) {
+                self.display_secrets.push(value);
+            }
+        }
+        self
     }
 
     /// Create an AgentBuilder from an AgentConfig
@@ -425,6 +472,12 @@ impl AgentBuilder {
         // Values from the agent file need not be in the environment: keep
         // them out of provider requests as well.
         remember_agent_secrets(&config.llm_provider.provider, &builder.redaction_secrets);
+        builder = builder.with_config_display_secrets(primary_res.ok());
+        for value in config.llm_provider.env_vars.values() {
+            if !value.is_empty() && !builder.display_secrets.contains(value) {
+                builder.display_secrets.push(value.clone());
+            }
+        }
         Ok(builder
             .tools(tools)
             .set_todo_storage(todo_storage)
@@ -450,20 +503,38 @@ impl AgentBuilder {
         let todo_storage = Arc::new(TodoStorage::new());
 
         // Add builtin tools based on config
-        let builtin_tools_to_add = if config.tools.builtin.contains(&"*".to_string()) {
+        let mut builtin_tools_to_add: Vec<&str> = if config.tools.builtin.contains(&"*".to_string())
+        {
             TOOL_NAMES.to_vec()
         } else {
             // Add only specified tools
             config.tools.builtin.iter().map(|s| s.as_str()).collect()
         };
+        // A name listed twice gives one tool (two `task` tools would split
+        // the background tasks between them).
+        let mut listed = std::collections::HashSet::new();
+        builtin_tools_to_add.retain(|name| listed.insert(*name));
+        let mut excluded: Vec<&str> = config
+            .tools
+            .builtin_excluded
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+        // `task` brings `task_wait` and `task_cancel` along, in the list and
+        // in the exclusions: background subagents need them.
+        for list in [&mut builtin_tools_to_add, &mut excluded] {
+            if list.contains(&crate::tools::task::TASK_TOOL_NAME) {
+                for companion in &crate::tools::task::TASK_TOOL_FAMILY[1..] {
+                    if !list.contains(companion) {
+                        list.push(companion);
+                    }
+                }
+            }
+        }
 
         for tool_name in builtin_tools_to_add {
             // Skip if tool is in builtin excluded list
-            if config
-                .tools
-                .builtin_excluded
-                .contains(&tool_name.to_string())
-            {
+            if excluded.contains(&tool_name) {
                 continue;
             }
 
@@ -474,7 +545,12 @@ impl AgentBuilder {
                 &config.compaction.find_exclude_patterns.clone(),
                 &config.tools.bash,
             ) {
-                Some(tool) => tools.push(tool),
+                Some(tool) => {
+                    if let Some(task) = tool.as_any().downcast_ref::<crate::tools::TaskTool>() {
+                        task.set_max_running(config.tools.task.max_running);
+                    }
+                    tools.push(tool)
+                }
                 None => {
                     return Err(AgentError::ConfigurationError(format!(
                         "Unknown builtin tool: {}",
@@ -1102,6 +1178,59 @@ mod tests {
             }
         }))
         .expect("named openai agent should deserialize")
+    }
+
+    fn tool_names_for(tools: serde_json::Value) -> (Vec<String>, Vec<Box<dyn AnyTool>>) {
+        let mut config = named_openai(serde_json::json!({"OPENAI_API_KEY": "k"}));
+        config.tools = serde_json::from_value(tools).unwrap();
+        let rt = tokio::runtime::Handle::current();
+        let (tools, _, _) = tokio::task::block_in_place(|| {
+            rt.block_on(AgentBuilder::create_tools_from_config(
+                &mut config,
+                Arc::new(FsOperationLog::new()),
+            ))
+        })
+        .unwrap();
+        (tools.iter().map(|t| t.name()).collect(), tools)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn task_brings_its_companions_and_the_running_limit_from_the_config() {
+        let (names, tools) = tool_names_for(serde_json::json!({
+            "builtin": ["read", "task"],
+            "task": {"max_running": 2}
+        }));
+        assert_eq!(names, vec!["read", "task", "task_wait", "task_cancel"]);
+        let task = tools
+            .iter()
+            .find_map(|t| t.as_any().downcast_ref::<crate::tools::TaskTool>())
+            .unwrap();
+        assert_eq!(task.subagents().max_running(), 2);
+
+        let (names, _) = tool_names_for(serde_json::json!({
+            "builtin": ["*"],
+            "builtin_excluded": ["task"]
+        }));
+        for gone in crate::tools::task::TASK_TOOL_FAMILY {
+            assert!(!names.contains(&gone.to_string()), "{gone} in {names:?}");
+        }
+
+        // A name listed twice gives one tool.
+        let (names, _) = tool_names_for(serde_json::json!({
+            "builtin": ["task", "read", "task", "read"]
+        }));
+        assert_eq!(names, vec!["task", "read", "task_wait", "task_cancel"]);
+
+        let (names, tools) = tool_names_for(serde_json::json!({"builtin": ["*"]}));
+        assert!(names.contains(&"task_wait".to_string()));
+        let task = tools
+            .iter()
+            .find_map(|t| t.as_any().downcast_ref::<crate::tools::TaskTool>())
+            .unwrap();
+        assert_eq!(
+            task.subagents().max_running(),
+            crate::tools::task::DEFAULT_MAX_RUNNING
+        );
     }
 
     /// Build with an explicit `prompt` policy snapshot, so a credential test
