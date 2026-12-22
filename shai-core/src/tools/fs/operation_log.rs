@@ -81,11 +81,22 @@ impl FsOperationLog {
         Ok(())
     }
 
-    /// Drain and return the list of files edited since the last call.
+    /// Drain and return the list of files edited since the last call, after
+    /// any that `requeue_edited_files` put back.
     /// Used by the verification system to know which files were touched.
     pub async fn drain_edited_files(&self) -> Vec<String> {
         let mut edited = self.edited_files.write().await;
         std::mem::take(&mut *edited)
+    }
+
+    /// Put back files taken with `drain_edited_files` whose verification did
+    /// not run to its end, ahead of the files edited since. A file edited
+    /// again since is already due: it is not listed a second time. An edit
+    /// that comes later lists its file again, as every edit does.
+    pub async fn requeue_edited_files(&self, mut files: Vec<String>) {
+        let mut edited = self.edited_files.write().await;
+        files.retain(|file| !edited.contains(file));
+        edited.splice(0..0, files);
     }
 
     /// Get all operations for a specific file
@@ -245,6 +256,37 @@ mod tests {
         assert_eq!(summary.write_count, 1);
         assert_eq!(summary.multiedit_count, 1);
         assert_eq!(summary.unique_files_read, 1);
+    }
+
+    #[tokio::test]
+    async fn test_requeued_files_come_before_later_edits() {
+        let log = FsOperationLog::new();
+        log.log_operation(FsOperationType::Edit, "a.rs".to_string())
+            .await;
+        log.log_operation(FsOperationType::Edit, "b.rs".to_string())
+            .await;
+        let taken = log.drain_edited_files().await;
+        log.log_operation(FsOperationType::Edit, "c.rs".to_string())
+            .await;
+
+        log.requeue_edited_files(taken).await;
+        assert_eq!(log.drain_edited_files().await, ["a.rs", "b.rs", "c.rs"]);
+        assert!(log.drain_edited_files().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_requeued_file_edited_again_is_due_once() {
+        let log = FsOperationLog::new();
+        log.log_operation(FsOperationType::Edit, "a.rs".to_string())
+            .await;
+        log.log_operation(FsOperationType::Edit, "b.rs".to_string())
+            .await;
+        let taken = log.drain_edited_files().await;
+        log.log_operation(FsOperationType::Edit, "b.rs".to_string())
+            .await;
+
+        log.requeue_edited_files(taken).await;
+        assert_eq!(log.drain_edited_files().await, ["a.rs", "b.rs"]);
     }
 
     #[tokio::test]

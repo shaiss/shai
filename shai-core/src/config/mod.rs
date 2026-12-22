@@ -3,8 +3,10 @@ pub mod agent;
 pub mod anonymous_fallback;
 pub mod config;
 pub mod lenient;
+pub mod model_switch;
 pub mod prewalk;
 pub mod roles;
+pub mod secrets;
 pub(crate) mod section;
 pub mod tui;
 mod user_env;
@@ -69,6 +71,47 @@ pub(crate) mod test_env {
                 Some(value) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", value),
                 None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
             }
+        }
+    }
+
+    /// Clears the standard provider key variables and the user-environment
+    /// snapshot, optionally setting some of them, and restores the previous
+    /// process values and a fresh snapshot when dropped, including when a
+    /// test panics. Hold it under `ENV_TEST_LOCK`.
+    pub struct UserEnvGuard {
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl UserEnvGuard {
+        pub fn enter(vars: &[(&'static str, Option<&str>)]) -> Self {
+            super::user_env::reset_user_env_snapshot();
+            let previous = super::user_env::SNAPSHOTTED_KEYS
+                .iter()
+                .copied()
+                .map(|key| (key, std::env::var_os(key)))
+                .collect();
+            for key in super::user_env::SNAPSHOTTED_KEYS {
+                std::env::remove_var(key);
+            }
+            for (key, value) in vars {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for UserEnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.previous.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            super::user_env::reset_user_env_snapshot();
         }
     }
 

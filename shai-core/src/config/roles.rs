@@ -221,6 +221,25 @@ fn role_isolated_settings(
         .map_err(|error| describe_unusable_provider(provider, env_vars, error))
 }
 
+/// The provider's standard API key and its value, when the entry leaves it
+/// out and the client built for this entry takes it from the user's
+/// environment snapshot. `None` otherwise.
+pub(crate) fn env_fallback_key(
+    provider: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> Option<(String, String)> {
+    let (_, source) = complete_role_env(provider, env_vars);
+    if source != Some("env") {
+        return None;
+    }
+    let key = standard_api_key_var(provider)?;
+    let value = super::user_env::user_env_var(key)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), value))
+}
+
 fn bind_role_client(
     provider: &str,
     env_vars: &HashMap<String, String>,
@@ -451,7 +470,7 @@ impl RolesConfig {
     /// string value. Empty when the section is missing or cannot be used.
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
-            .checked_entries()
+            .checked_entries(&[])
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, value)| value.is_string())
@@ -467,7 +486,10 @@ impl RolesConfig {
     /// One bad key condemns the whole section. A key that differs from a valid
     /// name by case or a stray space would otherwise never match, and the
     /// feature behind it would be off while its owner believes it is on.
-    fn checked_entries(&self) -> Result<Vec<(String, serde_json::Value)>, RoleError> {
+    fn checked_entries(
+        &self,
+        known: &[String],
+    ) -> Result<Vec<(String, serde_json::Value)>, RoleError> {
         let text = match self.0.text() {
             Ok(None) => return Ok(Vec::new()),
             Ok(Some(text)) => text,
@@ -476,7 +498,11 @@ impl RolesConfig {
         let entries = parse_entries(text)?;
         for (index, (name, _)) in entries.iter().enumerate() {
             if !is_role_name(name) {
-                return Err(RoleError::InvalidRoleKey { key: echo(name) });
+                // Redact the whole key before cutting it, so a cut never
+                // leaves the start of a configured value.
+                return Err(RoleError::InvalidRoleKey {
+                    key: echo(&crate::config::model_switch::redact_with(name, known)),
+                });
             }
             if entries[..index].iter().any(|(earlier, _)| earlier == name) {
                 return Err(RoleError::DuplicateRole { role: name.clone() });
@@ -486,9 +512,9 @@ impl RolesConfig {
     }
 
     /// The reference configured for `role`, if any.
-    fn reference(&self, role: &str) -> Result<Option<String>, RoleError> {
+    fn reference(&self, role: &str, known: &[String]) -> Result<Option<String>, RoleError> {
         validate_role_name(role)?;
-        let entries = self.checked_entries()?;
+        let entries = self.checked_entries(known)?;
         match entries.into_iter().find(|(name, _)| name == role) {
             None => Ok(None),
             Some((_, serde_json::Value::String(reference))) => Ok(Some(reference)),
@@ -703,6 +729,14 @@ impl BoundModel {
 impl fmt::Debug for BoundModel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "BoundModel({})", self.label())
+    }
+}
+
+impl ResolvedModel {
+    /// Credential-like values of the provider entry this model resolved to.
+    /// Never shown; used so an advisor keeps them out of what it is sent.
+    pub(crate) fn credential_values(&self) -> Vec<(String, String)> {
+        crate::config::model_switch::credential_values(&self.provider)
     }
 }
 
@@ -1070,7 +1104,8 @@ impl ShaiConfig {
     /// treat as "the feature is off". A role that is configured but cannot be
     /// resolved is an error, never a fallback.
     pub fn resolve_role(&self, role: &str) -> Result<Option<ResolvedModel>, RoleError> {
-        match self.roles.reference(role)? {
+        let known = crate::config::model_switch::provider_secret_values(Some(self));
+        match self.roles.reference(role, &known)? {
             Some(reference) => self.resolve(&reference, Origin::Role(role)).map(Some),
             None => Ok(None),
         }
@@ -1294,6 +1329,7 @@ mod tests {
             prewalk: Default::default(),
             anonymous_fallback: None,
             advisor: Default::default(),
+            secrets: Default::default(),
         }
     }
 
@@ -2367,7 +2403,7 @@ mod tests {
     #[tokio::test]
     async fn incomplete_provider_entry_cannot_back_a_role() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[]);
+        let _guard = crate::config::test_env::UserEnvGuard::enter(&[]);
         let cfg = config(
             vec![provider("anthropic", "claude-sonnet-4-5", &[])],
             &[("planner", "anthropic/claude-haiku-4-5")],
@@ -2511,49 +2547,11 @@ mod tests {
     const CONFIG_KEY: &str = "config-key-for-role-fallback";
     const EXPORTED_KEY: &str = "post-export-key-must-not-be-used";
 
-    /// Serializes process-env and snapshot mutations with tests that call
-    /// [`ShaiConfig::set_env_vars`].
-    struct UserEnvGuard {
-        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl UserEnvGuard {
-        fn enter(vars: &[(&'static str, Option<&str>)]) -> Self {
-            user_env::reset_user_env_snapshot();
-            let previous = user_env::SNAPSHOTTED_KEYS
-                .iter()
-                .copied()
-                .map(|key| (key, std::env::var_os(key)))
-                .collect();
-            for key in user_env::SNAPSHOTTED_KEYS {
-                std::env::remove_var(key);
-            }
-            for (key, value) in vars {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for UserEnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.previous.drain(..) {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            user_env::reset_user_env_snapshot();
-        }
-    }
-
     #[tokio::test]
     async fn env_fallback_works_on_an_official_endpoint() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2577,7 +2575,8 @@ mod tests {
     #[tokio::test]
     async fn orcarouter_key_comes_from_the_env_like_the_main_agent() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("ORCAROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("ORCAROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         // A subagent that pins `orcarouter/<model>` while the key is only in
@@ -2630,7 +2629,7 @@ mod tests {
     #[tokio::test]
     async fn orcarouter_without_any_key_names_both_places_and_no_value() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[]);
+        let _guard = crate::config::test_env::UserEnvGuard::enter(&[]);
         user_env::capture_user_env();
         let cfg = config(
             vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])],
@@ -2649,7 +2648,8 @@ mod tests {
     #[tokio::test]
     async fn env_fallback_is_refused_when_base_url_is_overridden() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2681,7 +2681,8 @@ mod tests {
     #[tokio::test]
     async fn a_cross_provider_env_var_is_not_used() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2706,7 +2707,7 @@ mod tests {
     #[tokio::test]
     async fn a_var_that_only_exists_post_export_is_not_used() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[]);
+        let _guard = crate::config::test_env::UserEnvGuard::enter(&[]);
 
         // Selected provider will export OPENROUTER_API_KEY; the role names
         // a second entry of the same provider that has no key of its own.
@@ -2751,7 +2752,8 @@ mod tests {
     #[tokio::test]
     async fn config_beats_env_for_a_role_key() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2783,7 +2785,8 @@ mod tests {
     #[tokio::test]
     async fn a_cased_config_key_is_used_under_the_canonical_name() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2835,7 +2838,8 @@ mod tests {
     #[tokio::test]
     async fn unrecognized_url_or_host_keys_refuse_env_fallback() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         for (name, value) in [
@@ -2860,7 +2864,8 @@ mod tests {
     #[tokio::test]
     async fn a_whitespace_only_base_url_refuses_env_fallback() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2889,7 +2894,8 @@ mod tests {
                 if other_key == own_key {
                     continue;
                 }
-                let _guard = UserEnvGuard::enter(&[(other_key, Some(USER_KEY))]);
+                let _guard =
+                    crate::config::test_env::UserEnvGuard::enter(&[(other_key, Some(USER_KEY))]);
                 user_env::capture_user_env();
                 let cfg = config(
                     vec![provider(provider_name, model, &[])],
@@ -2942,7 +2948,8 @@ mod tests {
         );
         std::env::set_var("OPENAI_COMPATIBLE_API_KEY", USER_KEY);
         std::env::set_var("OPENAI_COMPATIBLE_BASE_URL", "http://127.0.0.1:9/v1");
-        let _guard = UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let empty = config(
