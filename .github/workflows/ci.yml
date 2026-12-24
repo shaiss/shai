@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   # Fork-only (shaiss/shai): offline self-tests for the Wave 0 shadow labeler.
   # No secrets, no network, no shai binary; never runs the labeler itself.
@@ -105,14 +109,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             binary_name: shai.exe
             asset_name: shai-windows-x86_64.exe
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            binary_name: shai
-            asset_name: shai-macos-x86_64
-          - os: macos-15-intel
-            target: aarch64-apple-darwin
-            binary_name: shai
-            asset_name: shai-macos-aarch64
 
     steps:
       - name: Checkout code
@@ -202,6 +198,74 @@ jobs:
         with:
           name: ${{ matrix.asset_name }}
           path: ${{ matrix.asset_name }}
+          retention-days: 10
+
+  build-macos:
+    name: Build macOS binaries (macos-15-intel)
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin,aarch64-apple-darwin
+
+      - name: Add targets to pinned toolchain
+        shell: bash
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-index-
+
+      - name: Cache target directory
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-macos-dual-target-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-macos-dual-target-
+
+      - name: Build and prepare macOS binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          for spec in "x86_64-apple-darwin:shai-macos-x86_64" "aarch64-apple-darwin:shai-macos-aarch64"; do
+            TARGET="${spec%%:*}"
+            ASSET="${spec#*:}"
+            cargo build --release --target "$TARGET"
+            cp "target/${TARGET}/release/shai" "$ASSET"
+            strip "$ASSET"
+          done
+
+      - name: Upload macOS x86_64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shai-macos-x86_64
+          path: shai-macos-x86_64
+          retention-days: 10
+
+      - name: Upload macOS aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shai-macos-aarch64
+          path: shai-macos-aarch64
           retention-days: 10
 
   install-script:

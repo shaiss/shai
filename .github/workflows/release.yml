@@ -43,14 +43,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             binary_name: shai.exe
             asset_name: shai-windows-x86_64.exe
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            binary_name: shai
-            asset_name: shai-macos-x86_64
-          - os: macos-15-intel
-            target: aarch64-apple-darwin
-            binary_name: shai
-            asset_name: shai-macos-aarch64
 
     steps:
       - name: Checkout tagged commit
@@ -116,9 +108,63 @@ jobs:
             ${{ matrix.asset_name }}.sha256
           if-no-files-found: error
 
+  build-macos:
+    name: Build macOS binaries (macos-15-intel)
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+
+      - name: Install Rust
+        shell: bash
+        # rustup reads rust-toolchain.toml (1.100.0); do not pass "stable"
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup show
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          rustc --version --verbose
+
+      # No actions/cache: tag/release builds must not restore main-scope caches.
+      - name: Build and prepare macOS binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          for spec in "x86_64-apple-darwin:shai-macos-x86_64" "aarch64-apple-darwin:shai-macos-aarch64"; do
+            TARGET="${spec%%:*}"
+            ASSET="${spec#*:}"
+            cargo build --release --locked --target "$TARGET"
+            cp "target/${TARGET}/release/shai" "$ASSET"
+            strip "$ASSET"
+            shasum -a 256 "$ASSET" | tee "$ASSET.sha256"
+          done
+
+      - name: Upload macOS x86_64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shai-macos-x86_64
+          path: |
+            shai-macos-x86_64
+            shai-macos-x86_64.sha256
+          if-no-files-found: error
+
+      - name: Upload macOS aarch64 artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shai-macos-aarch64
+          path: |
+            shai-macos-aarch64
+            shai-macos-aarch64.sha256
+          if-no-files-found: error
+
   publish:
     name: Publish release assets
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the GitHub Release and upload assets via gh
