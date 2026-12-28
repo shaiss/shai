@@ -33,6 +33,45 @@ fn restore_env_vars(applied: &mut Vec<(String, Option<OsString>)>) {
     }
 }
 
+/// The value `name` had in the process environment before
+/// [`ShaiConfig::set_env_vars`] first wrote it, as `(was_written, previous)`.
+///
+/// `was_written` is false when no provider export ever wrote `name`; the
+/// live value is then the user's own.
+pub(crate) fn user_env_before_exports(name: &str) -> (bool, Option<OsString>) {
+    let applied = APPLIED_ENV_VARS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match applied.iter().find(|(written, _)| written == name) {
+        Some((_, previous)) => (true, previous.clone()),
+        None => (false, None),
+    }
+}
+
+/// Undo every provider export, for tests that simulate one.
+#[cfg(test)]
+pub(crate) fn undo_provider_exports_for_tests() {
+    let mut applied = APPLIED_ENV_VARS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    restore_env_vars(&mut applied);
+}
+
+/// For every variable a provider export wrote, the value it had before the
+/// first write (`None` if it was unset): the user's own environment.
+pub(crate) fn env_before_provider_exports() -> Vec<(String, Option<OsString>)> {
+    let applied = APPLIED_ENV_VARS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut seen: Vec<(String, Option<OsString>)> = Vec::new();
+    for (name, previous) in applied.iter() {
+        if !seen.iter().any(|(known, _)| known == name) {
+            seen.push((name.clone(), previous.clone()));
+        }
+    }
+    seen
+}
+
 /// The process environment as [`ShaiConfig::set_env_vars`] last left it.
 ///
 /// Used to put the live agent's variables back if a later

@@ -77,7 +77,7 @@ never passed on the command line or in environment variables.
   permission rules refuse never reaches a hook, and a hook can only deny a
   call, never allow one that was refused.
 - A result served from the cache is still a tool call: matching hooks run
-  for it too.
+  for it too, after the same permission checks as a fresh call.
 - `post_tool` hooks run after the tool finishes, including when it fails or
   is cancelled. A non-zero exit or failure is logged as a warning and never
   changes the tool result. `post_tool` hooks do not run for a call that was
@@ -98,8 +98,28 @@ never passed on the command line or in environment variables.
   command, timeout out of range, unknown key, or the section given twice),
   every tool call is denied until the section is fixed or removed. The rest
   of the config still loads.
-- If the auth config file exists but cannot be loaded at all, tool calls are
-  denied when the file mentions `hooks`, and no hooks run otherwise.
+- If the auth config file exists but cannot be read (for example permission
+  denied), every tool call is denied. If it can be read but cannot be loaded,
+  tool calls are denied when the file mentions `hooks`, and no hooks run
+  otherwise.
+- The auth config is found through the `XDG_CONFIG_HOME` and `HOME` values
+  shai was started with. Values exported later from a provider entry or a
+  downloaded starter do not change which file is read. Sessions built from a
+  startup snapshot (for example by `shai serve`) use the hooks of that
+  snapshot.
+- Hook processes get the environment shai was started with: variables
+  exported from provider entries or downloaded starters are put back to
+  their earlier values, and provider API keys and other secret-looking
+  variables are removed.
+- A hook runs in shai's current working directory. A bare program name in
+  `command` (for example `python3`) is looked up in `PATH` as it was when
+  shai started; use an absolute path if you want to be sure which program
+  runs.
+- The `arguments` on stdin and the `output_preview` of `post_tool` events
+  are not secret-scrubbed. Hooks are local programs you configured yourself,
+  so only point them at programs you trust with tool arguments and output.
+- Cancelling a tool call also stops its running hooks and their child
+  processes, and no further hook is started for that call.
 
 ## Example
 

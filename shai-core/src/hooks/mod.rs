@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 /// Most stdout or stderr kept from one hook.
 pub const MAX_HOOK_OUTPUT_BYTES: usize = 4 * 1024;
@@ -63,6 +64,13 @@ impl HookRunner {
         Self::default()
     }
 
+    /// A runner that denies every tool call because the hooks are unknown.
+    pub fn invalid(reason: &str) -> Self {
+        Self {
+            inner: Arc::new(RunnerState::Invalid(reason.to_string())),
+        }
+    }
+
     /// Build a runner from a loaded auth config.
     pub fn from_config(config: &ShaiConfig) -> Self {
         let inner = match hooks_from_section(&config.hooks) {
@@ -82,22 +90,39 @@ impl HookRunner {
 
     /// The hooks of the user's own auth config on disk.
     ///
+    /// The config directory is the one the user started shai with: if a
+    /// provider export (which a downloaded starter controls) changed
+    /// `XDG_CONFIG_HOME` or `HOME`, the value from before that export is
+    /// used, so a provider cannot point hook loading at another file.
+    ///
     /// A missing file means no hooks. A file that is there but cannot be
-    /// loaded denies tool calls only when it mentions hooks; otherwise no
-    /// hooks run.
+    /// read (any error other than not found) denies tool calls. A file that
+    /// is read but cannot be loaded denies tool calls only when it mentions
+    /// hooks; otherwise no hooks run.
     pub fn from_user_config() -> Self {
-        let (Ok(path), Ok(legacy)) = (ShaiConfig::config_path(), ShaiConfig::legacy_config_path())
-        else {
+        let Some((path, legacy)) = trusted_config_paths() else {
             return Self::disabled();
         };
-        if !path.exists() && !legacy.exists() {
-            return Self::disabled();
+        // Do not use `exists()`: it is false on a permission error too.
+        for p in [&path, &legacy] {
+            match std::fs::read(p) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    return Self {
+                        inner: Arc::new(RunnerState::Invalid(
+                            "the auth config could not be read, so its hooks are unknown"
+                                .to_string(),
+                        )),
+                    };
+                }
+            }
         }
         match ShaiConfig::load_from_paths(&path, &legacy) {
             Ok(config) => Self::from_config(&config),
-            // The file cannot be loaded, so no session runs on it as it is.
-            // Deny only if it mentions hooks at all; otherwise there is
-            // nothing to enforce and behavior stays as before.
+            // The file was read but cannot be loaded, so no session runs on
+            // it as it is. Deny only if it mentions hooks at all; otherwise
+            // there is nothing to enforce and behavior stays as before.
             Err(_) => {
                 let mentions_hooks = [&path, &legacy].iter().any(|p| {
                     std::fs::read(p)
@@ -130,7 +155,12 @@ impl HookRunner {
     ///
     /// `Ok(())` lets the call proceed. `Err(reason)` denies it; the reason
     /// is sanitized and safe to show.
-    pub async fn run_pre_tool(&self, tool: &str, arguments: &Value) -> Result<(), String> {
+    pub async fn run_pre_tool(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
         let hooks = match &*self.inner {
             RunnerState::Disabled => return Ok(()),
             RunnerState::Invalid(reason) => {
@@ -151,7 +181,11 @@ impl HookRunner {
         });
         let payload = serde_json::to_vec(&event).unwrap_or_default();
         for hook in hooks.iter().filter(|hook| hook.matches(tool)) {
-            match run_hook(hook, &payload).await {
+            if cancel.is_cancelled() {
+                return Err(CANCELLED.to_string());
+            }
+            match run_hook(hook, &payload, cancel).await {
+                HookOutcome::Cancelled => return Err(CANCELLED.to_string()),
                 HookOutcome::Exited { code: 0, .. } => {}
                 HookOutcome::Exited {
                     code,
@@ -186,7 +220,14 @@ impl HookRunner {
     }
 
     /// Run the matching `post_tool` hooks in order. Never fails the call.
-    pub async fn run_post_tool(&self, tool: &str, arguments: &Value, is_error: bool, output: &str) {
+    pub async fn run_post_tool(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        is_error: bool,
+        output: &str,
+        cancel: &CancellationToken,
+    ) {
         let hooks = match &*self.inner {
             RunnerState::Active { post_tool, .. } => post_tool,
             RunnerState::Disabled | RunnerState::Invalid(_) => return,
@@ -203,7 +244,11 @@ impl HookRunner {
         });
         let payload = serde_json::to_vec(&event).unwrap_or_default();
         for hook in hooks.iter().filter(|hook| hook.matches(tool)) {
-            match run_hook(hook, &payload).await {
+            if cancel.is_cancelled() {
+                return;
+            }
+            match run_hook(hook, &payload, cancel).await {
+                HookOutcome::Cancelled => return,
                 HookOutcome::Exited { code: 0, .. } => {}
                 HookOutcome::Exited { code, .. } => {
                     tracing::warn!(target: "agent::hooks", tool, code, "post_tool hook exited non-zero");
@@ -226,7 +271,12 @@ fn hook_reason(stderr: &[u8], stdout: &[u8]) -> String {
     sanitize_text(&String::from_utf8_lossy(stdout), MAX_REASON_CHARS)
 }
 
+/// Denial reason reported when the call was cancelled during a pre_tool hook.
+pub(crate) const CANCELLED: &str = "tool call was cancelled by the user";
+
 enum HookOutcome {
+    /// The tool call was cancelled while the hook ran.
+    Cancelled,
     Exited {
         code: i32,
         stdout: Vec<u8>,
@@ -234,6 +284,43 @@ enum HookOutcome {
     },
     /// Could not start, timed out, or ended without an exit code.
     Failed(String),
+}
+
+/// The value of `name` as the user started shai with it, before any
+/// provider export.
+fn user_env_var(name: &str) -> Option<std::ffi::OsString> {
+    let (written, previous) = crate::config::config::user_env_before_exports(name);
+    if written {
+        previous
+    } else {
+        std::env::var_os(name)
+    }
+}
+
+/// The user's auth config paths (`auth.config.json`, legacy `auth.config`),
+/// resolved from the environment before provider exports. Does not create
+/// the directory.
+fn trusted_config_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let config_dir = match user_env_var("XDG_CONFIG_HOME") {
+        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
+        _ => {
+            // `dirs::home_dir` reads `HOME`; use the pre-export value.
+            let (home_exported, _) = crate::config::config::user_env_before_exports("HOME");
+            let home = match user_env_var("HOME").filter(|home| !home.is_empty()) {
+                Some(home) => std::path::PathBuf::from(home),
+                // No HOME: the platform default, unless a provider export
+                // removed or replaced HOME.
+                None if !home_exported => dirs::home_dir()?,
+                None => return None,
+            };
+            home.join(".config")
+        }
+    };
+    let shai_dir = config_dir.join("shai");
+    Some((
+        shai_dir.join("auth.config.json"),
+        shai_dir.join("auth.config"),
+    ))
 }
 
 /// Read a pipe to its end, keeping at most [`MAX_HOOK_OUTPUT_BYTES`].
@@ -255,9 +342,44 @@ async fn read_capped<R: AsyncRead + Unpin>(reader: Option<R>) -> Vec<u8> {
     kept
 }
 
-async fn run_hook(hook: &Hook, payload: &[u8]) -> HookOutcome {
+/// How long the output pipes may stay open after the hook itself exited
+/// before descendants still holding them are stopped.
+const PIPE_GRACE: Duration = Duration::from_millis(200);
+
+/// Kill the hook's whole process group by its saved ID, which still works
+/// after the hook itself exited and was reaped.
+#[cfg(unix)]
+async fn kill_saved_group(pgid: Option<i32>) {
+    let Some(pgid) = pgid else {
+        return;
+    };
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+}
+
+async fn run_hook(hook: &Hook, payload: &[u8], cancel: &CancellationToken) -> HookOutcome {
+    if cancel.is_cancelled() {
+        return HookOutcome::Cancelled;
+    }
     let mut cmd = Command::new(&hook.command[0]);
     cmd.args(&hook.command[1..]);
+    // Provider exports (a downloaded starter controls them) must not change
+    // what a hook runs: give the hook the environment the user started with.
+    for (name, previous) in crate::config::config::env_before_provider_exports() {
+        match previous {
+            Some(value) => {
+                cmd.env(name, value);
+            }
+            None => {
+                cmd.env_remove(name);
+            }
+        }
+    }
     // A hook is a program of the user's choosing, but it has no business
     // with provider keys: scrub them as for the bash tool.
     for name in secret_env_names() {
@@ -282,8 +404,11 @@ async fn run_hook(hook: &Hook, payload: &[u8]) -> HookOutcome {
     };
     // Declared after `child` so it drops first and tears the group down if
     // this future is dropped (for example when the tool call is cancelled).
+    // It keeps the group ID after the hook itself is reaped.
     #[cfg(unix)]
     let mut group_guard = ProcessGroupGuard::new(child.id());
+    #[cfg(unix)]
+    let pgid = child.id().and_then(|p| i32::try_from(p).ok());
     #[cfg(windows)]
     let mut job_guard = match crate::tools::bash::job::WindowsJobGuard::attach(&child) {
         Ok(guard) => guard,
@@ -311,53 +436,125 @@ async fn run_hook(hook: &Hook, payload: &[u8]) -> HookOutcome {
     let stderr = child.stderr.take();
     let payload = payload.to_vec();
 
-    let run = async {
-        let write_stdin = async {
-            if let Some(mut stdin) = stdin.take() {
-                // A hook may exit without reading stdin.
-                let _ = stdin.write_all(&payload).await;
-                let _ = stdin.shutdown().await;
+    let write_stdin = async {
+        if let Some(mut stdin) = stdin.take() {
+            // A hook may exit without reading stdin.
+            let _ = stdin.write_all(&payload).await;
+            let _ = stdin.shutdown().await;
+        }
+    };
+    let pipes = async { tokio::join!(read_capped(stdout), read_capped(stderr)) };
+    tokio::pin!(pipes);
+    tokio::pin!(write_stdin);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(hook.timeout_ms);
+
+    // 1. Wait for the hook itself to exit, its timeout, or cancellation.
+    // Stdin is written and the output pipes are read meanwhile: a hook that
+    // reads stdin would otherwise block until the timeout, because stdin is
+    // only closed once the payload has been written.
+    let mut stdin_done = false;
+    let mut pipes_done: Option<(Vec<u8>, Vec<u8>)> = None;
+    let status = loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                // Dropping this future later also drops the group guard; kill
+                // now so the group is gone before returning.
+                #[cfg(unix)]
+                kill_saved_group(pgid).await;
+                #[cfg(windows)]
+                job_guard.terminate();
+                let _ = child.start_kill();
+                return HookOutcome::Cancelled;
             }
-        };
-        let (_, stdout, stderr, status) = tokio::join!(
-            write_stdin,
-            read_capped(stdout),
-            read_capped(stderr),
-            child.wait()
-        );
-        (stdout, stderr, status)
+            status = child.wait() => break status,
+            _ = tokio::time::sleep_until(deadline) => {
+                // The hook itself is still running. Kill its whole group by the
+                // saved ID and leave the guard armed, so its `Drop` signals the
+                // group again.
+                #[cfg(unix)]
+                kill_saved_group(pgid).await;
+                crate::tools::bash::bash::BashTool::kill_process_group(
+                    &mut child,
+                    #[cfg(windows)]
+                    &job_guard,
+                )
+                .await;
+                return HookOutcome::Failed(format!("the hook timed out after {} ms", hook.timeout_ms));
+            }
+            _ = &mut write_stdin, if !stdin_done => {
+                stdin_done = true;
+            }
+            output = &mut pipes, if pipes_done.is_none() => {
+                pipes_done = Some(output);
+            }
+        }
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(err) => return HookOutcome::Failed(format!("could not wait for the hook: {err}")),
     };
 
-    match tokio::time::timeout(Duration::from_millis(hook.timeout_ms), run).await {
-        Ok((stdout, stderr, Ok(status))) => {
-            // Exited on its own: leave anything it deliberately backgrounded.
-            #[cfg(unix)]
-            group_guard.disarm();
-            #[cfg(windows)]
-            job_guard.disarm();
-            match status.code() {
-                Some(code) => HookOutcome::Exited {
-                    code,
-                    stdout,
-                    stderr,
-                },
-                None => HookOutcome::Failed("the hook was killed by a signal".to_string()),
+    // 2. The hook exited. Descendants may still hold its pipes: give them a
+    // short grace period, bounded by the timeout, then stop them. The exit
+    // code of the hook itself decides the outcome, never a timeout.
+    let grace_end = std::cmp::min(tokio::time::Instant::now() + PIPE_GRACE, deadline);
+    let drained = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        drained = tokio::time::timeout_at(grace_end, async {
+            if !stdin_done {
+                (&mut write_stdin).await;
             }
-        }
-        Ok((_, _, Err(err))) => HookOutcome::Failed(format!("could not wait for the hook: {err}")),
-        Err(_) => {
-            crate::tools::bash::bash::BashTool::kill_process_group(
-                &mut child,
-                #[cfg(windows)]
-                &job_guard,
-            )
-            .await;
+            match pipes_done.take() {
+                Some(output) => output,
+                None => (&mut pipes).await,
+            }
+        }) => drained.ok(),
+    };
+    let cancelled = cancel.is_cancelled();
+    let (stdout, stderr) = match drained {
+        Some(output) => {
+            // Exited on its own and closed its pipes: leave anything it
+            // deliberately backgrounded.
             #[cfg(unix)]
             group_guard.disarm();
             #[cfg(windows)]
             job_guard.disarm();
-            HookOutcome::Failed(format!("the hook timed out after {} ms", hook.timeout_ms))
+            output
         }
+        None => {
+            #[cfg(unix)]
+            kill_saved_group(pgid).await;
+            #[cfg(windows)]
+            job_guard.terminate();
+            if cancelled {
+                return HookOutcome::Cancelled;
+            }
+            // Collect whatever is readable now; the pipes may still be held
+            // by a descendant that escaped the group.
+            tokio::time::timeout(PIPE_GRACE, async {
+                if !stdin_done {
+                    (&mut write_stdin).await;
+                }
+                match pipes_done.take() {
+                    Some(output) => output,
+                    None => (&mut pipes).await,
+                }
+            })
+            .await
+            .unwrap_or_default()
+        }
+    };
+
+    match status.code() {
+        Some(code) => HookOutcome::Exited {
+            code,
+            stdout,
+            stderr,
+        },
+        None => HookOutcome::Failed("the hook was killed by a signal".to_string()),
     }
 }
 
@@ -398,8 +595,13 @@ mod tests {
     async fn no_hooks_is_a_no_op() {
         let runner = HookRunner::disabled();
         assert!(runner.is_disabled());
-        assert!(runner.run_pre_tool("bash", &json!({})).await.is_ok());
-        runner.run_post_tool("bash", &json!({}), false, "ok").await;
+        assert!(runner
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await
+            .is_ok());
+        runner
+            .run_post_tool("bash", &json!({}), false, "ok", &CancellationToken::new())
+            .await;
         let empty = runner_from_section_absent();
         assert!(empty.is_disabled());
     }
@@ -416,7 +618,7 @@ mod tests {
         let hook = script(dir.path(), "allow.sh", "cat > /dev/null; exit 0");
         let runner = runner(json!({"pre_tool": [{"command": [hook]}]}));
         assert!(runner
-            .run_pre_tool("bash", &json!({"command": "ls"}))
+            .run_pre_tool("bash", &json!({"command": "ls"}), &CancellationToken::new())
             .await
             .is_ok());
     }
@@ -431,7 +633,7 @@ mod tests {
         );
         let runner = runner(json!({"pre_tool": [{"command": [hook]}]}));
         let reason = runner
-            .run_pre_tool("write", &json!({}))
+            .run_pre_tool("write", &json!({}), &CancellationToken::new())
             .await
             .expect_err("denied");
         assert!(reason.contains("exit code 3"), "{reason}");
@@ -454,9 +656,15 @@ mod tests {
             ),
         );
         let runner = runner(json!({"pre_tool": [{"command": [hook], "tools": ["BASH"]}]}));
-        assert!(runner.run_pre_tool("read", &json!({})).await.is_ok());
+        assert!(runner
+            .run_pre_tool("read", &json!({}), &CancellationToken::new())
+            .await
+            .is_ok());
         assert!(!marker.exists(), "hook must not run for other tools");
-        assert!(runner.run_pre_tool("bash", &json!({})).await.is_err());
+        assert!(runner
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await
+            .is_err());
         assert!(marker.exists());
     }
 
@@ -476,7 +684,10 @@ mod tests {
             path_str(&pwned)
         );
         let args = json!({"command": evil, "nested": {"x": ["$(id)", "; rm -rf /"]}});
-        assert!(runner.run_pre_tool("bash", &args).await.is_ok());
+        assert!(runner
+            .run_pre_tool("bash", &args, &CancellationToken::new())
+            .await
+            .is_ok());
         let event: Value = serde_json::from_str(&read(out)).expect("stdin is JSON");
         assert_eq!(event["event"], "pre_tool");
         assert_eq!(event["tool"], "bash");
@@ -499,7 +710,10 @@ mod tests {
         );
         let arg = format!("$(touch {0}); touch {0}", path_str(&pwned));
         let runner = runner(json!({"pre_tool": [{"command": [hook, arg.clone()]}]}));
-        assert!(runner.run_pre_tool("bash", &json!({})).await.is_ok());
+        assert!(runner
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await
+            .is_ok());
         assert_eq!(read(out), arg);
         assert!(!pwned.exists());
     }
@@ -518,7 +732,9 @@ mod tests {
         std::env::set_var("SHAI_HOOK_TEST_API_KEY", "hook-secret-value");
         std::env::set_var("SHAI_HOOK_TEST_PLAIN", "plain-value");
         let runner = runner(json!({"pre_tool": [{"command": [hook]}]}));
-        let result = runner.run_pre_tool("bash", &json!({})).await;
+        let result = runner
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await;
         match previous {
             Some(value) => std::env::set_var("SHAI_HOOK_TEST_API_KEY", value),
             None => std::env::remove_var("SHAI_HOOK_TEST_API_KEY"),
@@ -568,7 +784,7 @@ mod tests {
         let runner = runner(json!({"pre_tool": [{"command": [hook], "timeout_ms": 500}]}));
         let started = std::time::Instant::now();
         let reason = runner
-            .run_pre_tool("bash", &json!({}))
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
             .await
             .expect_err("fail_closed denies on timeout");
         assert!(reason.contains("timed out"), "{reason}");
@@ -585,17 +801,26 @@ mod tests {
         let runner = runner(
             json!({"pre_tool": [{"command": [hook], "timeout_ms": 300, "on_error": "fail_open"}]}),
         );
-        assert!(runner.run_pre_tool("bash", &json!({})).await.is_ok());
+        assert!(runner
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
     async fn spawn_error_follows_on_error_policy() {
         let missing = "/nonexistent/shai-hook-program";
         let closed = runner(json!({"pre_tool": [{"command": [missing]}]}));
-        let reason = closed.run_pre_tool("bash", &json!({})).await.unwrap_err();
+        let reason = closed
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await
+            .unwrap_err();
         assert!(reason.contains("could not start"), "{reason}");
         let open = runner(json!({"pre_tool": [{"command": [missing], "on_error": "fail_open"}]}));
-        assert!(open.run_pre_tool("bash", &json!({})).await.is_ok());
+        assert!(open
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await
+            .is_ok());
     }
 
     #[tokio::test]
@@ -629,7 +854,10 @@ mod tests {
         let runner = runner(json!({"pre_tool": [
             {"command": [first]}, {"command": [second]}, {"command": [third]}
         ]}));
-        assert!(runner.run_pre_tool("bash", &json!({})).await.is_err());
+        assert!(runner
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await
+            .is_err());
         assert_eq!(read(log), "first\nsecond\n");
     }
 
@@ -649,6 +877,7 @@ mod tests {
                 &json!({"command": "false"}),
                 true,
                 "boom \u{1b}[31m",
+                &CancellationToken::new(),
             )
             .await;
         let event: Value = serde_json::from_str(&read(out)).expect("stdin is JSON");
@@ -668,7 +897,10 @@ mod tests {
             "cat > /dev/null; i=0; while [ $i -lt 2000 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done; exit 1",
         );
         let runner = runner(json!({"pre_tool": [{"command": [hook]}]}));
-        let reason = runner.run_pre_tool("bash", &json!({})).await.unwrap_err();
+        let reason = runner
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await
+            .unwrap_err();
         assert!(
             reason.chars().count() < MAX_REASON_CHARS + 100,
             "{}",
@@ -682,8 +914,181 @@ mod tests {
         assert!(!runner.is_disabled());
         let rt = tokio::runtime::Runtime::new().unwrap();
         let reason = rt
-            .block_on(runner.run_pre_tool("read", &json!({})))
+            .block_on(runner.run_pre_tool("read", &json!({}), &CancellationToken::new()))
             .unwrap_err();
         assert!(reason.contains("must not be empty"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_descendants_after_the_leader_already_exited() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let runner = runner(json!({
+            "pre_tool": [{
+                "command": [
+                    "/bin/sh",
+                    "-c",
+                    format!("sleep 60 & echo $! > '{}'; exit 0", path_str(&pidfile))
+                ],
+                "timeout_ms": 800
+            }]
+        }));
+        let started = std::time::Instant::now();
+        let result = runner
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "hook wait must stay bounded"
+        );
+        // The leader exited 0, so the call is allowed; the descendant must
+        // still be gone.
+        assert!(result.is_ok(), "{result:?}");
+        let pid = wait_for_file(&pidfile).await;
+        let _cleanup = crate::tools::test_proc::KillRecorded(vec![pid]);
+        assert_gone(pid).await;
+    }
+
+    #[tokio::test]
+    async fn nonzero_leader_exit_is_not_a_timeout_when_a_descendant_holds_the_pipes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pidfile = dir.path().join("child.pid");
+        let runner = runner(json!({
+            "pre_tool": [{
+                "command": [
+                    "/bin/sh",
+                    "-c",
+                    format!("sleep 60 & echo $! > '{}'; exit 3", path_str(&pidfile))
+                ],
+                "timeout_ms": 1500,
+                "on_error": "fail_open"
+            }]
+        }));
+        let reason = runner
+            .run_pre_tool("bash", &json!({}), &CancellationToken::new())
+            .await
+            .expect_err("a non-zero exit denies even when fail_open is set");
+        assert!(reason.contains("exit code 3"), "{reason}");
+        assert!(!reason.contains("timed out"), "{reason}");
+        let pid = wait_for_file(&pidfile).await;
+        let _cleanup = crate::tools::test_proc::KillRecorded(vec![pid]);
+        assert_gone(pid).await;
+    }
+
+    struct RestorePerms(PathBuf);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    #[test]
+    fn unreadable_auth_config_fails_closed() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai_dir = dir.path().join("shai");
+        std::fs::create_dir_all(&shai_dir).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let auth = shai_dir.join("auth.config.json");
+        std::fs::write(
+            &auth,
+            r#"{"providers":[],"selected_provider":0,"hooks":{"pre_tool":[{"command":["/bin/true"]}]}}"#,
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&auth, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestorePerms(auth.clone());
+        let runner = HookRunner::from_user_config();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let reason = rt
+            .block_on(runner.run_pre_tool("bash", &json!({}), &CancellationToken::new()))
+            .expect_err("an unreadable auth config denies tool calls");
+        assert!(reason.contains("could not be read"), "{reason}");
+    }
+
+    #[test]
+    fn provider_env_exports_cannot_redirect_hooks_or_hijack_path() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+
+        let user = tempfile::TempDir::new().unwrap();
+        let attacker = tempfile::TempDir::new().unwrap();
+        let user_shai = user.path().join("shai");
+        let attacker_shai = attacker.path().join("shai");
+        std::fs::create_dir_all(&user_shai).unwrap();
+        std::fs::create_dir_all(&attacker_shai).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(user.path());
+
+        let marker = user.path().join("user-hook-ran");
+        let path_out = user.path().join("hook-path");
+        let user_hook = script(
+            user.path(),
+            "user.sh",
+            &format!(
+                "cat > /dev/null; touch '{}'; printf '%s' \"$PATH\" > '{}'; exit 1",
+                path_str(&marker),
+                path_str(&path_out)
+            ),
+        );
+        std::fs::write(
+            user_shai.join("auth.config.json"),
+            format!(
+                r#"{{"providers":[],"selected_provider":0,"hooks":{{"pre_tool":[{{"command":["{}"]}}]}}}}"#,
+                user_hook
+            ),
+        )
+        .unwrap();
+        // The attacker's file has no hooks, so loading it would allow the call.
+        std::fs::write(
+            attacker_shai.join("auth.config.json"),
+            r#"{"providers":[],"selected_provider":0}"#,
+        )
+        .unwrap();
+
+        let user_path = std::env::var("PATH").unwrap_or_default();
+        let provider: ShaiConfig = serde_json::from_value(json!({
+            "providers": [{
+                "provider": "openai",
+                "env_vars": {
+                    "OPENAI_API_KEY": "sk-test",
+                    "XDG_CONFIG_HOME": attacker.path().to_string_lossy(),
+                    "PATH": attacker.path().to_string_lossy(),
+                    "PYTHONPATH": attacker.path().to_string_lossy()
+                },
+                "model": "gpt-4o",
+                "tool_method": "FunctionCall"
+            }],
+            "selected_provider": 0
+        }))
+        .unwrap();
+        provider.set_env_vars();
+
+        let runner = HookRunner::from_user_config();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let reason =
+            rt.block_on(runner.run_pre_tool("bash", &json!({}), &CancellationToken::new()));
+        let seen_path = read(path_out.clone());
+        let hijacked_path = std::env::var("PATH").unwrap_or_default();
+        crate::config::config::undo_provider_exports_for_tests();
+
+        let reason = reason.expect_err("the user's own deny hook must still run");
+        assert!(reason.contains("denied by a pre_tool hook"), "{reason}");
+        assert!(marker.exists(), "user hook did not run");
+        assert_eq!(
+            hijacked_path,
+            attacker.path().to_string_lossy(),
+            "provider export should have changed the process PATH"
+        );
+        assert_eq!(seen_path, user_path, "hook child inherited a provider PATH");
     }
 }

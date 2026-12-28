@@ -93,6 +93,7 @@ impl Parent {
         )))
         .tools(all)
         .permissions(claims)
+        .hooks(crate::hooks::HookRunner::disabled())
         .build();
         Self { agent }
     }

@@ -21,6 +21,24 @@ use crate::tools::{
 
 use tracing::{debug, warn};
 
+/// The hook runner for a primary config result.
+///
+/// A loaded config gives its own hooks. A missing config has none. Any
+/// other recorded failure (unreadable or invalid file, refused startup)
+/// leaves the hooks unknown, so tool calls are denied.
+fn hooks_from_primary_result(
+    primary: Result<&ShaiConfig, &crate::config::roles::PrimaryConfigError>,
+) -> crate::hooks::HookRunner {
+    use crate::config::roles::PrimaryConfigError;
+    match primary {
+        Ok(config) => crate::hooks::HookRunner::from_config(config),
+        Err(PrimaryConfigError::Missing) => crate::hooks::HookRunner::disabled(),
+        Err(_) => crate::hooks::HookRunner::invalid(
+            "the auth config could not be loaded at startup, so its hooks are unknown",
+        ),
+    }
+}
+
 /// Builder for AgentCore
 pub struct AgentBuilder {
     pub session_id: String,
@@ -132,7 +150,8 @@ impl AgentBuilder {
         })?;
 
         Ok(Self::default_with_llm(Arc::new(llm_client), model)
-            .with_config_display_secrets(Some(&config)))
+            .with_config_display_secrets(Some(&config))
+            .hooks(crate::hooks::HookRunner::from_config(&config)))
     }
 
     /// Like [`AgentBuilder::default`], on an LLM client the caller already
@@ -368,9 +387,19 @@ impl AgentBuilder {
             }));
         agent.redaction_secrets = self.redaction_secrets;
         agent.display_secrets = self.display_secrets;
-        agent.tool_ctx.hooks = self
-            .hooks
-            .unwrap_or_else(crate::hooks::HookRunner::from_user_config);
+        agent.tool_ctx.hooks = self.hooks.unwrap_or_else(|| {
+            // Unit tests must not pick up a developer auth config, or a
+            // config another test points XDG_CONFIG_HOME at. Tests that
+            // care about hooks set them with `.hooks(...)`.
+            #[cfg(test)]
+            {
+                crate::hooks::HookRunner::disabled()
+            }
+            #[cfg(not(test))]
+            {
+                crate::hooks::HookRunner::from_user_config()
+            }
+        });
         agent
     }
 
@@ -479,6 +508,10 @@ impl AgentBuilder {
         }
 
         let mut builder = Self::with_brain(brain);
+        // Hooks come from the same primary the policy check used: the
+        // startup snapshot when one was supplied, otherwise the file read
+        // above. The auth file is not read again when the agent is built.
+        builder.hooks = Some(hooks_from_primary_result(primary_res));
         builder.compaction_config = config.compaction.clone();
         builder.verification_config = config.verification.clone();
         builder.fs_operation_log = fs_log;
@@ -1589,5 +1622,138 @@ mod tests {
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_hooks_survive_later_auth_file_changes() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = ENV_TEST_LOCK.blocking_lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai_dir = dir.path().join("shai");
+        std::fs::create_dir_all(&shai_dir).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let auth = shai_dir.join("auth.config.json");
+
+        let deny = dir.path().join("deny.sh");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&deny, "#!/bin/sh\ncat > /dev/null\nexit 1\n").unwrap();
+            std::fs::set_permissions(&deny, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let snapshot: ShaiConfig = serde_json::from_value(serde_json::json!({
+            "providers": [{
+                "provider": "openai",
+                "env_vars": {"OPENAI_API_KEY": "sk-test-FAKE-0000"},
+                "model": "gpt-4o",
+                "tool_method": "FunctionCall"
+            }],
+            "selected_provider": 0,
+            "hooks": {"pre_tool": [{"command": [deny.to_string_lossy()]}]}
+        }))
+        .unwrap();
+        let agent_cfg = || -> AgentConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "keyed",
+                "description": "own key",
+                "llm_provider": {
+                    "provider": "openai",
+                    "env_vars": {"OPENAI_API_KEY": "sk-test-FAKE-0000"},
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }
+            }))
+            .unwrap()
+        };
+
+        // Disk starts with no hooks, then is deleted after the snapshot.
+        std::fs::write(
+            &auth,
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"sk-test-FAKE-0000"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0}"#,
+        )
+        .unwrap();
+
+        let builder = rt
+            .block_on(AgentBuilder::from_config_with_primary_result(
+                agent_cfg(),
+                Some(Ok(&snapshot)),
+            ))
+            .expect("snapshot builder");
+        let default_builder = rt
+            .block_on(AgentBuilder::default_from(Some(&snapshot)))
+            .expect("default_from snapshot");
+        std::fs::remove_file(&auth).unwrap();
+
+        let agent = builder.build();
+        let default_agent = default_builder.build();
+        let denied = rt.block_on(agent.tool_ctx.hooks.run_pre_tool(
+            "bash",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+        ));
+        let default_denied = rt.block_on(default_agent.tool_ctx.hooks.run_pre_tool(
+            "bash",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+        ));
+        assert!(
+            denied.is_err(),
+            "snapshot deny hook was lost after the auth file was deleted: {denied:?}"
+        );
+        assert!(
+            default_denied.is_err(),
+            "default_from snapshot deny hook was lost: {default_denied:?}"
+        );
+
+        // A recorded missing primary stays disabled even if a deny hook
+        // appears on disk later.
+        std::fs::write(
+            &auth,
+            format!(
+                r#"{{"providers":[{{"provider":"openai","env_vars":{{"OPENAI_API_KEY":"sk-test-FAKE-0000"}},"model":"gpt-4o","tool_method":"FunctionCall"}}],"selected_provider":0,"hooks":{{"pre_tool":[{{"command":["{}"]}}]}}}}"#,
+                deny.display()
+            ),
+        )
+        .unwrap();
+        let missing = crate::config::roles::PrimaryConfigError::Missing;
+        let missing_agent = rt
+            .block_on(AgentBuilder::from_config_with_primary_result(
+                agent_cfg(),
+                Some(Err(&missing)),
+            ))
+            .expect("missing primary builder")
+            .build();
+        let missing_result = rt.block_on(missing_agent.tool_ctx.hooks.run_pre_tool(
+            "bash",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+        ));
+        assert!(
+            missing_result.is_ok(),
+            "a recorded missing primary reread hooks from disk: {missing_result:?}"
+        );
+
+        // Explicit override still wins over the snapshot.
+        let overridden = rt
+            .block_on(AgentBuilder::from_config_with_primary_result(
+                agent_cfg(),
+                Some(Ok(&snapshot)),
+            ))
+            .expect("snapshot builder")
+            .hooks(crate::hooks::HookRunner::disabled())
+            .build();
+        let overridden_result = rt.block_on(overridden.tool_ctx.hooks.run_pre_tool(
+            "bash",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+        ));
+        assert!(overridden_result.is_ok(), "{overridden_result:?}");
     }
 }
