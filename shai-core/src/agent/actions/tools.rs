@@ -189,11 +189,51 @@ impl AgentCore {
                         None
                     };
 
-                    // Execute or use cached result
+                    // Execute or use cached result. A cached result is still a
+                    // tool call: pre_tool hooks get to deny it, and post_tool
+                    // hooks observe it.
                     let result: ToolResult = if let Some(cached) = cached_output {
-                        ToolResult::success(cached)
+                        match tool_ctx
+                            .hooks
+                            .run_pre_tool(&call.tool_name, &call.parameters)
+                            .await
+                        {
+                            Err(reason) => ToolResult::error(reason),
+                            Ok(()) => {
+                                let result = ToolResult::success(cached);
+                                tool_ctx
+                                    .hooks
+                                    .run_post_tool(
+                                        &call.tool_name,
+                                        &call.parameters,
+                                        !result.is_success(),
+                                        &result.to_string(),
+                                    )
+                                    .await;
+                                result
+                            }
+                        }
                     } else if let Some(ref cached) = cached_read {
-                        ToolResult::success(cached.clone())
+                        match tool_ctx
+                            .hooks
+                            .run_pre_tool(&call.tool_name, &call.parameters)
+                            .await
+                        {
+                            Err(reason) => ToolResult::error(reason),
+                            Ok(()) => {
+                                let result = ToolResult::success(cached.clone());
+                                tool_ctx
+                                    .hooks
+                                    .run_post_tool(
+                                        &call.tool_name,
+                                        &call.parameters,
+                                        !result.is_success(),
+                                        &result.to_string(),
+                                    )
+                                    .await;
+                                result
+                            }
+                        }
                     } else {
                         // execute tool
                         let tool_handle = Self::spawn_tool_exec(
@@ -203,6 +243,7 @@ impl AgentCore {
                             tool_ctx.claims.clone(),
                             public_event_tx.clone(),
                             tool_ctx.internal_tx.subscribe(),
+                            tool_ctx.hooks.clone(),
                         );
 
                         // wait for result (or for cancellation)
@@ -374,6 +415,7 @@ impl AgentCore {
         claims: Arc<RwLock<ClaimManager>>,
         public_event_tx: Option<broadcast::Sender<AgentEvent>>,
         mut internal_rx: broadcast::Receiver<InternalAgentEvent>,
+        hooks: crate::hooks::HookRunner,
     ) -> JoinHandle<ToolResult> {
         tokio::spawn(async move {
             // Read-only tools are always allowed without permission
@@ -409,13 +451,30 @@ impl AgentCore {
                 return ToolResult::denied();
             }
 
+            // pre_tool hooks run after the permission checks, so they can
+            // only further deny a call, never allow one that was refused.
+            if let Err(reason) = hooks.run_pre_tool(&call.tool_name, &call.parameters).await {
+                return ToolResult::error(reason);
+            }
+
             // Execute tool with cancellation support
-            tokio::select! {
+            let result = tokio::select! {
                 result = tool.execute_json(call.parameters.clone(), Some(cancel_token.clone())) => result,
                 _ = cancel_token.cancelled() => {
                     ToolResult::error("tool call was cancelled by the user".to_string())
                 }
-            }
+            };
+
+            // post_tool hooks only observe the finished call.
+            hooks
+                .run_post_tool(
+                    &call.tool_name,
+                    &call.parameters,
+                    !result.is_success(),
+                    &result.to_string(),
+                )
+                .await;
+            result
         })
     }
 
@@ -631,6 +690,7 @@ mod tests {
             Arc::new(RwLock::new(claims)),
             None,
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
         );
         handle.await.expect("tool execution task panicked")
     }
@@ -687,6 +747,7 @@ mod tests {
             Arc::new(RwLock::new(claims)),
             None,
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let pids = loop {
@@ -790,6 +851,7 @@ mod tests {
             Arc::new(RwLock::new(plan_mode_claims())),
             Some(event_tx),
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
         );
 
         respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Deny).await;
@@ -812,6 +874,7 @@ mod tests {
             Arc::new(RwLock::new(plan_mode_claims())),
             Some(event_tx),
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
         );
 
         respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Allow).await;
@@ -879,6 +942,7 @@ mod tests {
             Arc::new(RwLock::new(claims)),
             Some(event_tx),
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
         );
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
             .await
@@ -1430,5 +1494,209 @@ mod tests {
         // error it can recover from); a subagent's turn ends.
         assert!(!headless_write_counts_as_denied(false).await);
         assert!(headless_write_counts_as_denied(true).await);
+    }
+
+    // ---- hooks around tool calls -------------------------------------------
+
+    #[cfg(unix)]
+    fn hooks_from(section: serde_json::Value) -> crate::hooks::HookRunner {
+        let config: crate::config::config::ShaiConfig = serde_json::from_value(serde_json::json!({
+            "providers": [],
+            "selected_provider": 0,
+            "hooks": section,
+        }))
+        .unwrap();
+        crate::hooks::HookRunner::from_config(&config)
+    }
+
+    #[cfg(unix)]
+    fn hook_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    async fn exec_with_hooks(
+        tool: Arc<dyn AnyTool>,
+        call: ToolCall,
+        claims: ClaimManager,
+        hooks: crate::hooks::HookRunner,
+    ) -> ToolResult {
+        let (_internal_tx, internal_rx) = broadcast::channel(16);
+        AgentCore::spawn_tool_exec(
+            tool,
+            call,
+            CancellationToken::new(),
+            Arc::new(RwLock::new(claims)),
+            None,
+            internal_rx,
+            hooks,
+        )
+        .await
+        .expect("tool execution task panicked")
+    }
+
+    #[cfg(unix)]
+    fn bash_touch(marker: &std::path::Path) -> ToolCall {
+        make_call(
+            "bash",
+            serde_json::json!({"command": format!("touch '{}'", marker.display())}),
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_tool_hook_denial_stops_the_tool_and_returns_its_reason() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let hook_ran = dir.path().join("hook-ran");
+        let hook = hook_script(
+            dir.path(),
+            "deny.sh",
+            &format!(
+                "cat > /dev/null; touch '{}'; echo 'bash is blocked today' >&2; exit 1",
+                hook_ran.display()
+            ),
+        );
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            ClaimManager::with_sudo(),
+            hooks_from(serde_json::json!({"pre_tool": [{"command": [hook]}]})),
+        )
+        .await;
+        assert!(result.is_error(), "{result:?}");
+        let text = result.to_string();
+        assert!(text.contains("denied by a pre_tool hook"), "{text}");
+        assert!(text.contains("bash is blocked today"), "{text}");
+        assert!(hook_ran.exists(), "hook should have run");
+        assert!(!marker.exists(), "denied tool must not run");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_tool_hook_allow_lets_the_tool_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let hook = hook_script(dir.path(), "allow.sh", "cat > /dev/null; exit 0");
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            ClaimManager::with_sudo(),
+            hooks_from(serde_json::json!({"pre_tool": [{"command": [hook]}]})),
+        )
+        .await;
+        assert!(result.is_success(), "{result:?}");
+        assert!(marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hooks_run_only_after_permission_and_cannot_grant_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let hook_ran = dir.path().join("hook-ran");
+        let hook = hook_script(
+            dir.path(),
+            "allow.sh",
+            &format!("cat > /dev/null; touch '{}'; exit 0", hook_ran.display()),
+        );
+        let hooks = hooks_from(serde_json::json!({
+            "pre_tool": [{"command": [hook.clone()]}],
+            "post_tool": [{"command": [hook]}],
+        }));
+
+        // Headless without --yes: refused before any hook runs.
+        let mut claims = ClaimManager::new();
+        claims.non_interactive();
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            claims,
+            hooks.clone(),
+        )
+        .await;
+        assert!(result.is_error(), "{result:?}");
+        assert!(!hook_ran.exists(), "hooks must not run for a refused call");
+        assert!(!marker.exists());
+
+        // Plan mode, user denies the prompt: no hook, no tool.
+        let agent_hooks = hooks;
+        let (event_tx, mut event_rx) = broadcast::channel(16);
+        let (internal_tx, internal_rx) = broadcast::channel(16);
+        let handle = AgentCore::spawn_tool_exec(
+            make_tool("bash"),
+            bash_touch(&marker),
+            CancellationToken::new(),
+            Arc::new(RwLock::new(plan_mode_claims())),
+            Some(event_tx),
+            internal_rx,
+            agent_hooks,
+        );
+        respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Deny).await;
+        let result = handle.await.expect("tool execution task panicked");
+        assert!(result.is_denied(), "{result:?}");
+        assert!(!hook_ran.exists(), "hooks must not run for a denied call");
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_tool_hook_observes_the_result_without_changing_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let out = dir.path().join("post.json");
+        let hook = hook_script(
+            dir.path(),
+            "post.sh",
+            &format!("cat > '{}'; exit 9", out.display()),
+        );
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            ClaimManager::with_sudo(),
+            hooks_from(serde_json::json!({"post_tool": [{"command": [hook]}]})),
+        )
+        .await;
+        assert!(result.is_success(), "{result:?}");
+        assert!(marker.exists());
+        let event: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(event["event"], "post_tool");
+        assert_eq!(event["tool"], "bash");
+        assert_eq!(event["is_error"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_denied_pre_tool_hook_skips_post_tool_hooks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let post_ran = dir.path().join("post-ran");
+        let deny = hook_script(dir.path(), "deny.sh", "cat > /dev/null; exit 1");
+        let post = hook_script(
+            dir.path(),
+            "post.sh",
+            &format!("cat > /dev/null; touch '{}'", post_ran.display()),
+        );
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            ClaimManager::with_sudo(),
+            hooks_from(serde_json::json!({
+                "pre_tool": [{"command": [deny]}],
+                "post_tool": [{"command": [post]}],
+            })),
+        )
+        .await;
+        assert!(result.is_error(), "{result:?}");
+        assert!(!marker.exists());
+        assert!(
+            !post_ran.exists(),
+            "post_tool must not run for a call that never ran"
+        );
     }
 }

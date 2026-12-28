@@ -1,4 +1,5 @@
 use super::advisor::AdvisorConfig;
+use super::hooks::HooksConfig;
 use super::lenient::Lenient;
 use super::prewalk::PrewalkConfig;
 use super::roles::RolesConfig;
@@ -71,6 +72,8 @@ pub struct ShaiConfig {
     pub advisor: Lenient<AdvisorConfig>,
     /// Keeping secrets out of provider requests, see [`crate::config::secrets`].
     pub secrets: Lenient<SecretsConfig>,
+    /// Hooks around tool calls, see [`crate::config::hooks`].
+    pub hooks: Lenient<HooksConfig>,
 }
 
 // Reading and writing are spelled out instead of derived for the sake of the
@@ -94,6 +97,7 @@ impl Serialize for ShaiConfig {
         }
         self.advisor.section().write("advisor", &mut map)?;
         self.secrets.section().write("secrets", &mut map)?;
+        self.hooks.section().write("hooks", &mut map)?;
         map.end()
     }
 }
@@ -131,6 +135,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                 let mut anonymous_fallback: Option<Option<String>> = None;
                 let mut advisor = Lenient::unset();
                 let mut secrets = Lenient::unset();
+                let mut hooks = Lenient::unset();
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -158,6 +163,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                         "prewalk" => prewalk.section_mut().push(map.next_value()?),
                         "advisor" => advisor.section_mut().push(map.next_value()?),
                         "secrets" => secrets.section_mut().push(map.next_value()?),
+                        "hooks" => hooks.section_mut().push(map.next_value()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -174,6 +180,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                     anonymous_fallback: anonymous_fallback.flatten(),
                     advisor,
                     secrets,
+                    hooks,
                 })
             }
         }
@@ -201,6 +208,8 @@ impl ShaiConfig {
         // Scrubbing can only be turned off by the user's own file, and not
         // by a provider entry that would export the variable that does it.
         config.secrets = Lenient::unset();
+        // Hooks run programs: only the user's own file may define them.
+        config.hooks = Lenient::unset();
         for provider in &mut config.providers {
             provider
                 .env_vars
@@ -758,6 +767,7 @@ impl Default for ShaiConfig {
             anonymous_fallback: None,
             advisor: Lenient::unset(),
             secrets: Lenient::unset(),
+            hooks: Lenient::unset(),
         }
     }
 }
@@ -900,6 +910,7 @@ mod tests {
             anonymous_fallback: None,
             advisor: Lenient::unset(),
             secrets: Lenient::unset(),
+            hooks: Lenient::unset(),
         };
         config.add_provider(
             provider.to_string(),

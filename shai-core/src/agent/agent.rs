@@ -326,6 +326,8 @@ pub struct ToolContext {
     /// A subagent's setting: a tool call refused because the session is
     /// non-interactive ends the agent's turn, as a denied call does.
     pub(crate) stop_on_headless_denial: bool,
+    /// Hooks run around this agent's tool calls (see [`crate::hooks`]).
+    pub(crate) hooks: crate::hooks::HookRunner,
 }
 
 /// Core agent implementation that orchestrates any Thinker implementation
@@ -501,6 +503,7 @@ impl AgentCore {
                 tool_cache,
                 tool_budget,
                 stop_on_headless_denial: false,
+                hooks: crate::hooks::HookRunner::disabled(),
             },
             prewalk: None,
             advisor: None,

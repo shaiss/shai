@@ -131,6 +131,9 @@ pub(crate) struct ParentLink {
     pub(crate) method: ToolCallMethod,
     /// The agent has `task_wait`, so a background result can be collected.
     pub(crate) can_wait: bool,
+    /// The parent's hooks: a subagent runs under the same hooks, so it
+    /// cannot get around a `pre_tool` denial.
+    hooks: crate::hooks::HookRunner,
 }
 
 /// Where a test can find the event sender, the internal sender and the
@@ -341,6 +344,7 @@ impl AgentCore {
             builtin_tools,
             method: self.method,
             can_wait,
+            hooks: self.tool_ctx.hooks.clone(),
         };
         for task in tasks {
             task.bind(link.clone());
@@ -1278,6 +1282,7 @@ async fn run_subagent(
     // A headless refusal ends the subagent's turn, as a denial does: it does
     // not go on to another model request.
     child.tool_ctx.stop_on_headless_denial = true;
+    child.tool_ctx.hooks = link.hooks.clone();
 
     let mut events = child.watch();
     let controller = child.controller();

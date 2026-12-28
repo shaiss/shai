@@ -1356,6 +1356,7 @@ mod tests {
             anonymous_fallback: None,
             advisor: Default::default(),
             secrets: Default::default(),
+            hooks: Default::default(),
         }
     }
 

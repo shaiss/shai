@@ -42,6 +42,9 @@ pub struct AgentBuilder {
     /// Configured provider values that the agent keeps out of the model it
     /// reports, from every configured provider.
     display_secrets: Vec<String>,
+    /// Hooks to run around tool calls. `None`: the hooks of the user's own
+    /// auth config, read when the agent is built.
+    hooks: Option<crate::hooks::HookRunner>,
 }
 
 impl AgentBuilder {
@@ -166,6 +169,7 @@ impl AgentBuilder {
             shared_tools: Vec::new(),
             redaction_secrets: Vec::new(),
             display_secrets: Vec::new(),
+            hooks: None,
         }
     }
 
@@ -191,6 +195,7 @@ impl AgentBuilder {
             shared_tools: Vec::new(),
             redaction_secrets: Vec::new(),
             display_secrets: Vec::new(),
+            hooks: Some(parent.hooks.clone()),
         }
     }
 
@@ -363,7 +368,17 @@ impl AgentBuilder {
             }));
         agent.redaction_secrets = self.redaction_secrets;
         agent.display_secrets = self.display_secrets;
+        agent.tool_ctx.hooks = self
+            .hooks
+            .unwrap_or_else(crate::hooks::HookRunner::from_user_config);
         agent
+    }
+
+    /// Run these hooks around tool calls instead of the ones in the user's
+    /// auth config.
+    pub fn hooks(mut self, hooks: crate::hooks::HookRunner) -> Self {
+        self.hooks = Some(hooks);
+        self
     }
 
     /// Also keep the configured provider values of the given config out of
