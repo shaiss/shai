@@ -26,16 +26,18 @@ use tracing::{debug, warn};
 /// A loaded config gives its own hooks. A missing config has none. Any
 /// other recorded failure (unreadable or invalid file, refused startup)
 /// leaves the hooks unknown, so tool calls are denied.
-fn hooks_from_primary_result(
+pub fn hooks_from_primary_result(
     primary: Result<&ShaiConfig, &crate::config::roles::PrimaryConfigError>,
 ) -> crate::hooks::HookRunner {
     use crate::config::roles::PrimaryConfigError;
     match primary {
         Ok(config) => crate::hooks::HookRunner::from_config(config),
         Err(PrimaryConfigError::Missing) => crate::hooks::HookRunner::disabled(),
-        Err(_) => crate::hooks::HookRunner::invalid(
-            "the auth config could not be loaded at startup, so its hooks are unknown",
-        ),
+        // AnonymousDenied means the auth file loaded, then policy refused
+        // anonymous OVH. Invalid can be a readable malformed file. Match
+        // `from_user_config`: no hooks unless the file is unreadable or its
+        // hooks are invalid or mentioned but unloadable.
+        Err(_) => crate::hooks::HookRunner::from_user_config(),
     }
 }
 

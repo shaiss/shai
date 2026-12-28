@@ -195,6 +195,7 @@ impl AgentCore {
                     let cancelled =
                         || ToolResult::error("tool call was cancelled by the user".to_string());
                     let mut result: Option<ToolResult> = None;
+                    let mut skip_pre_hooks = false;
                     let mut cached_outputs: Vec<(String, bool)> = Vec::new();
                     if let Some(cached) = cached_output {
                         cached_outputs.push((cached, false));
@@ -202,72 +203,81 @@ impl AgentCore {
                         cached_outputs.push((cached, true));
                     }
                     if let Some((cached, is_read)) = cached_outputs.pop() {
-                        // Permission first, as for a fresh call: a cached call
-                        // must not run a hook program when the permission
-                        // rules or plan mode would stop it.
-                        let permitted = Self::cached_call_permitted(
-                            &tool,
-                            &call,
-                            &tool_ctx.claims,
-                            public_event_tx,
-                            &tool_ctx.internal_tx,
-                            &cancel_token,
-                        )
-                        .await;
-                        match permitted {
-                            Err(refusal) => result = Some(refusal),
-                            Ok(false) => result = Some(ToolResult::denied()),
-                            Ok(true) => {
-                                let pre = tokio::select! {
-                                    biased;
-                                    _ = cancel_token.cancelled() => None,
-                                    pre = tool_ctx.hooks.run_pre_tool(
-                                        &call.tool_name,
-                                        &call.parameters,
-                                        &cancel_token,
-                                    ) => Some(pre),
-                                };
-                                match pre {
-                                    None => result = Some(cancelled()),
-                                    Some(Err(reason)) => result = Some(ToolResult::error(reason)),
-                                    Some(Ok(())) => {
-                                        // Revalidate a cached read after the
-                                        // hook: an edit or a subagent may have
-                                        // invalidated it while the hook ran.
-                                        let still_cached = if is_read {
-                                            match &read_cache_key {
-                                                Some(key) => tool_cache.cached_read(key).await,
-                                                None => None,
-                                            }
-                                        } else {
-                                            Some(cached)
-                                        };
-                                        if let Some(output) = still_cached {
-                                            if cancel_token.is_cancelled() {
-                                                result = Some(cancelled());
-                                            } else {
-                                                let cached_result = ToolResult::success(output);
-                                                let cached_text = cached_result.to_string();
-                                                tokio::select! {
-                                                    biased;
-                                                    _ = cancel_token.cancelled() => {}
-                                                    _ = tool_ctx.hooks.run_post_tool(
-                                                        &call.tool_name,
-                                                        &call.parameters,
-                                                        !cached_result.is_success(),
-                                                        &cached_text,
-                                                        &cancel_token,
-                                                    ) => {}
+                        if tool_ctx.hooks.is_disabled() {
+                            // No hooks: replay the cached result exactly as before.
+                            result = Some(ToolResult::success(cached));
+                        } else {
+                            // Permission first, as for a fresh call: a cached call
+                            // must not run a hook program when the permission
+                            // rules or plan mode would stop it.
+                            let permitted = Self::cached_call_permitted(
+                                &tool,
+                                &call,
+                                &tool_ctx.claims,
+                                public_event_tx,
+                                &tool_ctx.internal_tx,
+                                &cancel_token,
+                            )
+                            .await;
+                            match permitted {
+                                Err(refusal) => result = Some(refusal),
+                                Ok(false) => result = Some(ToolResult::denied()),
+                                Ok(true) => {
+                                    let pre = tokio::select! {
+                                        biased;
+                                        _ = cancel_token.cancelled() => None,
+                                        pre = tool_ctx.hooks.run_pre_tool(
+                                            &call.tool_name,
+                                            &call.parameters,
+                                            &cancel_token,
+                                        ) => Some(pre),
+                                    };
+                                    match pre {
+                                        None => result = Some(cancelled()),
+                                        Some(Err(reason)) => {
+                                            result = Some(ToolResult::error(reason))
+                                        }
+                                        Some(Ok(())) => {
+                                            // Revalidate a cached read after the
+                                            // hook: an edit or a subagent may have
+                                            // invalidated it while the hook ran.
+                                            let still_cached = if is_read {
+                                                match &read_cache_key {
+                                                    Some(key) => tool_cache.cached_read(key).await,
+                                                    None => None,
                                                 }
-                                                result = Some(if cancel_token.is_cancelled() {
-                                                    cancelled()
+                                            } else {
+                                                Some(cached)
+                                            };
+                                            if let Some(output) = still_cached {
+                                                if cancel_token.is_cancelled() {
+                                                    result = Some(cancelled());
                                                 } else {
-                                                    cached_result
-                                                });
+                                                    let cached_result = ToolResult::success(output);
+                                                    let cached_text = cached_result.to_string();
+                                                    tokio::select! {
+                                                        biased;
+                                                        _ = cancel_token.cancelled() => {}
+                                                        _ = tool_ctx.hooks.run_post_tool(
+                                                            &call.tool_name,
+                                                            &call.parameters,
+                                                            !cached_result.is_success(),
+                                                            &cached_text,
+                                                            &cancel_token,
+                                                        ) => {}
+                                                    }
+                                                    // The cached result is already complete.
+                                                    // Cancelling an observational post_tool
+                                                    // hook must not rewrite it as cancelled.
+                                                    result = Some(cached_result);
+                                                }
+                                            } else {
+                                                // The entry is gone: fall through
+                                                // to a fresh read. The pre_tool
+                                                // hooks already allowed this call.
+                                                skip_pre_hooks = true;
                                             }
                                         }
-                                        // Otherwise the entry is gone: fall
-                                        // through to a fresh read below.
                                     }
                                 }
                             }
@@ -277,6 +287,7 @@ impl AgentCore {
                         result
                     } else {
                         // execute tool
+                        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
                         let tool_handle = Self::spawn_tool_exec(
                             tool,
                             call.clone(),
@@ -288,19 +299,28 @@ impl AgentCore {
                             tool_cache.clone(),
                             compaction_config.clone(),
                             read_started,
+                            skip_pre_hooks,
+                            Some(finished_tx),
                         );
 
                         // wait for result (or for cancellation)
+                        // Prefer a result the tool already produced. Post-tool
+                        // hooks are observational, so cancelling while they run
+                        // must not rewrite a completed call as cancelled.
                         let exec_result = tokio::select! {
-                            join_result = tool_handle => {
-                                match join_result {
+                            biased;
+                            finished = finished_rx => {
+                                match finished {
                                     Ok(tool_result) => tool_result,
-                                    Err(join_error) => {
-                                        debug!(target: "agent::tool_completed", "tool execution task failed: {}", join_error);
-                                        ToolResult::error(format!("tool execution task failed: {}", join_error))
-                                    }
+                                    Err(_) => match tool_handle.await {
+                                        Ok(tool_result) => tool_result,
+                                        Err(join_error) => {
+                                            debug!(target: "agent::tool_completed", "tool execution task failed: {}", join_error);
+                                            ToolResult::error(format!("tool execution task failed: {}", join_error))
+                                        }
+                                    },
                                 }
-                            },
+                            }
                             _ = cancel_token.cancelled() => {
                                 debug!(target: "agent::tool_completed", "cancelled by user");
                                 ToolResult::error("tool call was cancelled by the user".to_string())
@@ -513,7 +533,7 @@ impl AgentCore {
             )));
         }
         let mut internal_rx = internal_tx.subscribe();
-        Self::request_permission_if_needed(
+        match Self::request_permission_if_needed(
             call,
             tool,
             public_event_tx,
@@ -521,6 +541,12 @@ impl AgentCore {
             cancel_token,
         )
         .await
+        {
+            Ok(false) if cancel_token.is_cancelled() => Err(ToolResult::error(
+                "tool call was cancelled by the user".to_string(),
+            )),
+            other => other,
+        }
     }
 
     /// execute a single tool call
@@ -537,8 +563,17 @@ impl AgentCore {
         tool_cache: crate::agent::agent::ToolCache,
         compaction_config: crate::config::agent::CompactionConfig,
         read_started: u64,
+        skip_pre_hooks: bool,
+        finished: Option<tokio::sync::oneshot::Sender<ToolResult>>,
     ) -> JoinHandle<ToolResult> {
         tokio::spawn(async move {
+            let mut finished = finished;
+            let mut deliver = |result: ToolResult| {
+                if let Some(tx) = finished.take() {
+                    let _ = tx.send(result.clone());
+                }
+                result
+            };
             // Read-only tools are always allowed without permission
             // Sudo mode allows all tools without asking
             // Plan mode is read-only: write-capable tools fall through to the
@@ -550,7 +585,10 @@ impl AgentCore {
             // Non-interactive sessions (headless CLI, HTTP server) have nobody
             // to answer a prompt: deny at once instead of waiting forever
             if !can_run && claims.read().await.is_non_interactive() {
-                return ToolResult::error(headless_denial(&call.tool_name, tool.capabilities()));
+                return deliver(ToolResult::error(headless_denial(
+                    &call.tool_name,
+                    tool.capabilities(),
+                )));
             }
 
             // request permission if needed (|| is short-circuiting, so won't call if can_run is true)
@@ -565,33 +603,35 @@ impl AgentCore {
                 .await
                 {
                     Ok(permission_granted) => permission_granted,
-                    Err(preview_error) => return preview_error, // Return preview error immediately
+                    Err(preview_error) => return deliver(preview_error),
                 };
 
             if !can_run {
-                return ToolResult::denied();
+                return deliver(ToolResult::denied());
             }
 
             let cancelled = || ToolResult::error("tool call was cancelled by the user".to_string());
             if cancel_token.is_cancelled() {
-                return cancelled();
+                return deliver(cancelled());
             }
 
             // pre_tool hooks run after the permission checks, so they can
             // only further deny a call, never allow one that was refused.
             // Cancelling the call drops the hook future, which kills the
             // hook's process group.
-            let pre = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => return cancelled(),
-                pre = hooks.run_pre_tool(&call.tool_name, &call.parameters, &cancel_token) => pre,
-            };
-            if let Err(reason) = pre {
-                return ToolResult::error(reason);
+            if !skip_pre_hooks {
+                let pre = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return cancelled(),
+                    pre = hooks.run_pre_tool(&call.tool_name, &call.parameters, &cancel_token) => pre,
+                };
+                if let Err(reason) = pre {
+                    return deliver(ToolResult::error(reason));
+                }
             }
             // Do not start the tool if the call was cancelled meanwhile.
             if cancel_token.is_cancelled() {
-                return cancelled();
+                return deliver(cancelled());
             }
 
             // Execute tool with cancellation support
@@ -611,6 +651,9 @@ impl AgentCore {
                 read_started,
             )
             .await;
+
+            // Publish the finished result before observational post_tool hooks.
+            deliver(result.clone());
 
             // post_tool hooks only observe the finished call.
             let result_text = result.to_string();
@@ -845,6 +888,8 @@ mod tests {
             crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
             crate::config::agent::CompactionConfig::default(),
             0,
+            false,
+            None,
         );
         handle.await.expect("tool execution task panicked")
     }
@@ -905,6 +950,8 @@ mod tests {
             crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
             crate::config::agent::CompactionConfig::default(),
             0,
+            false,
+            None,
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let pids = loop {
@@ -1012,6 +1059,8 @@ mod tests {
             crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
             crate::config::agent::CompactionConfig::default(),
             0,
+            false,
+            None,
         );
 
         respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Deny).await;
@@ -1038,6 +1087,8 @@ mod tests {
             crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
             crate::config::agent::CompactionConfig::default(),
             0,
+            false,
+            None,
         );
 
         respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Allow).await;
@@ -1109,6 +1160,8 @@ mod tests {
             crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
             crate::config::agent::CompactionConfig::default(),
             0,
+            false,
+            None,
         );
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
             .await
@@ -1705,6 +1758,8 @@ mod tests {
             crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
             crate::config::agent::CompactionConfig::default(),
             0,
+            false,
+            None,
         )
         .await
         .expect("tool execution task panicked")
@@ -1809,6 +1864,8 @@ mod tests {
             crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
             crate::config::agent::CompactionConfig::default(),
             0,
+            false,
+            None,
         );
         respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Deny).await;
         let result = handle.await.expect("tool execution task panicked");
@@ -1898,6 +1955,8 @@ mod tests {
             crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
             crate::config::agent::CompactionConfig::default(),
             0,
+            false,
+            None,
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let pid = loop {
@@ -1985,15 +2044,16 @@ mod tests {
             ctx.clone(),
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !started_flag.exists() {
+        let pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
             assert!(std::time::Instant::now() < deadline, "hook never started");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let pid: i32 = std::fs::read_to_string(&pidfile)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        };
+        let _ = &started_flag;
         let _cleanup = crate::tools::test_proc::KillRecorded(vec![pid]);
         cancel.cancel();
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle)

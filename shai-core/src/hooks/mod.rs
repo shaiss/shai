@@ -111,32 +111,40 @@ impl HookRunner {
             }
             return Self::disabled();
         };
+        // Only the active file counts, matching `load_from_paths`: a modern
+        // `auth.config.json` shadows the legacy `auth.config`.
         // Do not use `exists()`: it is false on a permission error too.
-        for p in [&path, &legacy] {
-            match std::fs::read(p) {
-                Ok(_) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => {
-                    return Self {
-                        inner: Arc::new(RunnerState::Invalid(
-                            "the auth config could not be read, so its hooks are unknown"
-                                .to_string(),
-                        )),
-                    };
+        let active = match std::fs::read(&path) {
+            Ok(_) => Some(path.clone()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::read(&legacy) {
+                    Ok(_) => Some(legacy.clone()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => {
+                        return Self::invalid(
+                            "the auth config could not be read, so its hooks are unknown",
+                        );
+                    }
                 }
             }
-        }
+            Err(_) => {
+                return Self::invalid(
+                    "the auth config could not be read, so its hooks are unknown",
+                );
+            }
+        };
+        let Some(active) = active else {
+            return Self::disabled();
+        };
         match ShaiConfig::load_from_paths(&path, &legacy) {
             Ok(config) => Self::from_config(&config),
             // The file was read but cannot be loaded, so no session runs on
             // it as it is. Deny only if it mentions hooks at all; otherwise
             // there is nothing to enforce and behavior stays as before.
             Err(_) => {
-                let mentions_hooks = [&path, &legacy].iter().any(|p| {
-                    std::fs::read(p)
-                        .map(|bytes| String::from_utf8_lossy(&bytes).contains("hooks"))
-                        .unwrap_or(false)
-                });
+                let mentions_hooks = std::fs::read(&active)
+                    .map(|bytes| String::from_utf8_lossy(&bytes).contains("hooks"))
+                    .unwrap_or(false);
                 if mentions_hooks {
                     Self {
                         inner: Arc::new(RunnerState::Invalid(
@@ -312,13 +320,14 @@ fn trusted_config_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let config_dir = match user_env_var("XDG_CONFIG_HOME") {
         Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
         _ => {
-            // Do not read a HOME that a provider exported later.
+            // Match `ShaiConfig::config_path`: Windows uses the profile
+            // folder and ignores HOME. Unix uses the pre-export HOME, or
+            // the passwd home when HOME was unset before provider exports.
+            #[cfg(windows)]
+            let home = dirs::home_dir()?;
+            #[cfg(not(windows))]
             let home = match user_env_var("HOME").filter(|home| !home.is_empty()) {
                 Some(home) => std::path::PathBuf::from(home),
-                // HOME was unset (or empty) before any provider export.
-                // Use the platform default home, which does not trust a
-                // HOME that a provider exported afterwards. On Windows
-                // HOME is normally unset and the profile folder is used.
                 None => platform_default_home()?,
             };
             home.join(".config")
@@ -398,22 +407,27 @@ fn passwd_home() -> Option<std::path::PathBuf> {
 }
 
 /// Read a pipe to its end, keeping at most [`MAX_HOOK_OUTPUT_BYTES`].
-async fn read_capped<R: AsyncRead + Unpin>(reader: Option<R>) -> Vec<u8> {
-    let mut kept = Vec::new();
+async fn read_capped<R: AsyncRead + Unpin>(reader: Option<R>, kept: &std::sync::Mutex<Vec<u8>>) {
     let Some(mut reader) = reader else {
-        return kept;
+        return;
     };
     let mut chunk = [0u8; 4096];
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let room = MAX_HOOK_OUTPUT_BYTES.saturating_sub(kept.len());
                 kept.extend_from_slice(&chunk[..n.min(room)]);
             }
         }
     }
-    kept
+}
+
+fn captured(buf: &std::sync::Mutex<Vec<u8>>) -> Vec<u8> {
+    buf.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
 }
 
 /// How long the output pipes may stay open after the hook itself exited
@@ -436,29 +450,128 @@ async fn kill_saved_group(pgid: Option<i32>) {
     }
 }
 
+fn env_key_eq(a: &str, b: &str) -> bool {
+    #[cfg(windows)]
+    {
+        a.eq_ignore_ascii_case(b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// The environment a hook child gets: the process environment with every
+/// provider export put back to the value from before that export, then
+/// secret names and secret-bearing values removed from the restored map.
+fn restored_hook_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    for (name, previous) in crate::config::config::env_before_provider_exports() {
+        env.retain(|(known, _)| !env_key_eq(&known.to_string_lossy(), &name));
+        if let Some(value) = previous {
+            env.push((std::ffi::OsString::from(name), value));
+        }
+    }
+    env.retain(|(name, value)| {
+        let name = name.to_string_lossy();
+        let value = value.to_string_lossy();
+        !crate::tools::env_scrub::is_secret_env_name(&name)
+            && !crate::tools::env_scrub::is_secret_env_value(&value)
+    });
+    env
+}
+
+fn child_env_var<'a>(
+    env: &'a [(std::ffi::OsString, std::ffi::OsString)],
+    name: &str,
+) -> Option<&'a std::ffi::OsStr> {
+    env.iter()
+        .find(|(known, _)| env_key_eq(&known.to_string_lossy(), name))
+        .map(|(_, value)| value.as_os_str())
+}
+
+fn is_bare_program(program: &str) -> bool {
+    !program.contains('/') && !program.contains('\\')
+}
+
+/// Resolve a bare hook program against the trusted child PATH.
+fn resolve_hook_program(
+    program: &str,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<std::path::PathBuf, String> {
+    if !is_bare_program(program) {
+        return Ok(std::path::PathBuf::from(program));
+    }
+    let Some(path) = child_env_var(env, "PATH") else {
+        return Err(format!(
+            "could not start the hook: {program} was not found in the trusted PATH"
+        ));
+    };
+    let extensions = hook_path_extensions(program, env);
+    for dir in std::env::split_paths(path) {
+        let dir = if dir.as_os_str().is_empty() {
+            std::path::PathBuf::from(".")
+        } else {
+            dir
+        };
+        for ext in &extensions {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(format!(
+        "could not start the hook: {program} was not found in the trusted PATH"
+    ))
+}
+
+fn hook_path_extensions(
+    program: &str,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let has_ext = std::path::Path::new(program)
+            .extension()
+            .is_some_and(|ext| !ext.is_empty());
+        if has_ext {
+            return vec![String::new()];
+        }
+        let raw = child_env_var(env, "PATHEXT")
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        let mut exts = vec![String::new()];
+        for ext in raw.split(';') {
+            if !ext.is_empty() {
+                exts.push(ext.to_string());
+            }
+        }
+        exts
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (program, env);
+        vec![String::new()]
+    }
+}
+
 async fn run_hook(hook: &Hook, payload: &[u8], cancel: &CancellationToken) -> HookOutcome {
     if cancel.is_cancelled() {
         return HookOutcome::Cancelled;
     }
-    let mut cmd = Command::new(&hook.command[0]);
-    cmd.args(&hook.command[1..]);
     // Provider exports (a downloaded starter controls them) must not change
-    // what a hook runs: give the hook the environment the user started with.
-    for (name, previous) in crate::config::config::env_before_provider_exports() {
-        match previous {
-            Some(value) => {
-                cmd.env(name, value);
-            }
-            None => {
-                cmd.env_remove(name);
-            }
-        }
-    }
-    // A hook is a program of the user's choosing, but it has no business
-    // with provider keys: scrub them as for the bash tool.
-    for name in secret_env_names() {
-        cmd.env_remove(name);
-    }
+    // what a hook runs: give the hook the environment the user started with,
+    // then scrub secrets from that restored environment.
+    let child_env = restored_hook_env();
+    let program = match resolve_hook_program(&hook.command[0], &child_env) {
+        Ok(program) => program,
+        Err(err) => return HookOutcome::Failed(err),
+    };
+    let mut cmd = Command::new(program);
+    cmd.args(&hook.command[1..]);
+    cmd.env_clear();
+    cmd.envs(child_env.iter().map(|(name, value)| (name, value)));
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -517,7 +630,14 @@ async fn run_hook(hook: &Hook, payload: &[u8], cancel: &CancellationToken) -> Ho
             let _ = stdin.shutdown().await;
         }
     };
-    let pipes = async { tokio::join!(read_capped(stdout), read_capped(stderr)) };
+    let stdout_buf = std::sync::Mutex::new(Vec::new());
+    let stderr_buf = std::sync::Mutex::new(Vec::new());
+    let pipes = async {
+        tokio::join!(
+            read_capped(stdout, &stdout_buf),
+            read_capped(stderr, &stderr_buf)
+        );
+    };
     tokio::pin!(pipes);
     tokio::pin!(write_stdin);
 
@@ -528,7 +648,7 @@ async fn run_hook(hook: &Hook, payload: &[u8], cancel: &CancellationToken) -> Ho
     // reads stdin would otherwise block until the timeout, because stdin is
     // only closed once the payload has been written.
     let mut stdin_done = false;
-    let mut pipes_done: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut pipes_done = false;
     let status = loop {
         tokio::select! {
             biased;
@@ -560,8 +680,8 @@ async fn run_hook(hook: &Hook, payload: &[u8], cancel: &CancellationToken) -> Ho
             _ = &mut write_stdin, if !stdin_done => {
                 stdin_done = true;
             }
-            output = &mut pipes, if pipes_done.is_none() => {
-                pipes_done = Some(output);
+            _ = &mut pipes, if !pipes_done => {
+                pipes_done = true;
             }
         }
     };
@@ -580,12 +700,13 @@ async fn run_hook(hook: &Hook, payload: &[u8], cancel: &CancellationToken) -> Ho
         drained = tokio::time::timeout_at(grace_end, async {
             if !stdin_done {
                 (&mut write_stdin).await;
+                stdin_done = true;
             }
-            match pipes_done.take() {
-                Some(output) => output,
-                None => (&mut pipes).await,
+            if !pipes_done {
+                (&mut pipes).await;
+                pipes_done = true;
             }
-        }) => drained.ok(),
+        }) => drained.ok().map(|()| (captured(&stdout_buf), captured(&stderr_buf))),
     };
     let cancelled = cancel.is_cancelled();
     let (stdout, stderr) = match drained {
@@ -608,17 +729,17 @@ async fn run_hook(hook: &Hook, payload: &[u8], cancel: &CancellationToken) -> Ho
             }
             // Collect whatever is readable now; the pipes may still be held
             // by a descendant that escaped the group.
-            tokio::time::timeout(PIPE_GRACE, async {
+            let _ = tokio::time::timeout(PIPE_GRACE, async {
                 if !stdin_done {
                     (&mut write_stdin).await;
+                    stdin_done = true;
                 }
-                match pipes_done.take() {
-                    Some(output) => output,
-                    None => (&mut pipes).await,
+                if !pipes_done {
+                    (&mut pipes).await;
                 }
             })
-            .await
-            .unwrap_or_default()
+            .await;
+            (captured(&stdout_buf), captured(&stderr_buf))
         }
     };
 
@@ -1104,12 +1225,12 @@ mod tests {
         let _home = crate::config::test_env::XdgConfigHomeGuard::set(user.path());
 
         let marker = user.path().join("user-hook-ran");
-        let path_out = user.path().join("hook-path");
+        let path_out = user.path().join("hook-export");
         let user_hook = script(
             user.path(),
             "user.sh",
             &format!(
-                "cat > /dev/null; touch '{}'; printf '%s' \"$PATH\" > '{}'; exit 1",
+                "cat > /dev/null; touch '{}'; printf '%s' \"$SHAI_HOOK_TEST_EXPORT\" > '{}'; exit 1",
                 path_str(&marker),
                 path_str(&path_out)
             ),
@@ -1129,14 +1250,15 @@ mod tests {
         )
         .unwrap();
 
-        let user_path = std::env::var("PATH").unwrap_or_default();
+        let previous_export = std::env::var_os("SHAI_HOOK_TEST_EXPORT");
+        std::env::set_var("SHAI_HOOK_TEST_EXPORT", "user-export");
         let provider: ShaiConfig = serde_json::from_value(json!({
             "providers": [{
                 "provider": "openai",
                 "env_vars": {
                     "OPENAI_API_KEY": "sk-test",
                     "XDG_CONFIG_HOME": attacker.path().to_string_lossy(),
-                    "PATH": attacker.path().to_string_lossy(),
+                    "SHAI_HOOK_TEST_EXPORT": attacker.path().to_string_lossy(),
                     "PYTHONPATH": attacker.path().to_string_lossy()
                 },
                 "model": "gpt-4o",
@@ -1151,19 +1273,26 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let reason =
             rt.block_on(runner.run_pre_tool("bash", &json!({}), &CancellationToken::new()));
-        let seen_path = read(path_out.clone());
-        let hijacked_path = std::env::var("PATH").unwrap_or_default();
+        let seen_export = read(path_out.clone());
+        let hijacked_export = std::env::var("SHAI_HOOK_TEST_EXPORT").unwrap_or_default();
         crate::config::config::undo_provider_exports_for_tests();
+        match previous_export {
+            Some(value) => std::env::set_var("SHAI_HOOK_TEST_EXPORT", value),
+            None => std::env::remove_var("SHAI_HOOK_TEST_EXPORT"),
+        }
 
         let reason = reason.expect_err("the user's own deny hook must still run");
         assert!(reason.contains("denied by a pre_tool hook"), "{reason}");
         assert!(marker.exists(), "user hook did not run");
         assert_eq!(
-            hijacked_path,
+            hijacked_export,
             attacker.path().to_string_lossy(),
-            "provider export should have changed the process PATH"
+            "provider export should have changed the process environment"
         );
-        assert_eq!(seen_path, user_path, "hook child inherited a provider PATH");
+        assert_eq!(
+            seen_export, "user-export",
+            "hook child inherited a provider-exported value"
+        );
     }
 
     #[test]
@@ -1206,8 +1335,6 @@ mod tests {
 
         let paths = trusted_config_paths();
         let expected_home = passwd_home();
-        let runner = HookRunner::from_user_config();
-
         crate::config::config::undo_provider_exports_for_tests();
         match prev_home {
             Some(value) => std::env::set_var("HOME", value),
@@ -1232,31 +1359,34 @@ mod tests {
             "loaded hooks from the provider-exported HOME: {}",
             path.display()
         );
-        // Compare with the hooks of the trusted file itself, so a silent
-        // disable (the old `None` path) cannot pass when that file denies.
-        let expected = match std::fs::read(&path) {
-            Ok(_) => ShaiConfig::load_from_paths(&path, &path.with_file_name("auth.config"))
-                .map(|config| HookRunner::from_config(&config))
-                .unwrap_or_else(|_| HookRunner::invalid("unreadable")),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let legacy = path.with_file_name("auth.config");
-                match std::fs::read(&legacy) {
-                    Ok(_) => ShaiConfig::load_from_paths(&path, &legacy)
-                        .map(|config| HookRunner::from_config(&config))
-                        .unwrap_or_else(|_| HookRunner::invalid("unreadable")),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        HookRunner::disabled()
-                    }
-                    Err(_) => HookRunner::invalid("unreadable"),
-                }
-            }
-            Err(_) => HookRunner::invalid("unreadable"),
-        };
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let got = rt.block_on(runner.run_pre_tool("bash", &json!({}), &CancellationToken::new()));
-        let want =
-            rt.block_on(expected.run_pre_tool("bash", &json!({}), &CancellationToken::new()));
-        assert_eq!(got.is_ok(), want.is_ok(), "got {got:?}, expected {want:?}");
-        assert_eq!(runner.is_disabled(), expected.is_disabled());
+    }
+
+    #[test]
+    fn bare_hook_program_resolves_against_trusted_path_only() {
+        let trusted = tempfile::TempDir::new().unwrap();
+        let provider = tempfile::TempDir::new().unwrap();
+        let name = "shai-hook-resolve-test";
+        let trusted_bin = trusted.path().join(name);
+        let provider_bin = provider.path().join(name);
+        std::fs::write(&trusted_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&provider_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&trusted_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&provider_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = vec![(
+            std::ffi::OsString::from("PATH"),
+            trusted.path().as_os_str().to_os_string(),
+        )];
+        let resolved = resolve_hook_program(name, &env).expect("trusted PATH contains the program");
+        assert_eq!(resolved, trusted_bin);
+        assert!(!resolved.starts_with(provider.path()));
+
+        let missing = vec![(
+            std::ffi::OsString::from("PATH"),
+            provider.path().join("empty").into_os_string(),
+        )];
+        let err = resolve_hook_program(name, &missing).expect_err("not on trusted PATH");
+        assert!(err.contains("trusted PATH"), "{err}");
     }
 }

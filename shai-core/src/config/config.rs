@@ -42,7 +42,11 @@ pub(crate) fn user_env_before_exports(name: &str) -> (bool, Option<OsString>) {
     let applied = APPLIED_ENV_VARS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match applied.iter().find(|(written, _)| written == name) {
+    let key = env_map_key(name);
+    match applied
+        .iter()
+        .find(|(written, _)| env_map_key(written) == key)
+    {
         Some((_, previous)) => (true, previous.clone()),
         None => (false, None),
     }
@@ -65,7 +69,10 @@ pub(crate) fn env_before_provider_exports() -> Vec<(String, Option<OsString>)> {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut seen: Vec<(String, Option<OsString>)> = Vec::new();
     for (name, previous) in applied.iter() {
-        if !seen.iter().any(|(known, _)| known == name) {
+        if !seen
+            .iter()
+            .any(|(known, _)| env_map_key(known) == env_map_key(name))
+        {
             seen.push((name.clone(), previous.clone()));
         }
     }
@@ -313,12 +320,11 @@ impl ShaiConfig {
 
     pub fn config_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         let config_dir = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
-            .or_else(|_| {
-                dirs::home_dir()
-                    .map(|home| home.join(".config"))
-                    .ok_or("Could not find home directory")
-            })?;
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+            .ok_or("Could not find home directory")?;
 
         let shai_config_dir = config_dir.join("shai");
         std::fs::create_dir_all(&shai_config_dir)?;
@@ -328,12 +334,11 @@ impl ShaiConfig {
 
     pub(crate) fn legacy_config_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         let config_dir = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
-            .or_else(|_| {
-                dirs::home_dir()
-                    .map(|home| home.join(".config"))
-                    .ok_or("Could not find home directory")
-            })?;
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+            .ok_or("Could not find home directory")?;
 
         Ok(config_dir.join("shai").join("auth.config"))
     }
