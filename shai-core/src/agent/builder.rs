@@ -2365,6 +2365,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn run_default_fresh_pre_tool(rt: &tokio::runtime::Runtime) -> Result<(), String> {
         let agent = rt
             .block_on(AgentBuilder::default_from(None))
