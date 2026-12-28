@@ -395,31 +395,25 @@ fn trusted_config_paths() -> (Option<ConfigPaths>, bool) {
     )
 }
 
-/// The auth config paths as the live environment names them now, without
-/// creating the directory. Same rules as `ShaiConfig::config_path`.
-fn live_config_paths() -> Option<ConfigPaths> {
-    let config_dir = std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|dir| !dir.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))?;
-    let shai_dir = config_dir.join("shai");
-    Some((
-        shai_dir.join("auth.config.json"),
-        shai_dir.join("auth.config"),
-    ))
-}
-
-/// Whether the config a fresh load just read through the live environment
-/// is the file at the trusted pre-provider-export location. When it is,
-/// that load's own hooks are the trusted hooks, and the file need not be
-/// read again.
-pub(crate) fn fresh_load_read_trusted_location() -> bool {
+/// Whether the hooks of a fresh load's own config are the trusted hooks:
+/// a file was actually read and loaded, and it is the file at the trusted
+/// pre-provider-export location (the modern or the legacy name).
+///
+/// The provenance comes from the load itself, so it names the path that
+/// load used, not the environment as it is now.
+pub(crate) fn fresh_load_hooks_are_trusted(
+    provenance: &crate::config::roles::LoadProvenance,
+) -> bool {
+    if !provenance.read_ok {
+        return false;
+    }
+    let Some(path_read) = provenance.path_read.as_ref() else {
+        return false;
+    };
     let (trusted, _) = trusted_config_paths();
-    match (trusted, live_config_paths()) {
-        (Some(trusted), Some(live)) => trusted == live,
-        (None, None) => true,
-        _ => false,
+    match trusted {
+        Some((path, legacy)) => path_read == &path || path_read == &legacy,
+        None => false,
     }
 }
 

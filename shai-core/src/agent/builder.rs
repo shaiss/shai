@@ -174,24 +174,31 @@ impl AgentBuilder {
         // Same rule as the TUI and headless mode: the built-in default is
         // used only when there is no config file. A file that is there and
         // cannot be read is an error, never a silent fallback.
-        let config =
-            ShaiConfig::from_snapshot_or_primary(primary).map_err(AgentError::PrimaryConfig)?;
+        //
         // Capture the hooks now, as part of the initial load, before the
         // client is built: the auth file could change meanwhile. A supplied
-        // snapshot keeps its own hooks. A fresh load resolved the file
-        // through the live XDG_CONFIG_HOME and HOME, which a provider export
-        // may have changed. If that file is the trusted location, the load's
-        // own hooks are kept; otherwise the hooks come from the location the
-        // user started shai with.
-        let hooks = match primary {
-            Some(_) => crate::hooks::HookRunner::from_config(&config),
-            None if crate::hooks::fresh_load_read_trusted_location() => {
-                // The fresh load read the trusted location itself, so its
-                // own hooks are the trusted hooks: keep them instead of
-                // reading the auth file a second time.
-                crate::hooks::HookRunner::from_config(&config)
+        // snapshot keeps its own hooks. A fresh load keeps its own hooks
+        // only when it actually read the file at the trusted location, as
+        // recorded by the load itself. Otherwise (a synthesized default, a
+        // missing or unreadable file, or a redirected path) the hooks come
+        // from the trusted location through the fail-closed loader.
+        let (config, hooks) = match primary {
+            Some(_) => {
+                let config = ShaiConfig::from_snapshot_or_primary(primary)
+                    .map_err(AgentError::PrimaryConfig)?;
+                let hooks = crate::hooks::HookRunner::from_config(&config);
+                (config, hooks)
             }
-            None => hooks_from_fresh_primary_result(Ok(&config)),
+            None => {
+                let (config, provenance) = ShaiConfig::primary_with_provenance();
+                let config = config.map_err(AgentError::PrimaryConfig)?;
+                let hooks = if crate::hooks::fresh_load_hooks_are_trusted(&provenance) {
+                    crate::hooks::HookRunner::from_config(&config)
+                } else {
+                    crate::hooks::HookRunner::from_user_config()
+                };
+                (config, hooks)
+            }
         };
         let (llm_client, model) = config.get_llm_from_config().await.map_err(|e| {
             AgentError::ConfigurationError(format!("Failed to get LLM from config: {}", e))
@@ -2356,5 +2363,151 @@ mod tests {
                 "supplied AnonymousDenied snapshot lost its own deny hook: {result:?}"
             );
         }
+    }
+
+    fn run_default_fresh_pre_tool(rt: &tokio::runtime::Runtime) -> Result<(), String> {
+        let agent = rt
+            .block_on(AgentBuilder::default_from(None))
+            .expect("default agent builds")
+            .build();
+        rt.block_on(agent.tool_ctx.hooks.run_pre_tool(
+            "bash",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+        ))
+    }
+
+    /// (a) When an ancestor of the trusted config directory cannot be
+    /// searched, the fresh load falls back to the built-in default, but the
+    /// default agent must deny tool calls: the real hooks are unknown.
+    #[cfg(unix)]
+    #[test]
+    fn fresh_default_agent_denies_when_the_trusted_dir_is_inaccessible() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+        let _policy = crate::config::test_env::AnonymousFallbackEnvGuard::cleared();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        let xdg = locked.join("config");
+        std::fs::create_dir_all(xdg.join("shai")).unwrap();
+        std::fs::write(
+            xdg.join("shai").join("auth.config.json"),
+            r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"sk-test-FAKE-0000"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"hooks":{"pre_tool":[{"command":["/bin/false"]}]}}"#,
+        )
+        .unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(&xdg);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let (primary, provenance) = ShaiConfig::primary_with_provenance();
+        let result = run_default_fresh_pre_tool(&rt);
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            primary.is_ok(),
+            "prompt mode starts on the default: {primary:?}"
+        );
+        assert!(!provenance.read_ok, "no file was read: {provenance:?}");
+        assert!(
+            result.is_err(),
+            "an inaccessible trusted config directory left the agent without hooks: {result:?}"
+        );
+    }
+
+    /// (b) A synthesized default is not a loaded config: when no file was
+    /// read, its empty hooks are not installed if the trusted file cannot
+    /// be read.
+    #[cfg(unix)]
+    #[test]
+    fn synthesized_default_does_not_install_empty_hooks_when_trusted_file_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+        let _policy = crate::config::test_env::AnonymousFallbackEnvGuard::cleared();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let locked = dir.path().join("locked");
+        let xdg = locked.join("config");
+        std::fs::create_dir_all(xdg.join("shai")).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(&xdg);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let (primary, provenance) = ShaiConfig::primary_with_provenance();
+        let synthesized =
+            matches!(&primary, Ok(config) if config.hooks == Default::default()) || primary.is_ok();
+        let result = run_default_fresh_pre_tool(&rt);
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(synthesized, "{primary:?}");
+        assert_eq!(provenance.path_read, None);
+        assert!(!crate::hooks::fresh_load_hooks_are_trusted(&provenance));
+        assert!(
+            result.is_err(),
+            "a synthesized default installed empty hooks: {result:?}"
+        );
+    }
+
+    /// (c) A load whose recorded path is not the trusted path does not
+    /// vouch for its own hooks, whatever the environment says now.
+    #[test]
+    fn provenance_from_another_path_is_not_trusted() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+
+        let user = tempfile::TempDir::new().unwrap();
+        let other = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(user.path().join("shai")).unwrap();
+        std::fs::create_dir_all(other.path().join("shai")).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(user.path());
+
+        let trusted = user.path().join("shai").join("auth.config.json");
+        let redirected = other.path().join("shai").join("auth.config.json");
+        let prov = |path: &std::path::Path, read_ok: bool| crate::config::roles::LoadProvenance {
+            path_read: Some(path.to_path_buf()),
+            read_ok,
+        };
+        assert!(crate::hooks::fresh_load_hooks_are_trusted(&prov(
+            &trusted, true
+        )));
+        assert!(crate::hooks::fresh_load_hooks_are_trusted(&prov(
+            &user.path().join("shai").join("auth.config"),
+            true
+        )));
+        assert!(!crate::hooks::fresh_load_hooks_are_trusted(&prov(
+            &redirected,
+            true
+        )));
+        // Read from the trusted path, but not loaded successfully.
+        assert!(!crate::hooks::fresh_load_hooks_are_trusted(&prov(
+            &trusted, false
+        )));
+        // Nothing was read.
+        assert!(!crate::hooks::fresh_load_hooks_are_trusted(
+            &crate::config::roles::LoadProvenance::default()
+        ));
     }
 }

@@ -56,7 +56,7 @@ use shai_llm::client::IsolatedSettings;
 use shai_llm::LlmClient;
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -848,6 +848,17 @@ impl PrimaryConfigError {
     }
 }
 
+/// Where a fresh config load read its config from.
+///
+/// `read_ok` is true only when a file was actually read and loaded.
+/// `path_read` is that file. A synthesized default, a missing file, or a
+/// failed read has `read_ok == false`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LoadProvenance {
+    pub(crate) path_read: Option<PathBuf>,
+    pub(crate) read_ok: bool,
+}
+
 impl ShaiConfig {
     /// Why the user's config file cannot be loaded, if it is there and does
     /// not load: its path and what is wrong with it, without repeating
@@ -870,10 +881,19 @@ impl ShaiConfig {
     /// list) is refused too, whatever `anonymous_fallback` says: there is no
     /// model to start a session with.
     pub fn primary() -> Result<ShaiConfig, PrimaryConfigError> {
-        Self::require_selected_provider(
-            Self::primary_from_live_load(Self::load_for_roles()),
+        Self::primary_with_provenance().0
+    }
+
+    /// [`ShaiConfig::primary`] for a fresh load, with where that load read
+    /// its config from.
+    pub(crate) fn primary_with_provenance(
+    ) -> (Result<ShaiConfig, PrimaryConfigError>, LoadProvenance) {
+        let (raw, provenance) = Self::load_for_roles_with_provenance();
+        let result = Self::require_selected_provider(
+            Self::primary_from_live_load(raw),
             Self::auth_config_path_for_error,
-        )
+        );
+        (result, provenance)
     }
 
     /// The caller's already-loaded config, or a fresh [`ShaiConfig::primary`]
@@ -1093,16 +1113,45 @@ impl ShaiConfig {
     /// never substitutes the built-in default config: without a readable
     /// config file there is nothing a role could legitimately refer to.
     pub fn load_for_roles() -> Result<ShaiConfig, RoleError> {
+        Self::load_for_roles_with_provenance().0
+    }
+
+    /// [`ShaiConfig::load_for_roles`], with where the config came from.
+    ///
+    /// The paths are resolved once, and the same resolved paths are used
+    /// both to read the file and to report which file was read.
+    pub(crate) fn load_for_roles_with_provenance() -> (Result<ShaiConfig, RoleError>, LoadProvenance)
+    {
         // Where the config would be is unknown when there is no home
         // directory, or when the config directory does not exist and cannot
         // be created. Either way there is no config file: that is a missing
         // config, not one that is there and cannot be read.
-        match (Self::config_path(), Self::legacy_config_path()) {
-            (Ok(config_path), Ok(legacy_path)) => {
-                Self::load_for_roles_from(&config_path, &legacy_path)
-            }
-            _ => Err(RoleError::ConfigMissing),
-        }
+        let Some((config_path, legacy_path)) = Self::live_config_paths_resolved() else {
+            return (Err(RoleError::ConfigMissing), LoadProvenance::default());
+        };
+        let (loaded, path_read) = Self::load_for_roles_from_with_path(&config_path, &legacy_path);
+        let provenance = LoadProvenance {
+            read_ok: loaded.is_ok() && path_read.is_some(),
+            path_read,
+        };
+        (loaded, provenance)
+    }
+
+    /// The live auth config paths (`auth.config.json`, legacy
+    /// `auth.config`), resolved from one reading of the environment. Creates
+    /// the config directory, as [`ShaiConfig::config_path`] does.
+    fn live_config_paths_resolved() -> Option<(PathBuf, PathBuf)> {
+        let config_dir = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))?;
+        let shai_dir = config_dir.join("shai");
+        std::fs::create_dir_all(&shai_dir).ok()?;
+        Some((
+            shai_dir.join("auth.config.json"),
+            shai_dir.join("auth.config"),
+        ))
     }
 
     /// [`ShaiConfig::load_for_roles`] for the file [`ShaiConfig::save`]
@@ -1120,6 +1169,15 @@ impl ShaiConfig {
         config_path: &Path,
         legacy_path: &Path,
     ) -> Result<ShaiConfig, RoleError> {
+        Self::load_for_roles_from_with_path(config_path, legacy_path).0
+    }
+
+    /// [`ShaiConfig::load_for_roles_from`], and the path of the file that
+    /// was read and loaded (`None` when no file was read successfully).
+    fn load_for_roles_from_with_path(
+        config_path: &Path,
+        legacy_path: &Path,
+    ) -> (Result<ShaiConfig, RoleError>, Option<PathBuf>) {
         // The file that counts is the first of the two that is there. One
         // that is there but cannot be reached (a link to nothing, a directory
         // that cannot be searched) is not a missing file: what it asks for is
@@ -1131,14 +1189,18 @@ impl ShaiConfig {
             };
             match std::fs::symlink_metadata(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(invalid(format!("read error: {}", error.kind()))),
+                Err(error) => {
+                    return (Err(invalid(format!("read error: {}", error.kind()))), None);
+                }
                 Ok(_) => {
-                    return Self::load_from_paths(path, path)
-                        .map_err(|e| invalid(describe_load_error(e.as_ref())));
+                    return match Self::load_from_paths(path, path) {
+                        Ok(config) => (Ok(config), Some(path.to_path_buf())),
+                        Err(e) => (Err(invalid(describe_load_error(e.as_ref()))), None),
+                    };
                 }
             }
         }
-        Err(RoleError::ConfigMissing)
+        (Err(RoleError::ConfigMissing), None)
     }
 
     /// Resolve a named role.
