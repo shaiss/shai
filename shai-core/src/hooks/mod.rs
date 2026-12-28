@@ -395,12 +395,39 @@ fn trusted_config_paths() -> (Option<ConfigPaths>, bool) {
     )
 }
 
+/// The auth config paths as the live environment names them now, without
+/// creating the directory. Same rules as `ShaiConfig::config_path`.
+fn live_config_paths() -> Option<ConfigPaths> {
+    let config_dir = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))?;
+    let shai_dir = config_dir.join("shai");
+    Some((
+        shai_dir.join("auth.config.json"),
+        shai_dir.join("auth.config"),
+    ))
+}
+
+/// Whether the config a fresh load just read through the live environment
+/// is the file at the trusted pre-provider-export location. When it is,
+/// that load's own hooks are the trusted hooks, and the file need not be
+/// read again.
+pub(crate) fn fresh_load_read_trusted_location() -> bool {
+    let (trusted, _) = trusted_config_paths();
+    match (trusted, live_config_paths()) {
+        (Some(trusted), Some(live)) => trusted == live,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 /// The platform home directory when the pre-export `HOME` is absent.
 ///
 /// On Windows, `dirs::home_dir` uses the profile folder and ignores `HOME`.
 /// On Unix, `dirs::home_dir` reads the live `HOME`, which a provider may
-/// have exported, so the passwd entry is used instead whenever a provider
-/// wrote `HOME`.
+/// have exported after the snapshot, so the passwd entry is used instead.
 fn platform_default_home(
     snapshot: &crate::config::config::StartupEnvSnapshot,
 ) -> Option<std::path::PathBuf> {
@@ -411,11 +438,11 @@ fn platform_default_home(
     }
     #[cfg(unix)]
     {
-        if snapshot.provider_wrote("HOME") {
-            passwd_home()
-        } else {
-            dirs::home_dir()
-        }
+        // The snapshot found HOME unset. Do not call `dirs::home_dir()`,
+        // which reads the live HOME: a provider export could set it after
+        // the snapshot. The passwd entry does not depend on the environment.
+        let _ = snapshot;
+        passwd_home()
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -1745,5 +1772,45 @@ mod tests {
         assert!(changed);
         assert!(wrote);
         assert_eq!(snapshot_xdg.as_deref(), Some(user.path().as_os_str()));
+    }
+
+    /// With XDG_CONFIG_HOME and HOME unset, the fallback home is the passwd
+    /// entry, which does not read the live environment.
+    #[cfg(unix)]
+    #[test]
+    fn unset_home_fallback_uses_the_passwd_entry() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_lock = crate::config::test_env::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::remove_var("HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+
+        let (paths, _) = trusted_config_paths();
+        let expected = passwd_home();
+
+        match prev_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+        let (path, _) = paths.expect("trusted paths resolve");
+        assert_eq!(
+            path,
+            expected
+                .expect("passwd home")
+                .join(".config")
+                .join("shai")
+                .join("auth.config.json")
+        );
     }
 }

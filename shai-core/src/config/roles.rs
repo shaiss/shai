@@ -870,9 +870,10 @@ impl ShaiConfig {
     /// list) is refused too, whatever `anonymous_fallback` says: there is no
     /// model to start a session with.
     pub fn primary() -> Result<ShaiConfig, PrimaryConfigError> {
-        Self::require_selected_provider(Self::primary_from(Self::load_for_roles()), || {
-            Self::auth_config_path_for_error()
-        })
+        Self::require_selected_provider(
+            Self::primary_from_live_load(Self::load_for_roles()),
+            Self::auth_config_path_for_error,
+        )
     }
 
     /// The caller's already-loaded config, or a fresh [`ShaiConfig::primary`]
@@ -971,10 +972,32 @@ impl ShaiConfig {
         Self::primary_from_with_env(config, env_setting.as_deref())
     }
 
+    /// [`ShaiConfig::primary`] for a config just loaded from the live
+    /// environment by the caller, which a provider export may have
+    /// redirected. A recorded `AnonymousDenied` keeps the hooks of the
+    /// trusted user config location, not those of the loaded file.
+    pub(crate) fn primary_from_live_load(
+        config: Result<ShaiConfig, RoleError>,
+    ) -> Result<ShaiConfig, PrimaryConfigError> {
+        let env_setting = env_anonymous_fallback();
+        Self::primary_from_with_env_source(config, env_setting.as_deref(), true)
+    }
+
     /// [`ShaiConfig::primary_from`] with an explicit environment override value.
+    ///
+    /// The config is treated as an explicitly supplied snapshot: a recorded
+    /// `AnonymousDenied` keeps that config's own hooks.
     pub fn primary_from_with_env(
         config: Result<ShaiConfig, RoleError>,
         env_setting: Option<&str>,
+    ) -> Result<ShaiConfig, PrimaryConfigError> {
+        Self::primary_from_with_env_source(config, env_setting, false)
+    }
+
+    fn primary_from_with_env_source(
+        config: Result<ShaiConfig, RoleError>,
+        env_setting: Option<&str>,
+        live_load: bool,
     ) -> Result<ShaiConfig, PrimaryConfigError> {
         match config {
             Ok(config) => {
@@ -986,12 +1009,19 @@ impl ShaiConfig {
                 if resolution.mode == AnonymousFallbackMode::Deny
                     && config.selected_is_anonymous_ovh()
                 {
-                    // The loaded file may come from a directory a provider
-                    // export selected. Keep the hooks of the user's own
-                    // config location instead (`None`: unknown, deny).
+                    // A fresh load through the live environment may come
+                    // from a directory a provider export selected: keep the
+                    // hooks of the trusted user config location instead
+                    // (`None`: unknown, deny). An explicitly supplied
+                    // snapshot keeps its own hooks.
+                    let hooks = if live_load {
+                        crate::hooks::trusted_user_hooks_section()
+                    } else {
+                        Some(config.hooks.clone())
+                    };
                     return Err(PrimaryConfigError::AnonymousDenied(
                         deny_message(FallbackSituation::AnonymousOvh),
-                        crate::hooks::trusted_user_hooks_section().map(Box::new),
+                        hooks.map(Box::new),
                     ));
                 }
                 Ok(config)
