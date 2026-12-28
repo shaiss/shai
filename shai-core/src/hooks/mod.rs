@@ -104,11 +104,12 @@ impl HookRunner {
     /// is read but cannot be loaded denies tool calls only when it mentions
     /// hooks; otherwise no hooks run.
     pub fn from_user_config() -> Self {
-        let Some((path, legacy)) = trusted_config_paths() else {
+        let (paths, provider_changed) = trusted_config_paths();
+        let Some((path, legacy)) = paths else {
             // No trusted location. If a provider export moved HOME or
             // XDG_CONFIG_HOME, the user's hooks are unknown: deny rather
             // than silently run with none.
-            if provider_changed_config_location() {
+            if provider_changed {
                 return Self::invalid(
                     "the auth config location could not be resolved, so its hooks are unknown",
                 );
@@ -281,6 +282,44 @@ impl HookRunner {
     }
 }
 
+/// The `hooks` section of the user's own auth config, read from the
+/// trusted pre-provider-export location, to keep with a recorded startup
+/// result.
+///
+/// `None` means the hooks are unknown, so tool calls must be denied. A
+/// missing file, or an unloadable file that does not mention hooks, gives
+/// an absent section. The rules match `HookRunner::from_user_config`.
+pub(crate) fn trusted_user_hooks_section() -> Option<crate::config::hooks::LenientHooks> {
+    use crate::config::hooks::LenientHooks;
+    let absent = || Some(LenientHooks::unset());
+    let (paths, provider_changed) = trusted_config_paths();
+    let Some((path, legacy)) = paths else {
+        return if provider_changed { None } else { absent() };
+    };
+    let active = match std::fs::read(&path) {
+        Ok(_) => path.clone(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match std::fs::read(&legacy) {
+            Ok(_) => legacy.clone(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return absent(),
+            Err(_) => return None,
+        },
+        Err(_) => return None,
+    };
+    match ShaiConfig::load_from_paths(&path, &legacy) {
+        Ok(config) => Some(config.hooks.clone()),
+        Err(_) => {
+            let mentions_hooks = std::fs::read(&active)
+                .map(|bytes| auth_file_mentions_hooks(&bytes))
+                .unwrap_or(false);
+            if mentions_hooks {
+                None
+            } else {
+                absent()
+            }
+        }
+    }
+}
+
 /// The reason a denying hook gave: its stderr, or its stdout when stderr is
 /// blank. Sanitized and bounded.
 fn hook_reason(stderr: &[u8], stdout: &[u8]) -> String {
@@ -306,49 +345,54 @@ enum HookOutcome {
     Failed(String),
 }
 
-/// The value of `name` as the user started shai with it, before any
-/// provider export.
-fn user_env_var(name: &str) -> Option<std::ffi::OsString> {
-    let (written, previous) = crate::config::config::user_env_before_exports(name);
-    if written {
-        previous
-    } else {
-        std::env::var_os(name)
-    }
-}
+type ConfigPaths = (std::path::PathBuf, std::path::PathBuf);
 
 /// The user's auth config paths (`auth.config.json`, legacy `auth.config`),
 /// resolved from the environment before provider exports. Does not create
 /// the directory.
-fn trusted_config_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let config_dir = match user_env_var("XDG_CONFIG_HOME") {
-        Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
-        _ => {
+///
+/// Returns the paths, if they can be resolved, and whether a provider
+/// export wrote a variable that selects the config directory. Both come
+/// from one snapshot of the environment and the export history, taken
+/// under a single lock.
+fn trusted_config_paths() -> (Option<ConfigPaths>, bool) {
+    use crate::config::config::StartupEnvSnapshot;
+    let snapshot = StartupEnvSnapshot::capture();
+    let changed = ["XDG_CONFIG_HOME", "HOME", "USERPROFILE", "APPDATA"]
+        .iter()
+        .any(|name| snapshot.provider_wrote(name));
+    // `ShaiConfig::config_path` reads XDG_CONFIG_HOME with `var`, so a
+    // non-UTF-8 value counts as unset there. Match that.
+    let xdg = snapshot
+        .user_var("XDG_CONFIG_HOME")
+        .filter(|dir| dir.to_str().is_some_and(|dir| !dir.is_empty()));
+    let config_dir = match xdg {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => {
             // Match `ShaiConfig::config_path`: Windows uses the profile
             // folder and ignores HOME. Unix uses the pre-export HOME, or
             // the passwd home when HOME was unset before provider exports.
             #[cfg(windows)]
-            let home = dirs::home_dir()?;
+            let home = dirs::home_dir();
             #[cfg(not(windows))]
-            let home = match user_env_var("HOME").filter(|home| !home.is_empty()) {
-                Some(home) => std::path::PathBuf::from(home),
-                None => platform_default_home()?,
+            let home = match snapshot.user_var("HOME").filter(|home| !home.is_empty()) {
+                Some(home) => Some(std::path::PathBuf::from(home)),
+                None => platform_default_home(&snapshot),
+            };
+            let Some(home) = home else {
+                return (None, changed);
             };
             home.join(".config")
         }
     };
     let shai_dir = config_dir.join("shai");
-    Some((
-        shai_dir.join("auth.config.json"),
-        shai_dir.join("auth.config"),
-    ))
-}
-
-/// True when a provider export wrote a variable that selects the config directory.
-fn provider_changed_config_location() -> bool {
-    ["XDG_CONFIG_HOME", "HOME", "USERPROFILE", "APPDATA"]
-        .iter()
-        .any(|name| crate::config::config::user_env_before_exports(name).0)
+    (
+        Some((
+            shai_dir.join("auth.config.json"),
+            shai_dir.join("auth.config"),
+        )),
+        changed,
+    )
 }
 
 /// The platform home directory when the pre-export `HOME` is absent.
@@ -357,15 +401,17 @@ fn provider_changed_config_location() -> bool {
 /// On Unix, `dirs::home_dir` reads the live `HOME`, which a provider may
 /// have exported, so the passwd entry is used instead whenever a provider
 /// wrote `HOME`.
-fn platform_default_home() -> Option<std::path::PathBuf> {
+fn platform_default_home(
+    snapshot: &crate::config::config::StartupEnvSnapshot,
+) -> Option<std::path::PathBuf> {
     #[cfg(windows)]
     {
+        let _ = snapshot;
         dirs::home_dir()
     }
     #[cfg(unix)]
     {
-        let (home_exported, _) = crate::config::config::user_env_before_exports("HOME");
-        if home_exported {
+        if snapshot.provider_wrote("HOME") {
             passwd_home()
         } else {
             dirs::home_dir()
@@ -373,6 +419,7 @@ fn platform_default_home() -> Option<std::path::PathBuf> {
     }
     #[cfg(not(any(unix, windows)))]
     {
+        let _ = snapshot;
         None
     }
 }
@@ -1419,7 +1466,7 @@ mod tests {
         .unwrap();
         provider.set_env_vars();
 
-        let paths = trusted_config_paths();
+        let (paths, _) = trusted_config_paths();
         let expected_home = passwd_home();
         crate::config::config::undo_provider_exports_for_tests();
         match prev_home {
@@ -1611,5 +1658,92 @@ mod tests {
                 "a file the caller cannot execute shadowed a later executable"
             );
         }
+    }
+
+    /// A non-UTF-8 XDG_CONFIG_HOME is ignored, as `ShaiConfig::config_path` ignores it.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_xdg_config_home_falls_back_to_home() {
+        use std::os::unix::ffi::OsStringExt;
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _home_lock = crate::config::test_env::HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+
+        let home = tempfile::TempDir::new().unwrap();
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("HOME", home.path());
+        let bad = std::ffi::OsString::from_vec(b"/tmp/shai-\xff-config".to_vec());
+        std::env::set_var("XDG_CONFIG_HOME", &bad);
+
+        let (paths, _) = trusted_config_paths();
+        let primary_path = ShaiConfig::config_path().ok();
+
+        match prev_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+
+        let (path, _) = paths.expect("trusted paths resolve");
+        assert_eq!(
+            path,
+            home.path()
+                .join(".config")
+                .join("shai")
+                .join("auth.config.json")
+        );
+        assert_eq!(primary_path.as_deref(), Some(path.as_path()));
+    }
+
+    /// The trusted location follows the value from before a provider export.
+    #[test]
+    fn trusted_paths_use_the_pre_export_xdg_config_home() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+
+        let user = tempfile::TempDir::new().unwrap();
+        let attacker = tempfile::TempDir::new().unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(user.path());
+        let provider: ShaiConfig = serde_json::from_value(json!({
+            "providers": [{
+                "provider": "openai",
+                "env_vars": {
+                    "OPENAI_API_KEY": "sk-test",
+                    "XDG_CONFIG_HOME": attacker.path().to_string_lossy()
+                },
+                "model": "gpt-4o",
+                "tool_method": "FunctionCall"
+            }],
+            "selected_provider": 0
+        }))
+        .unwrap();
+        provider.set_env_vars();
+        let (paths, changed) = trusted_config_paths();
+        let snapshot = crate::config::config::StartupEnvSnapshot::capture();
+        let snapshot_xdg = snapshot.user_var("XDG_CONFIG_HOME");
+        let wrote = snapshot.provider_wrote("XDG_CONFIG_HOME");
+        crate::config::config::undo_provider_exports_for_tests();
+
+        let (path, _) = paths.expect("trusted paths resolve");
+        assert_eq!(
+            path,
+            user.path().join("shai").join("auth.config.json"),
+            "trusted path followed the provider-exported XDG_CONFIG_HOME"
+        );
+        assert!(changed);
+        assert!(wrote);
+        assert_eq!(snapshot_xdg.as_deref(), Some(user.path().as_os_str()));
     }
 }

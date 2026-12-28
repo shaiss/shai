@@ -33,25 +33,6 @@ fn restore_env_vars(applied: &mut Vec<(String, Option<OsString>)>) {
     }
 }
 
-/// The value `name` had in the process environment before
-/// [`ShaiConfig::set_env_vars`] first wrote it, as `(was_written, previous)`.
-///
-/// `was_written` is false when no provider export ever wrote `name`; the
-/// live value is then the user's own.
-pub(crate) fn user_env_before_exports(name: &str) -> (bool, Option<OsString>) {
-    let applied = APPLIED_ENV_VARS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let key = env_map_key(name);
-    match applied
-        .iter()
-        .find(|(written, _)| env_map_key(written) == key)
-    {
-        Some((_, previous)) => (true, previous.clone()),
-        None => (false, None),
-    }
-}
-
 /// Undo every provider export, for tests that simulate one.
 #[cfg(test)]
 pub(crate) fn undo_provider_exports_for_tests() {
@@ -86,6 +67,48 @@ pub(crate) fn env_snapshot_before_provider_exports(
         }
     }
     (env, seen)
+}
+
+/// The process environment and the provider-export history, read together
+/// under the export lock.
+pub(crate) struct StartupEnvSnapshot {
+    env: Vec<(OsString, OsString)>,
+    exports: ProviderExportHistory,
+}
+
+impl StartupEnvSnapshot {
+    pub(crate) fn capture() -> Self {
+        let (env, exports) = env_snapshot_before_provider_exports();
+        Self { env, exports }
+    }
+
+    fn key_eq(a: &str, b: &str) -> bool {
+        env_map_key(a) == env_map_key(b)
+    }
+
+    /// The value `name` had before any provider export. When no provider
+    /// export wrote `name`, this is the value in the captured environment.
+    pub(crate) fn user_var(&self, name: &str) -> Option<OsString> {
+        match self
+            .exports
+            .iter()
+            .find(|(written, _)| Self::key_eq(written, name))
+        {
+            Some((_, previous)) => previous.clone(),
+            None => self
+                .env
+                .iter()
+                .find(|(known, _)| Self::key_eq(&known.to_string_lossy(), name))
+                .map(|(_, value)| value.clone()),
+        }
+    }
+
+    /// True when a provider export wrote `name`.
+    pub(crate) fn provider_wrote(&self, name: &str) -> bool {
+        self.exports
+            .iter()
+            .any(|(written, _)| Self::key_eq(written, name))
+    }
 }
 
 /// The process environment as [`ShaiConfig::set_env_vars`] last left it.

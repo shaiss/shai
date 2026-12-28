@@ -986,9 +986,12 @@ impl ShaiConfig {
                 if resolution.mode == AnonymousFallbackMode::Deny
                     && config.selected_is_anonymous_ovh()
                 {
+                    // The loaded file may come from a directory a provider
+                    // export selected. Keep the hooks of the user's own
+                    // config location instead (`None`: unknown, deny).
                     return Err(PrimaryConfigError::AnonymousDenied(
                         deny_message(FallbackSituation::AnonymousOvh),
-                        Some(Box::new(config.hooks.clone())),
+                        crate::hooks::trusted_user_hooks_section().map(Box::new),
                     ));
                 }
                 Ok(config)
