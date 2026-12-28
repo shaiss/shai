@@ -72,7 +72,12 @@ impl HookRunner {
 
     /// Build a runner from a loaded auth config.
     pub fn from_config(config: &ShaiConfig) -> Self {
-        let inner = match hooks_from_section(&config.hooks) {
+        Self::from_hooks_section(&config.hooks)
+    }
+
+    /// Build a runner from the `hooks` section of a loaded auth config.
+    pub fn from_hooks_section(section: &crate::config::hooks::LenientHooks) -> Self {
+        let inner = match hooks_from_section(section) {
             Ok((pre_tool, post_tool)) if pre_tool.is_empty() && post_tool.is_empty() => {
                 RunnerState::Disabled
             }
@@ -524,6 +529,7 @@ fn resolve_hook_program(
         return Ok(std::path::PathBuf::from(program));
     }
     // With PATH unset, Unix searches its default path, /bin:/usr/bin.
+    #[cfg(unix)]
     let default_path;
     let path: &std::ffi::OsStr = match child_env_var(env, "PATH") {
         Some(path) => path,
@@ -560,8 +566,8 @@ fn resolve_hook_program(
     ))
 }
 
-/// A regular file that can be executed. On Unix a file without any
-/// execute bit is skipped, as the system PATH lookup skips it.
+/// A regular file that the current user can execute. On Unix a file the
+/// caller cannot execute is skipped, as the system PATH lookup skips it.
 fn is_executable_file(candidate: &std::path::Path) -> bool {
     let Ok(meta) = std::fs::metadata(candidate) else {
         return false;
@@ -571,12 +577,22 @@ fn is_executable_file(candidate: &std::path::Path) -> bool {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o111 == 0 {
+        if !caller_can_execute(candidate) {
             return false;
         }
     }
     true
+}
+
+/// Whether the current user may execute `candidate`, checked the way the
+/// system PATH lookup checks it (`access(path, X_OK)`).
+#[cfg(unix)]
+fn caller_can_execute(candidate: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = std::ffi::CString::new(candidate.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe { libc::access(cpath.as_ptr(), libc::X_OK) == 0 }
 }
 
 /// Whether a PATHEXT entry names a directly executable Windows program.
@@ -1557,5 +1573,43 @@ mod tests {
         std::fs::write(&auth, "= [broken").unwrap();
         let result = pre(&HookRunner::from_user_config());
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn path_candidate_the_caller_cannot_execute_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let first = tempfile::TempDir::new().unwrap();
+        let second = tempfile::TempDir::new().unwrap();
+        let name = "shai-hook-caller-exec-test";
+        let other_only = first.path().join(name);
+        let executable = second.path().join(name);
+        std::fs::write(&other_only, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        // Executable only by others: the owner (the caller) cannot run it,
+        // unless the caller is root, which may run any file with an execute bit.
+        std::fs::set_permissions(&other_only, std::fs::Permissions::from_mode(0o001)).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(caller_can_execute(&executable));
+        assert!(!caller_can_execute(&first.path().join("missing")));
+        let plain = first.path().join("plain");
+        std::fs::write(&plain, "x").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!caller_can_execute(&plain));
+
+        let root = unsafe { libc::geteuid() } == 0;
+        assert_eq!(caller_can_execute(&other_only), root);
+
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        let env = vec![(std::ffi::OsString::from("PATH"), path)];
+        let resolved = resolve_hook_program(name, &env).expect("an executable is found");
+        if root {
+            assert_eq!(resolved, other_only);
+        } else {
+            assert_eq!(
+                resolved, executable,
+                "a file the caller cannot execute shadowed a later executable"
+            );
+        }
     }
 }

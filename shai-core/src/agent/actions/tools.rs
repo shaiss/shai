@@ -669,6 +669,16 @@ impl AgentCore {
                 result = tool.execute_json(call.parameters.clone(), Some(cancel_token.clone())) => result,
             };
 
+            // Keep the finished result where the caller can find it if the
+            // call is cancelled during cache maintenance or while the
+            // observational post_tool hooks run. It is published to the
+            // caller only after those hooks finish.
+            if let Some(completed) = &completed {
+                *completed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
+            }
+
             // The tool has finished: update the caches now, before the
             // observational post_tool hooks, which may be slow.
             Self::update_caches_after_exec(
@@ -679,15 +689,6 @@ impl AgentCore {
                 read_started,
             )
             .await;
-
-            // Keep the finished result where the caller can find it if the
-            // call is cancelled while the observational post_tool hooks run.
-            // It is published to the caller only after those hooks finish.
-            if let Some(completed) = &completed {
-                *completed
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
-            }
 
             // post_tool hooks only observe the finished call.
             let result_text = result.to_string();

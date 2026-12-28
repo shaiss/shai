@@ -804,7 +804,7 @@ pub enum PrimaryConfigError {
     /// Kept apart from [`Self::Other`] so a recorded result still carries the
     /// `deny` decision for a keyless agent, as [`Self::Missing`] does.
     #[error("{0}")]
-    AnonymousDenied(String),
+    AnonymousDenied(String, Option<Box<crate::config::hooks::LenientHooks>>),
 
     /// The file or setting refused startup (for example a broken `roles`
     /// section).
@@ -922,7 +922,7 @@ impl ShaiConfig {
         // keyed agent still passes it: that is the own-key exception.
         if matches!(
             primary,
-            Err(PrimaryConfigError::Missing | PrimaryConfigError::AnonymousDenied(_))
+            Err(PrimaryConfigError::Missing | PrimaryConfigError::AnonymousDenied(..))
         ) {
             resolution.mode = AnonymousFallbackMode::Deny;
         }
@@ -986,9 +986,10 @@ impl ShaiConfig {
                 if resolution.mode == AnonymousFallbackMode::Deny
                     && config.selected_is_anonymous_ovh()
                 {
-                    return Err(PrimaryConfigError::AnonymousDenied(deny_message(
-                        FallbackSituation::AnonymousOvh,
-                    )));
+                    return Err(PrimaryConfigError::AnonymousDenied(
+                        deny_message(FallbackSituation::AnonymousOvh),
+                        Some(Box::new(config.hooks.clone())),
+                    ));
                 }
                 Ok(config)
             }
@@ -3063,7 +3064,7 @@ mod tests {
         .unwrap();
         let recorded = ShaiConfig::primary_from_with_env(Ok(config), None).unwrap_err();
         assert!(
-            matches!(recorded, PrimaryConfigError::AnonymousDenied(_)),
+            matches!(recorded, PrimaryConfigError::AnonymousDenied(..)),
             "{recorded:?}"
         );
         assert!(recorded.is_refused_start());

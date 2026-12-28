@@ -163,6 +163,10 @@ pub fn validate_hooks(config: HooksConfig) -> Result<(Vec<Hook>, Vec<Hook>), Str
 ///
 /// `Ok` holds the validated hooks (both lists empty when the section is
 /// absent). `Err` means the section is present but not valid.
+/// The `hooks` section of a loaded auth config, kept with a recorded
+/// startup result whose config loaded but was refused by policy.
+pub type LenientHooks = Lenient<HooksConfig>;
+
 pub fn hooks_from_section(
     section: &Lenient<HooksConfig>,
 ) -> Result<(Vec<Hook>, Vec<Hook>), String> {

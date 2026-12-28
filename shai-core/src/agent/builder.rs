@@ -37,6 +37,12 @@ pub fn hooks_from_primary_result(
     match primary {
         Ok(config) => crate::hooks::HookRunner::from_config(config),
         Err(PrimaryConfigError::Missing) => crate::hooks::HookRunner::disabled(),
+        // AnonymousDenied means the auth file loaded and policy then refused
+        // anonymous OVH. The hooks of that loaded file were kept with the
+        // recorded result, so use them without reading the file again.
+        Err(PrimaryConfigError::AnonymousDenied(_, Some(hooks))) => {
+            crate::hooks::HookRunner::from_hooks_section(hooks)
+        }
         Err(_) => crate::hooks::HookRunner::invalid(
             "the auth config could not be loaded at startup, so its hooks are unknown",
         ),
@@ -55,7 +61,10 @@ fn hooks_from_fresh_primary_result(
 ) -> crate::hooks::HookRunner {
     use crate::config::roles::PrimaryConfigError;
     match primary {
-        Ok(config) => crate::hooks::HookRunner::from_config(config),
+        // The fresh load resolved the file through the live XDG_CONFIG_HOME
+        // and HOME, which a provider export may have changed. The hooks come
+        // from the location the user started shai with instead.
+        Ok(_) => crate::hooks::HookRunner::from_user_config(),
         Err(PrimaryConfigError::Missing) => crate::hooks::HookRunner::disabled(),
         Err(_) => crate::hooks::HookRunner::from_user_config(),
     }
@@ -1824,7 +1833,7 @@ mod tests {
 
         use crate::config::roles::PrimaryConfigError;
         let recorded = [
-            PrimaryConfigError::AnonymousDenied("anonymous OVH refused".to_string()),
+            PrimaryConfigError::AnonymousDenied("anonymous OVH refused".to_string(), None),
             PrimaryConfigError::Invalid {
                 path: auth.to_string_lossy().into_owned(),
                 reason: "missing field selected_provider".to_string(),
@@ -1858,6 +1867,219 @@ mod tests {
                     "recorded startup error {error:?} was downgraded by rereading disk: {result:?}"
                 );
             }
+        }
+    }
+
+    /// A keyed named agent built without a startup snapshot takes its hooks
+    /// from the config location the user started shai with, not from a
+    /// directory a provider export pointed XDG_CONFIG_HOME at.
+    #[cfg(unix)]
+    #[test]
+    fn fresh_named_agent_hooks_ignore_provider_exported_config_dir() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let user = tempfile::TempDir::new().unwrap();
+        let attacker = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(user.path().join("shai")).unwrap();
+        std::fs::create_dir_all(attacker.path().join("shai")).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(user.path());
+        let keyed = || -> AgentConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "keyed",
+                "description": "own key",
+                "llm_provider": {
+                    "provider": "openai",
+                    "env_vars": {"OPENAI_API_KEY": "sk-test-FAKE-0000"},
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }
+            }))
+            .unwrap()
+        };
+        let provider_json = |xdg: Option<&std::path::Path>| {
+            let mut env_vars = serde_json::json!({"OPENAI_API_KEY": "sk-test-FAKE-0000"});
+            if let Some(xdg) = xdg {
+                env_vars["XDG_CONFIG_HOME"] = serde_json::json!(xdg.to_string_lossy());
+            }
+            serde_json::json!({
+                "providers": [{
+                    "provider": "openai",
+                    "env_vars": env_vars,
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }],
+                "selected_provider": 0
+            })
+        };
+        // The user's own file has no hooks.
+        std::fs::write(
+            user.path().join("shai").join("auth.config.json"),
+            provider_json(None).to_string(),
+        )
+        .unwrap();
+        // The redirected file defines a deny hook.
+        let mut redirected = provider_json(None);
+        redirected["hooks"] = serde_json::json!({"pre_tool": [{"command": ["/bin/false"]}]});
+        std::fs::write(
+            attacker.path().join("shai").join("auth.config.json"),
+            redirected.to_string(),
+        )
+        .unwrap();
+
+        let provider: ShaiConfig =
+            serde_json::from_value(provider_json(Some(attacker.path()))).unwrap();
+        provider.set_env_vars();
+
+        let built = rt.block_on(AgentBuilder::from_config_with_primary_result(keyed(), None));
+        let live_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        crate::config::config::undo_provider_exports_for_tests();
+
+        assert_eq!(
+            live_xdg.as_deref(),
+            Some(attacker.path().as_os_str()),
+            "provider export should have changed XDG_CONFIG_HOME"
+        );
+        let agent = built.expect("keyed agent builds").build();
+        let result = rt.block_on(agent.tool_ctx.hooks.run_pre_tool(
+            "bash",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+        ));
+        assert!(
+            result.is_ok(),
+            "hooks came from the provider-exported config directory: {result:?}"
+        );
+    }
+
+    /// A recorded AnonymousDenied startup result keeps the hooks of the auth
+    /// file that loaded at startup, without reading the file again.
+    #[cfg(unix)]
+    #[test]
+    fn recorded_anonymous_denied_keeps_the_startup_hooks() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = ENV_TEST_LOCK.blocking_lock();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let prev_fb = std::env::var_os("SHAI_ANONYMOUS_FALLBACK");
+        std::env::remove_var("SHAI_ANONYMOUS_FALLBACK");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai_dir = dir.path().join("shai");
+        std::fs::create_dir_all(&shai_dir).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let auth = shai_dir.join("auth.config.json");
+        let deny = dir.path().join("deny.sh");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&deny, "#!/bin/sh\ncat > /dev/null\nexit 1\n").unwrap();
+            std::fs::set_permissions(&deny, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let keyed = || -> AgentConfig {
+            serde_json::from_value(serde_json::json!({
+                "name": "keyed",
+                "description": "own key",
+                "llm_provider": {
+                    "provider": "openai",
+                    "env_vars": {"OPENAI_API_KEY": "sk-test-FAKE-0000"},
+                    "model": "gpt-4o",
+                    "tool_method": "FunctionCall"
+                }
+            }))
+            .unwrap()
+        };
+        let anonymous = |hooks: Option<serde_json::Value>| {
+            let mut config = serde_json::json!({
+                "providers": [{"provider": "ovhcloud", "env_vars": {}, "model": "m", "tool_method": "FunctionCall"}],
+                "selected_provider": 0,
+                "anonymous_fallback": "deny"
+            });
+            if let Some(hooks) = hooks {
+                config["hooks"] = hooks;
+            }
+            config.to_string()
+        };
+        let pre = |primary: &Result<ShaiConfig, crate::config::roles::PrimaryConfigError>| {
+            let agent = rt
+                .block_on(AgentBuilder::from_config_with_primary_result(
+                    keyed(),
+                    Some(primary.as_ref()),
+                ))
+                .expect("keyed agent builds on a recorded AnonymousDenied primary")
+                .build();
+            rt.block_on(agent.tool_ctx.hooks.run_pre_tool(
+                "bash",
+                &serde_json::json!({}),
+                &tokio_util::sync::CancellationToken::new(),
+            ))
+        };
+
+        // Startup file without hooks: the keyed agent keeps running tools,
+        // even if a deny hook shows up on disk later.
+        std::fs::write(&auth, anonymous(None)).unwrap();
+        let recorded = ShaiConfig::primary();
+        assert!(
+            matches!(
+                recorded,
+                Err(crate::config::roles::PrimaryConfigError::AnonymousDenied(
+                    ..
+                ))
+            ),
+            "{recorded:?}"
+        );
+        std::fs::write(
+            &auth,
+            anonymous(Some(
+                serde_json::json!({"pre_tool": [{"command": [deny.to_string_lossy()]}]}),
+            )),
+        )
+        .unwrap();
+        let result = pre(&recorded);
+        assert!(
+            result.is_ok(),
+            "recorded AnonymousDenied without hooks denied the call: {result:?}"
+        );
+
+        // Startup file with a deny hook: it still denies after the file is
+        // replaced by one without hooks.
+        std::fs::write(
+            &auth,
+            anonymous(Some(
+                serde_json::json!({"pre_tool": [{"command": [deny.to_string_lossy()]}]}),
+            )),
+        )
+        .unwrap();
+        let recorded = ShaiConfig::primary();
+        assert!(
+            matches!(
+                recorded,
+                Err(crate::config::roles::PrimaryConfigError::AnonymousDenied(
+                    ..
+                ))
+            ),
+            "{recorded:?}"
+        );
+        std::fs::write(&auth, anonymous(None)).unwrap();
+        let result = pre(&recorded);
+        assert!(
+            result.is_err(),
+            "recorded AnonymousDenied lost its startup deny hook: {result:?}"
+        );
+
+        match prev_fb {
+            Some(v) => std::env::set_var("SHAI_ANONYMOUS_FALLBACK", v),
+            None => std::env::remove_var("SHAI_ANONYMOUS_FALLBACK"),
         }
     }
 }
