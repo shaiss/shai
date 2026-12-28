@@ -62,11 +62,20 @@ pub(crate) fn undo_provider_exports_for_tests() {
 }
 
 /// For every variable a provider export wrote, the value it had before the
-/// first write (`None` if it was unset): the user's own environment.
-pub(crate) fn env_before_provider_exports() -> Vec<(String, Option<OsString>)> {
+/// first write (`None` if it was unset).
+pub(crate) type ProviderExportHistory = Vec<(String, Option<OsString>)>;
+
+/// The process environment together with the provider-export history (for
+/// every variable a provider export wrote, the value it had before the first
+/// write, `None` if it was unset), both
+/// read while the export lock is held, so a provider switch cannot land
+/// between the two reads.
+pub(crate) fn env_snapshot_before_provider_exports(
+) -> (Vec<(OsString, OsString)>, ProviderExportHistory) {
     let applied = APPLIED_ENV_VARS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let mut seen: Vec<(String, Option<OsString>)> = Vec::new();
     for (name, previous) in applied.iter() {
         if !seen
@@ -76,7 +85,7 @@ pub(crate) fn env_before_provider_exports() -> Vec<(String, Option<OsString>)> {
             seen.push((name.clone(), previous.clone()));
         }
     }
-    seen
+    (env, seen)
 }
 
 /// The process environment as [`ShaiConfig::set_env_vars`] last left it.

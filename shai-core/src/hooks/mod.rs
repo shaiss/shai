@@ -22,7 +22,6 @@ use crate::config::config::ShaiConfig;
 use crate::config::hooks::{hooks_from_section, Hook, HookErrorPolicy, HookEvent};
 #[cfg(unix)]
 use crate::tools::bash::bash::ProcessGroupGuard;
-use crate::tools::env_scrub::secret_env_names;
 use crate::tools::prompts::commands::sanitize_text;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -143,7 +142,7 @@ impl HookRunner {
             // there is nothing to enforce and behavior stays as before.
             Err(_) => {
                 let mentions_hooks = std::fs::read(&active)
-                    .map(|bytes| String::from_utf8_lossy(&bytes).contains("hooks"))
+                    .map(|bytes| auth_file_mentions_hooks(&bytes))
                     .unwrap_or(false);
                 if mentions_hooks {
                     Self {
@@ -461,12 +460,34 @@ fn env_key_eq(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether an auth config that was read but could not be loaded has a
+/// `hooks` section.
+///
+/// The file is parsed as JSON (after stripping comments, as the loader
+/// does), so an escaped key such as `"\u0068ooks"` is recognized. A file
+/// that is not valid JSON at all falls back to a raw text search.
+fn auth_file_mentions_hooks(bytes: &[u8]) -> bool {
+    use std::io::Read;
+    let mut stripped = Vec::new();
+    let parsed = json_comments::StripComments::new(bytes)
+        .read_to_end(&mut stripped)
+        .ok()
+        .and_then(|_| serde_json::from_slice::<Value>(&stripped).ok());
+    match parsed {
+        Some(Value::Object(obj)) => obj.contains_key("hooks"),
+        Some(_) => false,
+        None => String::from_utf8_lossy(bytes).contains("hooks"),
+    }
+}
+
 /// The environment a hook child gets: the process environment with every
 /// provider export put back to the value from before that export, then
 /// secret names and secret-bearing values removed from the restored map.
 fn restored_hook_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
-    for (name, previous) in crate::config::config::env_before_provider_exports() {
+    // Both read under one lock, so a provider switch cannot land between them.
+    let (env, exports) = crate::config::config::env_snapshot_before_provider_exports();
+    let mut env = env;
+    for (name, previous) in exports {
         env.retain(|(known, _)| !env_key_eq(&known.to_string_lossy(), &name));
         if let Some(value) = previous {
             env.push((std::ffi::OsString::from(name), value));
@@ -502,10 +523,23 @@ fn resolve_hook_program(
     if !is_bare_program(program) {
         return Ok(std::path::PathBuf::from(program));
     }
-    let Some(path) = child_env_var(env, "PATH") else {
-        return Err(format!(
-            "could not start the hook: {program} was not found in the trusted PATH"
-        ));
+    // With PATH unset, Unix searches its default path, /bin:/usr/bin.
+    let default_path;
+    let path: &std::ffi::OsStr = match child_env_var(env, "PATH") {
+        Some(path) => path,
+        None => {
+            #[cfg(unix)]
+            {
+                default_path = std::ffi::OsString::from("/bin:/usr/bin");
+                default_path.as_os_str()
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(format!(
+                    "could not start the hook: {program} was not found in the trusted PATH"
+                ));
+            }
+        }
     };
     let extensions = hook_path_extensions(program, env);
     for dir in std::env::split_paths(path) {
@@ -516,7 +550,7 @@ fn resolve_hook_program(
         };
         for ext in &extensions {
             let candidate = dir.join(format!("{program}{ext}"));
-            if candidate.is_file() {
+            if is_executable_file(&candidate) {
                 return Ok(candidate);
             }
         }
@@ -524,6 +558,48 @@ fn resolve_hook_program(
     Err(format!(
         "could not start the hook: {program} was not found in the trusted PATH"
     ))
+}
+
+/// A regular file that can be executed. On Unix a file without any
+/// execute bit is skipped, as the system PATH lookup skips it.
+fn is_executable_file(candidate: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(candidate) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a PATHEXT entry names a directly executable Windows program.
+/// `.bat` and `.cmd` files are run through `cmd.exe`, which would break the
+/// direct-argument guarantee, so they are not picked implicitly.
+#[cfg(any(windows, test))]
+fn is_direct_windows_extension(ext: &str) -> bool {
+    ext.eq_ignore_ascii_case(".exe") || ext.eq_ignore_ascii_case(".com")
+}
+
+/// PATHEXT entries used for implicit lookup of a bare hook program.
+#[cfg(any(windows, test))]
+fn direct_windows_extensions(raw: &str) -> Vec<String> {
+    let mut exts: Vec<String> = raw
+        .split(';')
+        .filter(|ext| is_direct_windows_extension(ext))
+        .map(|ext| ext.to_string())
+        .collect();
+    if exts.is_empty() {
+        exts.push(".COM".to_string());
+        exts.push(".EXE".to_string());
+    }
+    exts
 }
 
 fn hook_path_extensions(
@@ -541,13 +617,7 @@ fn hook_path_extensions(
         let raw = child_env_var(env, "PATHEXT")
             .map(|value| value.to_string_lossy().into_owned())
             .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
-        let mut exts = vec![String::new()];
-        for ext in raw.split(';') {
-            if !ext.is_empty() {
-                exts.push(ext.to_string());
-            }
-        }
-        exts
+        direct_windows_extensions(&raw)
     }
     #[cfg(not(windows))]
     {
@@ -1388,5 +1458,104 @@ mod tests {
         )];
         let err = resolve_hook_program(name, &missing).expect_err("not on trusted PATH");
         assert!(err.contains("trusted PATH"), "{err}");
+    }
+
+    #[test]
+    fn non_executable_path_candidate_is_skipped() {
+        use std::os::unix::fs::PermissionsExt;
+        let first = tempfile::TempDir::new().unwrap();
+        let second = tempfile::TempDir::new().unwrap();
+        let name = "shai-hook-exec-test";
+        let plain = first.path().join(name);
+        let executable = second.path().join(name);
+        std::fs::write(&plain, "not executable\n").unwrap();
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([first.path(), second.path()]).unwrap();
+        let env = vec![(std::ffi::OsString::from("PATH"), path)];
+        let resolved = resolve_hook_program(name, &env).expect("later executable is found");
+        assert_eq!(resolved, executable);
+
+        // Only the non-executable file: not found.
+        let only = vec![(
+            std::ffi::OsString::from("PATH"),
+            first.path().as_os_str().to_os_string(),
+        )];
+        assert!(resolve_hook_program(name, &only).is_err());
+    }
+
+    #[test]
+    fn unset_path_falls_back_to_the_unix_default_search_path() {
+        let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+        let resolved = resolve_hook_program("sh", &env).expect("sh is in /bin or /usr/bin");
+        assert!(
+            resolved == Path::new("/bin/sh") || resolved == Path::new("/usr/bin/sh"),
+            "{}",
+            resolved.display()
+        );
+        assert!(resolve_hook_program("shai-hook-definitely-missing", &env).is_err());
+    }
+
+    #[test]
+    fn implicit_windows_lookup_only_uses_direct_executables() {
+        assert_eq!(
+            direct_windows_extensions(".COM;.EXE;.BAT;.CMD"),
+            vec![".COM".to_string(), ".EXE".to_string()]
+        );
+        assert_eq!(
+            direct_windows_extensions(".bat;.exe;.cmd;.COM"),
+            vec![".exe".to_string(), ".COM".to_string()]
+        );
+        assert_eq!(
+            direct_windows_extensions(".BAT;.CMD"),
+            vec![".COM".to_string(), ".EXE".to_string()]
+        );
+        assert!(is_direct_windows_extension(".Exe"));
+        assert!(!is_direct_windows_extension(".cmd"));
+        assert!(!is_direct_windows_extension(".BAT"));
+    }
+
+    #[test]
+    fn escaped_hooks_key_in_unloadable_auth_config_fails_closed() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai_dir = dir.path().join("shai");
+        std::fs::create_dir_all(&shai_dir).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let auth = shai_dir.join("auth.config.json");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pre = |runner: &HookRunner| {
+            rt.block_on(runner.run_pre_tool("bash", &json!({}), &CancellationToken::new()))
+        };
+
+        // Valid JSON, escaped "hooks" key, missing selected_provider.
+        std::fs::write(
+            &auth,
+            r#"{"providers":[],"\u0068ooks":{"pre_tool":[{"command":["/bin/false"]}]}}"#,
+        )
+        .unwrap();
+        assert!(ShaiConfig::load_from_paths(&auth, &shai_dir.join("auth.config")).is_err());
+        let result = pre(&HookRunner::from_user_config());
+        assert!(
+            result.is_err(),
+            "an escaped hooks key in an unloadable auth config disabled hooks: {result:?}"
+        );
+
+        // Valid JSON without a hooks section stays disabled.
+        std::fs::write(&auth, r#"{"providers":[]}"#).unwrap();
+        let result = pre(&HookRunner::from_user_config());
+        assert!(result.is_ok(), "{result:?}");
+
+        // Not JSON at all: the raw text search still applies.
+        std::fs::write(&auth, "hooks = [broken").unwrap();
+        let result = pre(&HookRunner::from_user_config());
+        assert!(result.is_err(), "{result:?}");
+        std::fs::write(&auth, "= [broken").unwrap();
+        let result = pre(&HookRunner::from_user_config());
+        assert!(result.is_ok(), "{result:?}");
     }
 }

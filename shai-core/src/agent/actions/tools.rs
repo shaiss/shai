@@ -288,6 +288,11 @@ impl AgentCore {
                     } else {
                         // execute tool
                         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+                        // Holds the tool's result once the tool itself has
+                        // finished, while the observational post_tool hooks
+                        // are still running.
+                        let completed: Arc<std::sync::Mutex<Option<ToolResult>>> =
+                            Arc::new(std::sync::Mutex::new(None));
                         let tool_handle = Self::spawn_tool_exec(
                             tool,
                             call.clone(),
@@ -301,12 +306,16 @@ impl AgentCore {
                             read_started,
                             skip_pre_hooks,
                             Some(finished_tx),
+                            Some(completed.clone()),
                         );
 
                         // wait for result (or for cancellation)
-                        // Prefer a result the tool already produced. Post-tool
-                        // hooks are observational, so cancelling while they run
-                        // must not rewrite a completed call as cancelled.
+                        // `finished` is published only after the observational
+                        // post_tool hooks ran, so the tool phase does not end
+                        // while they are still running. Post-tool hooks are
+                        // observational, so cancelling while they run must not
+                        // rewrite a completed call as cancelled: the completed
+                        // result is kept in `completed`.
                         let exec_result = tokio::select! {
                             biased;
                             finished = finished_rx => {
@@ -322,8 +331,26 @@ impl AgentCore {
                                 }
                             }
                             _ = cancel_token.cancelled() => {
-                                debug!(target: "agent::tool_completed", "cancelled by user");
-                                ToolResult::error("tool call was cancelled by the user".to_string())
+                                let completed = completed
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                match completed {
+                                    Some(tool_result) => {
+                                        // The tool finished and post_tool hooks
+                                        // are running: they observe the
+                                        // cancellation and stop, and the task is
+                                        // awaited so none is left detached.
+                                        let _ = tool_handle.await;
+                                        tool_result
+                                    }
+                                    None => {
+                                        debug!(target: "agent::tool_completed", "cancelled by user");
+                                        ToolResult::error(
+                                            "tool call was cancelled by the user".to_string(),
+                                        )
+                                    }
+                                }
                             }
                         };
 
@@ -565,6 +592,7 @@ impl AgentCore {
         read_started: u64,
         skip_pre_hooks: bool,
         finished: Option<tokio::sync::oneshot::Sender<ToolResult>>,
+        completed: Option<Arc<std::sync::Mutex<Option<ToolResult>>>>,
     ) -> JoinHandle<ToolResult> {
         tokio::spawn(async move {
             let mut finished = finished;
@@ -652,8 +680,14 @@ impl AgentCore {
             )
             .await;
 
-            // Publish the finished result before observational post_tool hooks.
-            deliver(result.clone());
+            // Keep the finished result where the caller can find it if the
+            // call is cancelled while the observational post_tool hooks run.
+            // It is published to the caller only after those hooks finish.
+            if let Some(completed) = &completed {
+                *completed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
+            }
 
             // post_tool hooks only observe the finished call.
             let result_text = result.to_string();
@@ -668,7 +702,7 @@ impl AgentCore {
                     &cancel_token,
                 ) => {}
             }
-            result
+            deliver(result)
         })
     }
 
@@ -890,6 +924,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         );
         handle.await.expect("tool execution task panicked")
     }
@@ -951,6 +986,7 @@ mod tests {
             crate::config::agent::CompactionConfig::default(),
             0,
             false,
+            None,
             None,
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1061,6 +1097,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         );
 
         respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Deny).await;
@@ -1088,6 +1125,7 @@ mod tests {
             crate::config::agent::CompactionConfig::default(),
             0,
             false,
+            None,
             None,
         );
 
@@ -1161,6 +1199,7 @@ mod tests {
             crate::config::agent::CompactionConfig::default(),
             0,
             false,
+            None,
             None,
         );
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
@@ -1760,6 +1799,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         )
         .await
         .expect("tool execution task panicked")
@@ -1866,6 +1906,7 @@ mod tests {
             0,
             false,
             None,
+            None,
         );
         respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Deny).await;
         let result = handle.await.expect("tool execution task panicked");
@@ -1956,6 +1997,7 @@ mod tests {
             crate::config::agent::CompactionConfig::default(),
             0,
             false,
+            None,
             None,
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2075,5 +2117,144 @@ mod tests {
             "{}",
             result.to_string()
         );
+    }
+
+    /// Build an agent whose bash tool runs under the given hooks.
+    #[cfg(unix)]
+    fn agent_with_hooks(hooks: crate::hooks::HookRunner) -> crate::agent::AgentCore {
+        crate::agent::AgentBuilder::with_brain(Box::new(IdleBrain))
+            .tools(vec![create_tool(
+                "bash",
+                Arc::new(FsOperationLog::new()),
+                Arc::new(TodoStorage::new()),
+                &[],
+                &crate::tools::BashToolConfig::default(),
+            )
+            .expect("bash tool")])
+            .headless_permissions(true)
+            .hooks(hooks)
+            .build()
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid(pidfile: &std::path::Path) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(pidfile) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "hook never started");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_phase_waits_for_slow_post_tool_hooks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let started = dir.path().join("post-started");
+        let done = dir.path().join("post-done");
+        let hook = hook_script(
+            dir.path(),
+            "slow-post.sh",
+            &format!(
+                "cat > /dev/null; touch '{}'; sleep 1; touch '{}'",
+                started.display(),
+                done.display()
+            ),
+        );
+        let mut agent = agent_with_hooks(hooks_from(serde_json::json!({
+            "post_tool": [{"command": [hook], "timeout_ms": 30000}]
+        })));
+        let mut events = agent.watch();
+        let handle = AgentCore::spawn_tool_static(
+            llm_call(
+                "bash",
+                serde_json::json!({"command": format!("touch '{}'", marker.display())}),
+            ),
+            CancellationToken::new(),
+            agent.tool_ctx.clone(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(20), handle)
+            .await
+            .expect("tool phase did not finish")
+            .expect("tool phase panicked");
+        assert!(marker.exists(), "tool did not run");
+        assert!(started.exists(), "post_tool hook did not start");
+        assert!(
+            done.exists(),
+            "tool phase returned before the slow post_tool hook finished"
+        );
+        let result = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await {
+                Ok(Ok(AgentEvent::ToolCallCompleted { result, .. })) => break result,
+                Ok(Ok(_)) => continue,
+                other => panic!("no completion event: {other:?}"),
+            }
+        };
+        assert!(result.is_success(), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_during_post_tool_hooks_keeps_the_completed_result() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let pidfile = dir.path().join("post.pid");
+        let hook = hook_script(
+            dir.path(),
+            "slow-post.sh",
+            &format!(
+                "cat > /dev/null; echo $$ > '{}'; sleep 60",
+                pidfile.display()
+            ),
+        );
+        let mut agent = agent_with_hooks(hooks_from(serde_json::json!({
+            "post_tool": [{"command": [hook], "timeout_ms": 60000}]
+        })));
+        let mut events = agent.watch();
+        let cancel = CancellationToken::new();
+        let handle = AgentCore::spawn_tool_static(
+            llm_call(
+                "bash",
+                serde_json::json!({"command": format!("touch '{}'; echo tool-output-ok", marker.display())}),
+            ),
+            cancel.clone(),
+            agent.tool_ctx.clone(),
+        );
+        let pid = wait_for_pid(&pidfile).await;
+        let _cleanup = crate::tools::test_proc::KillRecorded(vec![pid]);
+        assert!(
+            marker.exists(),
+            "tool did not run before its post_tool hook"
+        );
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("tool phase did not finish after cancellation")
+            .expect("tool phase panicked");
+        let result = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await {
+                Ok(Ok(AgentEvent::ToolCallCompleted { result, .. })) => break result,
+                Ok(Ok(_)) => continue,
+                other => panic!("no completion event: {other:?}"),
+            }
+        };
+        assert!(
+            result.is_success(),
+            "cancelling during post_tool hooks rewrote the completed result: {result:?}"
+        );
+        assert!(result.to_string().contains("tool-output-ok"), "{result:?}");
+        let gone_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::tools::test_proc::process_is_alive(pid) {
+            assert!(
+                std::time::Instant::now() < gone_by,
+                "post_tool hook process {pid} survived cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 }

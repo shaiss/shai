@@ -723,13 +723,14 @@ pub fn deny_situation_for_agent(
 impl AgentConfig {
     /// The agents directory, without creating it.
     fn agents_dir_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
+        // An empty XDG_CONFIG_HOME counts as unset, as in the XDG Base
+        // Directory Specification and in `ShaiConfig::config_path`.
         let config_dir = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
-            .or_else(|_| {
-                dirs::home_dir()
-                    .map(|home| home.join(".config"))
-                    .ok_or("Could not find home directory")
-            })?;
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+            .ok_or("Could not find home directory")?;
         Ok(config_dir.join("shai").join("agents"))
     }
 
