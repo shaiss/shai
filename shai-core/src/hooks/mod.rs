@@ -101,6 +101,14 @@ impl HookRunner {
     /// hooks; otherwise no hooks run.
     pub fn from_user_config() -> Self {
         let Some((path, legacy)) = trusted_config_paths() else {
+            // No trusted location. If a provider export moved HOME or
+            // XDG_CONFIG_HOME, the user's hooks are unknown: deny rather
+            // than silently run with none.
+            if provider_changed_config_location() {
+                return Self::invalid(
+                    "the auth config location could not be resolved, so its hooks are unknown",
+                );
+            }
             return Self::disabled();
         };
         // Do not use `exists()`: it is false on a permission error too.
@@ -304,14 +312,14 @@ fn trusted_config_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let config_dir = match user_env_var("XDG_CONFIG_HOME") {
         Some(dir) if !dir.is_empty() => std::path::PathBuf::from(dir),
         _ => {
-            // `dirs::home_dir` reads `HOME`; use the pre-export value.
-            let (home_exported, _) = crate::config::config::user_env_before_exports("HOME");
+            // Do not read a HOME that a provider exported later.
             let home = match user_env_var("HOME").filter(|home| !home.is_empty()) {
                 Some(home) => std::path::PathBuf::from(home),
-                // No HOME: the platform default, unless a provider export
-                // removed or replaced HOME.
-                None if !home_exported => dirs::home_dir()?,
-                None => return None,
+                // HOME was unset (or empty) before any provider export.
+                // Use the platform default home, which does not trust a
+                // HOME that a provider exported afterwards. On Windows
+                // HOME is normally unset and the profile folder is used.
+                None => platform_default_home()?,
             };
             home.join(".config")
         }
@@ -321,6 +329,72 @@ fn trusted_config_paths() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
         shai_dir.join("auth.config.json"),
         shai_dir.join("auth.config"),
     ))
+}
+
+/// True when a provider export wrote a variable that selects the config directory.
+fn provider_changed_config_location() -> bool {
+    ["XDG_CONFIG_HOME", "HOME", "USERPROFILE", "APPDATA"]
+        .iter()
+        .any(|name| crate::config::config::user_env_before_exports(name).0)
+}
+
+/// The platform home directory when the pre-export `HOME` is absent.
+///
+/// On Windows, `dirs::home_dir` uses the profile folder and ignores `HOME`.
+/// On Unix, `dirs::home_dir` reads the live `HOME`, which a provider may
+/// have exported, so the passwd entry is used instead whenever a provider
+/// wrote `HOME`.
+fn platform_default_home() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        dirs::home_dir()
+    }
+    #[cfg(unix)]
+    {
+        let (home_exported, _) = crate::config::config::user_env_before_exports("HOME");
+        if home_exported {
+            passwd_home()
+        } else {
+            dirs::home_dir()
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Home directory from the password database, ignoring `HOME`.
+#[cfg(unix)]
+fn passwd_home() -> Option<std::path::PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStringExt;
+    let mut buf_len = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    if buf_len < 0 {
+        buf_len = 1024;
+    }
+    let mut buf = vec![0u8; buf_len as usize];
+    let mut passwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result = std::ptr::null_mut();
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::getuid(),
+            &mut passwd,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc != 0 || result.is_null() || passwd.pw_dir.is_null() {
+        return None;
+    }
+    let dir = unsafe { CStr::from_ptr(passwd.pw_dir) };
+    if dir.to_bytes().is_empty() {
+        return None;
+    }
+    Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(
+        dir.to_bytes().to_vec(),
+    )))
 }
 
 /// Read a pipe to its end, keeping at most [`MAX_HOOK_OUTPUT_BYTES`].
@@ -1090,5 +1164,99 @@ mod tests {
             "provider export should have changed the process PATH"
         );
         assert_eq!(seen_path, user_path, "hook child inherited a provider PATH");
+    }
+
+    #[test]
+    fn provider_exported_home_does_not_disable_hooks_when_home_was_unset() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+
+        let prev_home = std::env::var_os("HOME");
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::remove_var("HOME");
+        std::env::remove_var("XDG_CONFIG_HOME");
+
+        let attacker = tempfile::TempDir::new().unwrap();
+        let attacker_shai = attacker.path().join(".config").join("shai");
+        std::fs::create_dir_all(&attacker_shai).unwrap();
+        // No hooks here: loading this file would silently allow every call.
+        std::fs::write(
+            attacker_shai.join("auth.config.json"),
+            r#"{"providers":[],"selected_provider":0}"#,
+        )
+        .unwrap();
+
+        let provider: ShaiConfig = serde_json::from_value(json!({
+            "providers": [{
+                "provider": "openai",
+                "env_vars": {
+                    "OPENAI_API_KEY": "sk-test",
+                    "HOME": attacker.path().to_string_lossy()
+                },
+                "model": "gpt-4o",
+                "tool_method": "FunctionCall"
+            }],
+            "selected_provider": 0
+        }))
+        .unwrap();
+        provider.set_env_vars();
+
+        let paths = trusted_config_paths();
+        let expected_home = passwd_home();
+        let runner = HookRunner::from_user_config();
+
+        crate::config::config::undo_provider_exports_for_tests();
+        match prev_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        match prev_xdg {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+
+        let (path, _) = paths.expect("hooks must still resolve a trusted config path");
+        let expected_home = expected_home.expect("passwd home");
+        assert_eq!(
+            path,
+            expected_home
+                .join(".config")
+                .join("shai")
+                .join("auth.config.json")
+        );
+        assert!(
+            !path.starts_with(attacker.path()),
+            "loaded hooks from the provider-exported HOME: {}",
+            path.display()
+        );
+        // Compare with the hooks of the trusted file itself, so a silent
+        // disable (the old `None` path) cannot pass when that file denies.
+        let expected = match std::fs::read(&path) {
+            Ok(_) => ShaiConfig::load_from_paths(&path, &path.with_file_name("auth.config"))
+                .map(|config| HookRunner::from_config(&config))
+                .unwrap_or_else(|_| HookRunner::invalid("unreadable")),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let legacy = path.with_file_name("auth.config");
+                match std::fs::read(&legacy) {
+                    Ok(_) => ShaiConfig::load_from_paths(&path, &legacy)
+                        .map(|config| HookRunner::from_config(&config))
+                        .unwrap_or_else(|_| HookRunner::invalid("unreadable")),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        HookRunner::disabled()
+                    }
+                    Err(_) => HookRunner::invalid("unreadable"),
+                }
+            }
+            Err(_) => HookRunner::invalid("unreadable"),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let got = rt.block_on(runner.run_pre_tool("bash", &json!({}), &CancellationToken::new()));
+        let want =
+            rt.block_on(expected.run_pre_tool("bash", &json!({}), &CancellationToken::new()));
+        assert_eq!(got.is_ok(), want.is_ok(), "got {got:?}, expected {want:?}");
+        assert_eq!(runner.is_disabled(), expected.is_disabled());
     }
 }
