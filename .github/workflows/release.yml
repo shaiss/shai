@@ -197,8 +197,13 @@ jobs:
           sha256sum shai-linux-x86_64 shai-linux-aarch64 shai-macos-x86_64 shai-macos-aarch64 shai-windows-x86_64.exe | tee SHA256SUMS
           NOTES="shaiss/shai ${TAG} at ${SHA}"
           if gh release view -R "$GITHUB_REPOSITORY" "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists; refusing to overwrite" >&2
-            exit 1
+            is_draft=$(gh release view -R "$GITHUB_REPOSITORY" "$TAG" --json isDraft --jq .isDraft)
+            if [ "$is_draft" != "true" ]; then
+              echo "release $TAG already exists; refusing to overwrite" >&2
+              exit 1
+            fi
+            # Recreate an unpublished draft left by an interrupted run; keep the tag.
+            gh release delete -R "$GITHUB_REPOSITORY" "$TAG" --yes
           fi
           gh release create -R "$GITHUB_REPOSITORY" "$TAG" \
             --title "$TAG" \
