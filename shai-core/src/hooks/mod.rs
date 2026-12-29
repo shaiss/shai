@@ -100,9 +100,10 @@ impl HookRunner {
     /// used, so a provider cannot point hook loading at another file.
     ///
     /// A missing file means no hooks. A file that is there but cannot be
-    /// read (any error other than not found) denies tool calls. A file that
-    /// is read but cannot be loaded denies tool calls only when it mentions
-    /// hooks; otherwise no hooks run.
+    /// read (any error other than not found, or a dangling symlink) denies
+    /// tool calls. A file that is read but cannot be loaded denies tool
+    /// calls when it mentions hooks or cannot be read again; only a
+    /// successful read showing that it does not mention hooks runs no hooks.
     pub fn from_user_config() -> Self {
         let (paths, provider_changed) = trusted_config_paths();
         let Some((path, legacy)) = paths else {
@@ -119,10 +120,10 @@ impl HookRunner {
         // Only the active file counts, matching `load_from_paths`: a modern
         // `auth.config.json` shadows the legacy `auth.config`.
         // Do not use `exists()`: it is false on a permission error too.
-        let active = match std::fs::read(&path) {
+        let active = match read_auth_entry(&path) {
             Ok(_) => Some(path.clone()),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::read(&legacy) {
+                match read_auth_entry(&legacy) {
                     Ok(_) => Some(legacy.clone()),
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
                     Err(_) => {
@@ -143,27 +144,23 @@ impl HookRunner {
         };
         match ShaiConfig::load_from_paths(&path, &legacy) {
             Ok(config) => Self::from_config(&config),
-            // The file was read but cannot be loaded, so no session runs on
-            // it as it is. Deny only if it mentions hooks at all; otherwise
-            // there is nothing to enforce and behavior stays as before.
-            Err(_) => {
-                let mentions_hooks = std::fs::read(&active)
-                    .map(|bytes| auth_file_mentions_hooks(&bytes))
-                    .unwrap_or(false);
-                if mentions_hooks {
-                    Self {
-                        inner: Arc::new(RunnerState::Invalid(
-                            "the auth config could not be loaded, so its hooks are unknown"
-                                .to_string(),
-                        )),
-                    }
-                } else {
-                    tracing::warn!(
-                        "the auth config could not be loaded and does not mention hooks; no hooks run"
-                    );
-                    Self::disabled()
-                }
+            Err(_) => Self::from_unloadable_auth(read_auth_entry(&active)),
+        }
+    }
+
+    /// The runner for an auth config that was found but could not be
+    /// loaded, given the result of reading it again. Runs no hooks only
+    /// when that read succeeds and shows the file does not mention hooks.
+    fn from_unloadable_auth(final_read: std::io::Result<Vec<u8>>) -> Self {
+        match final_read {
+            Ok(bytes) if !auth_file_mentions_hooks(&bytes) => {
+                tracing::warn!(
+                    "the auth config could not be loaded and does not mention hooks; no hooks run"
+                );
+                Self::disabled()
             }
+            Ok(_) => Self::invalid("the auth config could not be loaded, so its hooks are unknown"),
+            Err(_) => Self::invalid("the auth config could not be read, so its hooks are unknown"),
         }
     }
 
@@ -282,6 +279,33 @@ impl HookRunner {
     }
 }
 
+/// Reads an auth config entry. A dangling symlink makes `std::fs::read`
+/// return `NotFound`, but the entry is there and cannot be read, so it is
+/// reported as another kind of error.
+fn read_auth_entry(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    std::fs::read(path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound && std::fs::symlink_metadata(path).is_ok() {
+            std::io::Error::other("dangling symlink")
+        } else {
+            err
+        }
+    })
+}
+
+/// The trusted `hooks` section when the auth config was found but could
+/// not be loaded, given the result of reading it again. An absent section
+/// only when that read succeeds and shows the file does not mention hooks.
+fn trusted_section_from_unloadable_auth(
+    final_read: std::io::Result<Vec<u8>>,
+) -> Option<crate::config::hooks::LenientHooks> {
+    match final_read {
+        Ok(bytes) if !auth_file_mentions_hooks(&bytes) => {
+            Some(crate::config::hooks::LenientHooks::unset())
+        }
+        _ => None,
+    }
+}
+
 /// The `hooks` section of the user's own auth config, read from the
 /// trusted pre-provider-export location, to keep with a recorded startup
 /// result.
@@ -296,9 +320,9 @@ pub(crate) fn trusted_user_hooks_section() -> Option<crate::config::hooks::Lenie
     let Some((path, legacy)) = paths else {
         return if provider_changed { None } else { absent() };
     };
-    let active = match std::fs::read(&path) {
+    let active = match read_auth_entry(&path) {
         Ok(_) => path.clone(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match std::fs::read(&legacy) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match read_auth_entry(&legacy) {
             Ok(_) => legacy.clone(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return absent(),
             Err(_) => return None,
@@ -307,16 +331,7 @@ pub(crate) fn trusted_user_hooks_section() -> Option<crate::config::hooks::Lenie
     };
     match ShaiConfig::load_from_paths(&path, &legacy) {
         Ok(config) => Some(config.hooks.clone()),
-        Err(_) => {
-            let mentions_hooks = std::fs::read(&active)
-                .map(|bytes| auth_file_mentions_hooks(&bytes))
-                .unwrap_or(false);
-            if mentions_hooks {
-                None
-            } else {
-                absent()
-            }
-        }
+        Err(_) => trusted_section_from_unloadable_auth(read_auth_entry(&active)),
     }
 }
 
@@ -1806,5 +1821,99 @@ mod tests {
                 .join("shai")
                 .join("auth.config.json")
         );
+    }
+
+    /// A dangling symlink is an unreadable entry, not a missing one: both
+    /// loaders deny, for the modern file and for the legacy file.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_auth_config_symlink_denies_in_both_loaders() {
+        let _xdg = crate::config::test_env::XDG_CONFIG_HOME_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _env = crate::config::test_env::ENV_TEST_LOCK.blocking_lock();
+        crate::config::config::undo_provider_exports_for_tests();
+        let dir = tempfile::TempDir::new().unwrap();
+        let shai = dir.path().join("shai");
+        std::fs::create_dir_all(&shai).unwrap();
+        let _home = crate::config::test_env::XdgConfigHomeGuard::set(dir.path());
+        let modern = shai.join("auth.config.json");
+        let legacy = shai.join("auth.config");
+        let missing = dir.path().join("does-not-exist");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let pre = |runner: &HookRunner| {
+            rt.block_on(runner.run_pre_tool("bash", &json!({}), &CancellationToken::new()))
+        };
+
+        // Neither file exists: no hooks.
+        assert!(HookRunner::from_user_config().is_disabled());
+        let absent = trusted_user_hooks_section().expect("absent config means no hooks");
+        assert!(HookRunner::from_hooks_section(&absent).is_disabled());
+        assert_eq!(
+            read_auth_entry(&modern).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        // A dangling modern file, with no legacy file.
+        std::os::unix::fs::symlink(&missing, &modern).unwrap();
+        let runner = HookRunner::from_user_config();
+        assert!(!runner.is_disabled());
+        assert!(pre(&runner).is_err());
+        assert!(trusted_user_hooks_section().is_none());
+
+        // A dangling modern file shadows the legacy file.
+        let legacy_config = r#"{"providers":[{"provider":"openai","env_vars":{"OPENAI_API_KEY":"sk-test-FAKE-0000"},"model":"gpt-4o","tool_method":"FunctionCall"}],"selected_provider":0,"hooks":{"pre_tool":[{"command":["/bin/false"]}]}}"#;
+        std::fs::write(&legacy, legacy_config).unwrap();
+        assert!(pre(&HookRunner::from_user_config()).is_err());
+        assert!(trusted_user_hooks_section().is_none());
+
+        // A truly absent modern file still falls back to the legacy file.
+        std::fs::remove_file(&modern).unwrap();
+        let runner = HookRunner::from_user_config();
+        assert!(!runner.is_disabled());
+        let section = trusted_user_hooks_section().expect("legacy config is loaded");
+        assert!(!HookRunner::from_hooks_section(&section).is_disabled());
+        assert!(!matches!(*runner.inner, RunnerState::Invalid(_)));
+
+        // A dangling legacy file, with no modern file.
+        std::fs::remove_file(&legacy).unwrap();
+        std::os::unix::fs::symlink(&missing, &legacy).unwrap();
+        let runner = HookRunner::from_user_config();
+        assert!(!runner.is_disabled());
+        assert!(pre(&runner).is_err());
+        assert!(trusted_user_hooks_section().is_none());
+    }
+
+    #[test]
+    fn final_read_error_of_an_unloadable_auth_config_fails_closed() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+            std::io::ErrorKind::NotFound,
+        ] {
+            let runner = HookRunner::from_unloadable_auth(Err(std::io::Error::from(kind)));
+            assert!(!runner.is_disabled(), "{kind:?}");
+            assert!(
+                rt.block_on(runner.run_pre_tool("bash", &json!({}), &CancellationToken::new()))
+                    .is_err(),
+                "{kind:?}"
+            );
+            assert!(
+                trusted_section_from_unloadable_auth(Err(std::io::Error::from(kind))).is_none(),
+                "{kind:?}"
+            );
+        }
+
+        let with_hooks = br#"{"hooks": "#;
+        let runner = HookRunner::from_unloadable_auth(Ok(with_hooks.to_vec()));
+        assert!(matches!(*runner.inner, RunnerState::Invalid(_)));
+        assert!(trusted_section_from_unloadable_auth(Ok(with_hooks.to_vec())).is_none());
+
+        let without_hooks = b"{ not valid json";
+        assert!(HookRunner::from_unloadable_auth(Ok(without_hooks.to_vec())).is_disabled());
+        let section = trusted_section_from_unloadable_auth(Ok(without_hooks.to_vec()))
+            .expect("an unloadable file without hooks means no hooks");
+        assert!(HookRunner::from_hooks_section(&section).is_disabled());
     }
 }
