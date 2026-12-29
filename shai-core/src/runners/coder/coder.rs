@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use openai_dive::v1::resources::chat::{
     ChatCompletionParametersBuilder, ChatMessage, ChatMessageContent,
 };
+use openai_dive::v1::resources::shared::ReasoningEffort;
 use shai_llm::client::LlmClient;
 use shai_llm::tool::LlmToolCall;
 use tracing::debug;
@@ -11,6 +12,7 @@ use tracing::debug;
 use crate::agent::brain::ThinkerDecision;
 use crate::agent::brain::ToolBudgetRef;
 use crate::agent::{AgentBuilder, AgentCore, AgentError, Brain, ThinkerContext};
+use crate::tools::task::ThinkingLevel;
 use crate::tools::types::{ContainsAnyTool, IntoToolBox};
 
 use super::prompt::{get_todo_read, render_system_prompt_template, PLAN_MODE_PROMPT};
@@ -23,6 +25,9 @@ pub struct CoderBrain {
     pub system_prompt_template: String,
     pub temperature: f32,
     pub cached_prompt: Option<String>,
+    /// Sent as `reasoning_effort` on every request when set. When `None`,
+    /// the session level from `--effort` or `/effort` is sent instead.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl CoderBrain {
@@ -34,6 +39,7 @@ impl CoderBrain {
             system_prompt_template: "{{CODER_BASE_PROMPT}}".to_string(),
             temperature: 0.0,
             cached_prompt: None,
+            reasoning_effort: None,
         }
     }
 
@@ -50,7 +56,30 @@ impl CoderBrain {
             system_prompt_template,
             temperature,
             cached_prompt: None,
+            reasoning_effort: None,
         }
+    }
+
+    /// Ask the model for this reasoning effort (`None`: do not ask).
+    ///
+    /// Sets [`Self::reasoning_effort`]. A `Some` value is sent as-is and is
+    /// not overridden by the session `/effort`; `None` lets the session
+    /// level apply.
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.reasoning_effort = effort;
+        self
+    }
+
+    /// Effort sent on the next request: the brain's own
+    /// [`Self::reasoning_effort`] wins when set, otherwise the session level
+    /// from the thinker context.
+    pub(crate) fn effective_reasoning_effort(
+        &self,
+        session: Option<ThinkingLevel>,
+    ) -> Option<ReasoningEffort> {
+        self.reasoning_effort
+            .clone()
+            .or_else(|| session.map(ThinkingLevel::reasoning_effort))
     }
 }
 
@@ -163,12 +192,13 @@ impl Brain for CoderBrain {
 
         // get next step with custom temperature
         debug!(target: "brain::coder", temperature = context.temperature, "temperature");
-        let request = ChatCompletionParametersBuilder::default()
+        let mut request = ChatCompletionParametersBuilder::default()
             .model(&self.model)
             .messages(trace)
             .temperature(context.temperature)
             .build()
             .map_err(|e| AgentError::LlmError(e.to_string()))?;
+        request.reasoning_effort = self.effective_reasoning_effort(context.reasoning_effort);
 
         let brain_decision = self
             .llm
@@ -239,6 +269,10 @@ impl Brain for CoderBrain {
 
     fn takes_advisor_notes(&self) -> bool {
         true
+    }
+
+    fn current_model(&self) -> Option<(Arc<LlmClient>, String)> {
+        Some((self.llm.clone(), self.model.clone()))
     }
 }
 

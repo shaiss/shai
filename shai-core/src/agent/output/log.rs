@@ -89,11 +89,51 @@ impl FileEventLogger {
             AgentEvent::ModelSwitched { provider, model } => {
                 format!("ModelSwitched: {}/{}", provider, model)
             }
+            AgentEvent::SessionModelChanged {
+                provider, model, ..
+            } => {
+                use crate::config::model_switch::redact;
+                format!(
+                    "SessionModelChanged: {}/{}",
+                    redact(provider),
+                    redact(model)
+                )
+            }
             AgentEvent::AdvisorNote { severity, note } => {
                 format!("AdvisorNote: {} - {}", severity, note)
             }
             AgentEvent::AdvisorFailed { error, disabled } => {
                 format!("AdvisorFailed: {} (disabled={})", error, disabled)
+            }
+            AgentEvent::SubagentsNotice { notice } => {
+                format!("SubagentsNotice: {}", notice)
+            }
+            AgentEvent::ContextSummarized {
+                trigger,
+                messages_before,
+                messages_after,
+                tokens_before,
+                tokens_after_estimate,
+                summarizer,
+            } => {
+                use crate::config::model_switch::redact;
+                format!(
+                    "ContextSummarized ({}): {} -> {} messages (~{} -> ~{} tokens, via {})",
+                    trigger,
+                    messages_before,
+                    messages_after,
+                    tokens_before,
+                    tokens_after_estimate,
+                    redact(summarizer)
+                )
+            }
+            AgentEvent::ContextSummarizeFailed { trigger, reason } => {
+                use crate::runners::compacter::summarize::bound_reason;
+                format!(
+                    "ContextSummarizeFailed ({}): {}",
+                    trigger,
+                    bound_reason(reason, &[])
+                )
             }
         };
 

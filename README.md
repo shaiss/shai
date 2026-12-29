@@ -160,6 +160,8 @@ shai list agent      # List available agents
 
 Agent configs live in `~/.config/shai/agents/`. See [Agent Configuration](./docs/configurations/agents.md) for the full schema.
 
+The main agent can also hand a self-contained task to a subagent, a persona defined in a Markdown file. See [Subagents](./docs/configurations/subagents.md).
+
 ### Skills
 
 Skills are composable, on-demand procedural instructions that extend shai's capabilities:
@@ -178,9 +180,12 @@ They are discovered from `.shai/skills/` (project), `~/.config/shai/skills/` (gl
 |---------|-------------|
 | `/auth` | Configure AI provider |
 | `/agent` | Switch agent (keeps conversation context) |
+| `/model [role\|provider/model\|model]` | Show the current model and configured roles and provider models in a picker, or switch the session model (keeps conversation context; only between turns) |
+| `/compact [focus]` | Summarize older conversation history with an LLM while keeping recent turns (only between turns; optional `focus` steers the summary) |
 | `/restore [index\|id]` | Restore a previous session |
 | `/latest` | Restore the most recent session |
 | `/temp <float>` | Set sampling temperature |
+| `/effort [level]` | Show or set reasoning effort. Sends `reasoning_effort` on OpenAI-compatible providers; models that do not support it may reject non-`auto` values. Anthropic extended thinking is not yet supported. |
 | `/tc <method>` | Set tool call method (`auto`, `fc`, `fc2`, `so`) |
 | `/theme [dark\|light\|toggle]` | Set or toggle theme |
 | `/tokens` | Display token usage |

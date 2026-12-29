@@ -21,7 +21,7 @@
 //! Each value is a `<provider>/<model>` reference. The provider part must name
 //! an entry of `providers`; the role inherits that entry's credentials and
 //! base URL, and only swaps the model. A role never carries credentials of its
-//! own. For `openai`, `anthropic`, `mistral` and `openrouter`, a missing API
+//! own. For `openai`, `anthropic`, `mistral`, `openrouter` and `orcarouter`, a missing API
 //! key may be taken from the user's environment as it was before
 //! [`super::config::ShaiConfig::set_env_vars`] exported a provider's values,
 //! and only that provider's own standard variable is used. An entry that
@@ -56,7 +56,7 @@ use shai_llm::client::IsolatedSettings;
 use shai_llm::LlmClient;
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -81,6 +81,7 @@ const FIXED_OFFICIAL_ENDPOINTS: &[(&str, &str)] = &[
     ("anthropic", "ANTHROPIC_API_KEY"),
     ("mistral", "MISTRAL_API_KEY"),
     ("openrouter", "OPENROUTER_API_KEY"),
+    ("orcarouter", "ORCAROUTER_API_KEY"),
 ];
 
 fn standard_api_key_var(provider: &str) -> Option<&'static str> {
@@ -218,6 +219,25 @@ fn role_isolated_settings(
     let (completed, _) = complete_role_env(provider, env_vars);
     LlmClient::isolated_settings(provider, &completed)
         .map_err(|error| describe_unusable_provider(provider, env_vars, error))
+}
+
+/// The provider's standard API key and its value, when the entry leaves it
+/// out and the client built for this entry takes it from the user's
+/// environment snapshot. `None` otherwise.
+pub(crate) fn env_fallback_key(
+    provider: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> Option<(String, String)> {
+    let (_, source) = complete_role_env(provider, env_vars);
+    if source != Some("env") {
+        return None;
+    }
+    let key = standard_api_key_var(provider)?;
+    let value = super::user_env::user_env_var(key)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some((key.to_string(), value))
 }
 
 fn bind_role_client(
@@ -450,7 +470,7 @@ impl RolesConfig {
     /// string value. Empty when the section is missing or cannot be used.
     pub fn names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
-            .checked_entries()
+            .checked_entries(&[])
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, value)| value.is_string())
@@ -466,7 +486,10 @@ impl RolesConfig {
     /// One bad key condemns the whole section. A key that differs from a valid
     /// name by case or a stray space would otherwise never match, and the
     /// feature behind it would be off while its owner believes it is on.
-    fn checked_entries(&self) -> Result<Vec<(String, serde_json::Value)>, RoleError> {
+    fn checked_entries(
+        &self,
+        known: &[String],
+    ) -> Result<Vec<(String, serde_json::Value)>, RoleError> {
         let text = match self.0.text() {
             Ok(None) => return Ok(Vec::new()),
             Ok(Some(text)) => text,
@@ -475,7 +498,11 @@ impl RolesConfig {
         let entries = parse_entries(text)?;
         for (index, (name, _)) in entries.iter().enumerate() {
             if !is_role_name(name) {
-                return Err(RoleError::InvalidRoleKey { key: echo(name) });
+                // Redact the whole key before cutting it, so a cut never
+                // leaves the start of a configured value.
+                return Err(RoleError::InvalidRoleKey {
+                    key: echo(&crate::config::model_switch::redact_with(name, known)),
+                });
             }
             if entries[..index].iter().any(|(earlier, _)| earlier == name) {
                 return Err(RoleError::DuplicateRole { role: name.clone() });
@@ -485,9 +512,9 @@ impl RolesConfig {
     }
 
     /// The reference configured for `role`, if any.
-    fn reference(&self, role: &str) -> Result<Option<String>, RoleError> {
-        validate_role_name(role)?;
-        let entries = self.checked_entries()?;
+    fn reference(&self, role: &str, known: &[String]) -> Result<Option<String>, RoleError> {
+        validate_role_name(role, known)?;
+        let entries = self.checked_entries(known)?;
         match entries.into_iter().find(|(name, _)| name == role) {
             None => Ok(None),
             Some((_, serde_json::Value::String(reference))) => Ok(Some(reference)),
@@ -548,11 +575,20 @@ fn is_role_name(role: &str) -> bool {
     !role.is_empty() && role.len() <= MAX_ROLE_NAME_LEN && role.chars().all(is_name_char)
 }
 
-fn validate_role_name(role: &str) -> Result<(), RoleError> {
+/// Checks that the role is a usable role name.
+///
+/// An invalid name is quoted in the error only after it is redacted with
+/// the known values (configured provider values and credential patterns), so
+/// that a secret placed where a role name belongs is removed whole, before
+/// the quoted text is cut to its maximum length.
+fn validate_role_name(role: &str, known: &[String]) -> Result<(), RoleError> {
     if is_role_name(role) {
         Ok(())
     } else {
-        Err(RoleError::InvalidRoleName { role: echo(role) })
+        let redacted = crate::config::model_switch::redact_with(role, known);
+        Err(RoleError::InvalidRoleName {
+            role: echo(&redacted),
+        })
     }
 }
 
@@ -628,7 +664,7 @@ impl ResolvedModel {
     ///
     /// The resolved provider entry is read first. For a provider with a
     /// fixed official endpoint (`openai`, `anthropic`, `mistral`,
-    /// `openrouter`) and no base-URL override on the entry, a missing API
+    /// `openrouter`, `orcarouter`) and no base-URL override on the entry, a missing API
     /// key may be taken from the pre-export user-env snapshot, using only
     /// that provider's standard variable. The live process environment is
     /// never read: the primary provider exports its own key and base URL
@@ -705,6 +741,14 @@ impl fmt::Debug for BoundModel {
     }
 }
 
+impl ResolvedModel {
+    /// Credential-like values of the provider entry this model resolved to.
+    /// Never shown; used so an advisor keeps them out of what it is sent.
+    pub(crate) fn credential_values(&self) -> Vec<(String, String)> {
+        crate::config::model_switch::credential_values(&self.provider)
+    }
+}
+
 /// Where a reference came from, which decides how errors describe it.
 enum Origin<'a> {
     /// The value of a role in the config file: named, never quoted.
@@ -760,7 +804,7 @@ pub enum PrimaryConfigError {
     /// Kept apart from [`Self::Other`] so a recorded result still carries the
     /// `deny` decision for a keyless agent, as [`Self::Missing`] does.
     #[error("{0}")]
-    AnonymousDenied(String),
+    AnonymousDenied(String, Option<Box<crate::config::hooks::LenientHooks>>),
 
     /// The file or setting refused startup (for example a broken `roles`
     /// section).
@@ -804,6 +848,17 @@ impl PrimaryConfigError {
     }
 }
 
+/// Where a fresh config load read its config from.
+///
+/// `read_ok` is true only when a file was actually read and loaded.
+/// `path_read` is that file. A synthesized default, a missing file, or a
+/// failed read has `read_ok == false`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LoadProvenance {
+    pub(crate) path_read: Option<PathBuf>,
+    pub(crate) read_ok: bool,
+}
+
 impl ShaiConfig {
     /// Why the user's config file cannot be loaded, if it is there and does
     /// not load: its path and what is wrong with it, without repeating
@@ -826,9 +881,19 @@ impl ShaiConfig {
     /// list) is refused too, whatever `anonymous_fallback` says: there is no
     /// model to start a session with.
     pub fn primary() -> Result<ShaiConfig, PrimaryConfigError> {
-        Self::require_selected_provider(Self::primary_from(Self::load_for_roles()), || {
-            Self::auth_config_path_for_error()
-        })
+        Self::primary_with_provenance().0
+    }
+
+    /// [`ShaiConfig::primary`] for a fresh load, with where that load read
+    /// its config from.
+    pub(crate) fn primary_with_provenance(
+    ) -> (Result<ShaiConfig, PrimaryConfigError>, LoadProvenance) {
+        let (raw, provenance) = Self::load_for_roles_with_provenance();
+        let result = Self::require_selected_provider(
+            Self::primary_from_live_load(raw),
+            Self::auth_config_path_for_error,
+        );
+        (result, provenance)
     }
 
     /// The caller's already-loaded config, or a fresh [`ShaiConfig::primary`]
@@ -878,7 +943,7 @@ impl ShaiConfig {
         // keyed agent still passes it: that is the own-key exception.
         if matches!(
             primary,
-            Err(PrimaryConfigError::Missing | PrimaryConfigError::AnonymousDenied(_))
+            Err(PrimaryConfigError::Missing | PrimaryConfigError::AnonymousDenied(..))
         ) {
             resolution.mode = AnonymousFallbackMode::Deny;
         }
@@ -927,10 +992,32 @@ impl ShaiConfig {
         Self::primary_from_with_env(config, env_setting.as_deref())
     }
 
+    /// [`ShaiConfig::primary`] for a config just loaded from the live
+    /// environment by the caller, which a provider export may have
+    /// redirected. A recorded `AnonymousDenied` keeps the hooks of the
+    /// trusted user config location, not those of the loaded file.
+    pub(crate) fn primary_from_live_load(
+        config: Result<ShaiConfig, RoleError>,
+    ) -> Result<ShaiConfig, PrimaryConfigError> {
+        let env_setting = env_anonymous_fallback();
+        Self::primary_from_with_env_source(config, env_setting.as_deref(), true)
+    }
+
     /// [`ShaiConfig::primary_from`] with an explicit environment override value.
+    ///
+    /// The config is treated as an explicitly supplied snapshot: a recorded
+    /// `AnonymousDenied` keeps that config's own hooks.
     pub fn primary_from_with_env(
         config: Result<ShaiConfig, RoleError>,
         env_setting: Option<&str>,
+    ) -> Result<ShaiConfig, PrimaryConfigError> {
+        Self::primary_from_with_env_source(config, env_setting, false)
+    }
+
+    fn primary_from_with_env_source(
+        config: Result<ShaiConfig, RoleError>,
+        env_setting: Option<&str>,
+        live_load: bool,
     ) -> Result<ShaiConfig, PrimaryConfigError> {
         match config {
             Ok(config) => {
@@ -942,9 +1029,20 @@ impl ShaiConfig {
                 if resolution.mode == AnonymousFallbackMode::Deny
                     && config.selected_is_anonymous_ovh()
                 {
-                    return Err(PrimaryConfigError::AnonymousDenied(deny_message(
-                        FallbackSituation::AnonymousOvh,
-                    )));
+                    // A fresh load through the live environment may come
+                    // from a directory a provider export selected: keep the
+                    // hooks of the trusted user config location instead
+                    // (`None`: unknown, deny). An explicitly supplied
+                    // snapshot keeps its own hooks.
+                    let hooks = if live_load {
+                        crate::hooks::trusted_user_hooks_section()
+                    } else {
+                        Some(config.hooks.clone())
+                    };
+                    return Err(PrimaryConfigError::AnonymousDenied(
+                        deny_message(FallbackSituation::AnonymousOvh),
+                        hooks.map(Box::new),
+                    ));
                 }
                 Ok(config)
             }
@@ -1015,16 +1113,45 @@ impl ShaiConfig {
     /// never substitutes the built-in default config: without a readable
     /// config file there is nothing a role could legitimately refer to.
     pub fn load_for_roles() -> Result<ShaiConfig, RoleError> {
+        Self::load_for_roles_with_provenance().0
+    }
+
+    /// [`ShaiConfig::load_for_roles`], with where the config came from.
+    ///
+    /// The paths are resolved once, and the same resolved paths are used
+    /// both to read the file and to report which file was read.
+    pub(crate) fn load_for_roles_with_provenance() -> (Result<ShaiConfig, RoleError>, LoadProvenance)
+    {
         // Where the config would be is unknown when there is no home
         // directory, or when the config directory does not exist and cannot
         // be created. Either way there is no config file: that is a missing
         // config, not one that is there and cannot be read.
-        match (Self::config_path(), Self::legacy_config_path()) {
-            (Ok(config_path), Ok(legacy_path)) => {
-                Self::load_for_roles_from(&config_path, &legacy_path)
-            }
-            _ => Err(RoleError::ConfigMissing),
-        }
+        let Some((config_path, legacy_path)) = Self::live_config_paths_resolved() else {
+            return (Err(RoleError::ConfigMissing), LoadProvenance::default());
+        };
+        let (loaded, path_read) = Self::load_for_roles_from_with_path(&config_path, &legacy_path);
+        let provenance = LoadProvenance {
+            read_ok: loaded.is_ok() && path_read.is_some(),
+            path_read,
+        };
+        (loaded, provenance)
+    }
+
+    /// The live auth config paths (`auth.config.json`, legacy
+    /// `auth.config`), resolved from one reading of the environment. Creates
+    /// the config directory, as [`ShaiConfig::config_path`] does.
+    fn live_config_paths_resolved() -> Option<(PathBuf, PathBuf)> {
+        let config_dir = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))?;
+        let shai_dir = config_dir.join("shai");
+        std::fs::create_dir_all(&shai_dir).ok()?;
+        Some((
+            shai_dir.join("auth.config.json"),
+            shai_dir.join("auth.config"),
+        ))
     }
 
     /// [`ShaiConfig::load_for_roles`] for the file [`ShaiConfig::save`]
@@ -1042,6 +1169,15 @@ impl ShaiConfig {
         config_path: &Path,
         legacy_path: &Path,
     ) -> Result<ShaiConfig, RoleError> {
+        Self::load_for_roles_from_with_path(config_path, legacy_path).0
+    }
+
+    /// [`ShaiConfig::load_for_roles_from`], and the path of the file that
+    /// was read and loaded (`None` when no file was read successfully).
+    fn load_for_roles_from_with_path(
+        config_path: &Path,
+        legacy_path: &Path,
+    ) -> (Result<ShaiConfig, RoleError>, Option<PathBuf>) {
         // The file that counts is the first of the two that is there. One
         // that is there but cannot be reached (a link to nothing, a directory
         // that cannot be searched) is not a missing file: what it asks for is
@@ -1053,14 +1189,18 @@ impl ShaiConfig {
             };
             match std::fs::symlink_metadata(path) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(invalid(format!("read error: {}", error.kind()))),
+                Err(error) => {
+                    return (Err(invalid(format!("read error: {}", error.kind()))), None);
+                }
                 Ok(_) => {
-                    return Self::load_from_paths(path, path)
-                        .map_err(|e| invalid(describe_load_error(e.as_ref())));
+                    return match Self::load_from_paths(path, path) {
+                        Ok(config) => (Ok(config), Some(path.to_path_buf())),
+                        Err(e) => (Err(invalid(describe_load_error(e.as_ref()))), None),
+                    };
                 }
             }
         }
-        Err(RoleError::ConfigMissing)
+        (Err(RoleError::ConfigMissing), None)
     }
 
     /// Resolve a named role.
@@ -1069,7 +1209,25 @@ impl ShaiConfig {
     /// treat as "the feature is off". A role that is configured but cannot be
     /// resolved is an error, never a fallback.
     pub fn resolve_role(&self, role: &str) -> Result<Option<ResolvedModel>, RoleError> {
-        match self.roles.reference(role)? {
+        self.resolve_role_with_known(role, &[])
+    }
+
+    /// Same as the role lookup above, but also redacts with extra known
+    /// values supplied by the caller (for example every configured secret an
+    /// agent knows, not only provider values) before any invalid role name or
+    /// key is cut to the maximum quoted length.
+    pub fn resolve_role_with_known(
+        &self,
+        role: &str,
+        extra_known: &[String],
+    ) -> Result<Option<ResolvedModel>, RoleError> {
+        let mut known = crate::config::model_switch::provider_secret_values(Some(self));
+        for value in extra_known {
+            if !known.contains(value) {
+                known.push(value.clone());
+            }
+        }
+        match self.roles.reference(role, &known)? {
             Some(reference) => self.resolve(&reference, Origin::Role(role)).map(Some),
             None => Ok(None),
         }
@@ -1293,6 +1451,8 @@ mod tests {
             prewalk: Default::default(),
             anonymous_fallback: None,
             advisor: Default::default(),
+            secrets: Default::default(),
+            hooks: Default::default(),
         }
     }
 
@@ -1348,6 +1508,53 @@ mod tests {
                 .unwrap()
                 .model,
             "Meta-Llama-3_3-70B-Instruct"
+        );
+    }
+
+    #[test]
+    fn ovhcloud_dynamic_model_selectors_are_plain_model_names() {
+        // AI Endpoints virtual models: `@latest`, `@biggest?...`. They are
+        // sent as the model name unchanged; nothing here interprets them.
+        for model in [
+            "code_chat@latest",
+            "qwen@biggest?context_size>100000",
+            "llama@biggest?input_cost<0.5",
+        ] {
+            let reference = format!("ovhcloud/{model}");
+            let parsed = ModelRef::parse(&reference).unwrap();
+            assert_eq!((parsed.provider, parsed.model), ("ovhcloud", model));
+        }
+        // Still visible ASCII only, whatever the selector says.
+        assert!(ModelRef::parse("ovhcloud/qwen@biggest?context_size > 1").is_err());
+        assert!(ModelRef::parse("ovhcloud/qwen@biggest\u{200b}").is_err());
+    }
+
+    #[test]
+    fn a_role_can_name_an_ovhcloud_dynamic_model() {
+        let cfg = config(
+            vec![provider(
+                "ovhcloud",
+                "Qwen3-32B",
+                &[("OVH_API_KEY", "ovh-key")],
+            )],
+            &[
+                ("latest", "ovhcloud/code_chat@latest"),
+                ("big", "ovhcloud/qwen@biggest?context_size>100000"),
+            ],
+        );
+        let latest = cfg.resolve_role("latest").unwrap().unwrap();
+        assert_eq!(latest.label(), "ovhcloud/code_chat@latest");
+        let bound = latest.bind().expect("client");
+        assert_eq!(bound.model(), "code_chat@latest");
+        let big = cfg.resolve_model_target("big").unwrap();
+        assert_eq!(
+            big.bind().unwrap().model(),
+            "qwen@biggest?context_size>100000"
+        );
+        // Directly, too.
+        assert_eq!(
+            label(cfg.resolve_model_ref("ovhcloud/code_chat@latest")),
+            "ovhcloud/code_chat@latest"
         );
     }
 
@@ -2319,7 +2526,7 @@ mod tests {
     #[tokio::test]
     async fn incomplete_provider_entry_cannot_back_a_role() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[]);
+        let _guard = crate::config::test_env::UserEnvGuard::enter(&[]);
         let cfg = config(
             vec![provider("anthropic", "claude-sonnet-4-5", &[])],
             &[("planner", "anthropic/claude-haiku-4-5")],
@@ -2463,49 +2670,11 @@ mod tests {
     const CONFIG_KEY: &str = "config-key-for-role-fallback";
     const EXPORTED_KEY: &str = "post-export-key-must-not-be-used";
 
-    /// Serializes process-env and snapshot mutations with tests that call
-    /// [`ShaiConfig::set_env_vars`].
-    struct UserEnvGuard {
-        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl UserEnvGuard {
-        fn enter(vars: &[(&'static str, Option<&str>)]) -> Self {
-            user_env::reset_user_env_snapshot();
-            let previous = user_env::SNAPSHOTTED_KEYS
-                .iter()
-                .copied()
-                .map(|key| (key, std::env::var_os(key)))
-                .collect();
-            for key in user_env::SNAPSHOTTED_KEYS {
-                std::env::remove_var(key);
-            }
-            for (key, value) in vars {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            Self { previous }
-        }
-    }
-
-    impl Drop for UserEnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.previous.drain(..) {
-                match value {
-                    Some(value) => std::env::set_var(key, value),
-                    None => std::env::remove_var(key),
-                }
-            }
-            user_env::reset_user_env_snapshot();
-        }
-    }
-
     #[tokio::test]
     async fn env_fallback_works_on_an_official_endpoint() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2527,9 +2696,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn orcarouter_key_comes_from_the_env_like_the_main_agent() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("ORCAROUTER_API_KEY", Some(USER_KEY))]);
+        user_env::capture_user_env();
+
+        // A subagent that pins `orcarouter/<model>` while the key is only in
+        // the environment, which is enough for the main agent.
+        let cfg = config(
+            vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])],
+            &[],
+        );
+        let models = crate::tools::task::ConfigModels::from_config(cfg.clone());
+        use crate::tools::task::SubagentModels;
+        let (llm, model) = models
+            .resolve("orcarouter/openai/gpt-4o-mini")
+            .expect("key from the environment");
+        assert_eq!(llm.provider_name(), "orcarouter");
+        assert_eq!(model, "openai/gpt-4o-mini");
+        assert!(!format!("{llm:?}").contains(USER_KEY));
+
+        let resolved = cfg
+            .resolve_model_target("orcarouter/openai/gpt-4o-mini")
+            .unwrap();
+        let from_role = role_isolated_settings("orcarouter", &resolved.provider.env_vars).unwrap();
+        let from_env = LlmClient::isolated_settings(
+            "orcarouter",
+            &HashMap::from([("ORCAROUTER_API_KEY".into(), USER_KEY.into())]),
+        )
+        .unwrap();
+        assert_eq!(from_role, from_env);
+
+        // A key in the entry still wins over the environment.
+        let cfg = config(
+            vec![provider(
+                "orcarouter",
+                "openai/gpt-4.1-mini",
+                &[("ORCAROUTER_API_KEY", CONFIG_KEY)],
+            )],
+            &[],
+        );
+        let resolved = cfg
+            .resolve_model_target("orcarouter/openai/gpt-4o-mini")
+            .unwrap();
+        let from_role = role_isolated_settings("orcarouter", &resolved.provider.env_vars).unwrap();
+        let from_config = LlmClient::isolated_settings(
+            "orcarouter",
+            &HashMap::from([("ORCAROUTER_API_KEY".into(), CONFIG_KEY.into())]),
+        )
+        .unwrap();
+        assert_eq!(from_role, from_config);
+    }
+
+    #[tokio::test]
+    async fn orcarouter_without_any_key_names_both_places_and_no_value() {
+        let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
+        let _guard = crate::config::test_env::UserEnvGuard::enter(&[]);
+        user_env::capture_user_env();
+        let cfg = config(
+            vec![provider("orcarouter", "openai/gpt-4.1-mini", &[])],
+            &[],
+        );
+        let error = cfg
+            .resolve_model_target("orcarouter/openai/gpt-4o-mini")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("or the ORCAROUTER_API_KEY environment variable"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn env_fallback_is_refused_when_base_url_is_overridden() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2561,7 +2804,8 @@ mod tests {
     #[tokio::test]
     async fn a_cross_provider_env_var_is_not_used() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2586,7 +2830,7 @@ mod tests {
     #[tokio::test]
     async fn a_var_that_only_exists_post_export_is_not_used() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[]);
+        let _guard = crate::config::test_env::UserEnvGuard::enter(&[]);
 
         // Selected provider will export OPENROUTER_API_KEY; the role names
         // a second entry of the same provider that has no key of its own.
@@ -2631,7 +2875,8 @@ mod tests {
     #[tokio::test]
     async fn config_beats_env_for_a_role_key() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2663,7 +2908,8 @@ mod tests {
     #[tokio::test]
     async fn a_cased_config_key_is_used_under_the_canonical_name() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2715,7 +2961,8 @@ mod tests {
     #[tokio::test]
     async fn unrecognized_url_or_host_keys_refuse_env_fallback() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         for (name, value) in [
@@ -2740,7 +2987,8 @@ mod tests {
     #[tokio::test]
     async fn a_whitespace_only_base_url_refuses_env_fallback() {
         let _lock = crate::config::test_env::ENV_TEST_LOCK.lock().await;
-        let _guard = UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENROUTER_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let cfg = config(
@@ -2762,13 +3010,15 @@ mod tests {
             ("anthropic", "claude-sonnet-4-5", "ANTHROPIC_API_KEY"),
             ("mistral", "mistral-small-latest", "MISTRAL_API_KEY"),
             ("openrouter", "openai/gpt-4o-mini", "OPENROUTER_API_KEY"),
+            ("orcarouter", "openai/gpt-4o-mini", "ORCAROUTER_API_KEY"),
         ];
         for &(provider_name, model, own_key) in OFFICIAL {
             for &(_, _, other_key) in OFFICIAL {
                 if other_key == own_key {
                     continue;
                 }
-                let _guard = UserEnvGuard::enter(&[(other_key, Some(USER_KEY))]);
+                let _guard =
+                    crate::config::test_env::UserEnvGuard::enter(&[(other_key, Some(USER_KEY))]);
                 user_env::capture_user_env();
                 let cfg = config(
                     vec![provider(provider_name, model, &[])],
@@ -2821,7 +3071,8 @@ mod tests {
         );
         std::env::set_var("OPENAI_COMPATIBLE_API_KEY", USER_KEY);
         std::env::set_var("OPENAI_COMPATIBLE_BASE_URL", "http://127.0.0.1:9/v1");
-        let _guard = UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
+        let _guard =
+            crate::config::test_env::UserEnvGuard::enter(&[("OPENAI_API_KEY", Some(USER_KEY))]);
         user_env::capture_user_env();
 
         let empty = config(
@@ -2908,7 +3159,7 @@ mod tests {
         .unwrap();
         let recorded = ShaiConfig::primary_from_with_env(Ok(config), None).unwrap_err();
         assert!(
-            matches!(recorded, PrimaryConfigError::AnonymousDenied(_)),
+            matches!(recorded, PrimaryConfigError::AnonymousDenied(..)),
             "{recorded:?}"
         );
         assert!(recorded.is_refused_start());

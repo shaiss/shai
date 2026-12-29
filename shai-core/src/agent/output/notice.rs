@@ -18,6 +18,25 @@ pub fn notice_text(event: &AgentEvent) -> Option<String> {
             "prewalk: switched to {}/{}, the conversation continues there",
             provider, model
         )),
+        AgentEvent::SessionModelChanged {
+            provider,
+            model,
+            role,
+            prewalk_cancelled,
+            ..
+        } => {
+            use crate::config::model_switch::redact;
+
+            let mut text = format!("model: switched to {}/{}", redact(provider), redact(model));
+            if let Some(role) = role {
+                text.push_str(&format!(" (role {})", redact(role)));
+            }
+            text.push_str(", the conversation continues there");
+            if *prewalk_cancelled {
+                text.push_str("; the pending prewalk handoff was cancelled");
+            }
+            Some(text)
+        }
         AgentEvent::AdvisorNote { severity, note } => {
             Some(format!("advisor ({}): {}", severity, note))
         }
@@ -29,6 +48,34 @@ pub fn notice_text(event: &AgentEvent) -> Option<String> {
         } else {
             format!("advisor: review failed ({})", error)
         }),
+        AgentEvent::SubagentsNotice { notice } => Some(notice.clone()),
+        AgentEvent::ContextSummarized {
+            trigger,
+            messages_before,
+            messages_after,
+            tokens_before,
+            tokens_after_estimate,
+            summarizer,
+        } => {
+            use crate::config::model_switch::redact;
+            Some(format!(
+                "compaction ({}): summarized {} -> {} messages (~{} -> ~{} tokens, via {})",
+                trigger,
+                messages_before,
+                messages_after,
+                tokens_before,
+                tokens_after_estimate,
+                redact(summarizer)
+            ))
+        }
+        AgentEvent::ContextSummarizeFailed { trigger, reason } => {
+            use crate::runners::compacter::summarize::bound_reason;
+            Some(format!(
+                "compaction ({}): failed ({}); conversation unchanged",
+                trigger,
+                bound_reason(reason, &[])
+            ))
+        }
         _ => None,
     }
 }

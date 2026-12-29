@@ -37,11 +37,19 @@ impl App<'_> {
                     .modifiers
                     .contains(crossterm::event::KeyModifiers::CONTROL);
                 match key_event.code {
-                    KeyCode::PageUp => {
+                    // While the model picker is open and no permission
+                    // prompt is waiting, PageUp/PageDown move its selection.
+                    KeyCode::PageUp
+                        if self.ui_state.model_picker.is_none()
+                            || self.permission_prompt_open() =>
+                    {
                         self.renderer.history_mut().scroll_up(3);
                         return Ok(());
                     }
-                    KeyCode::PageDown => {
+                    KeyCode::PageDown
+                        if self.ui_state.model_picker.is_none()
+                            || self.permission_prompt_open() =>
+                    {
                         self.renderer.history_mut().scroll_down(3);
                         return Ok(());
                     }
@@ -156,6 +164,34 @@ impl App<'_> {
         Ok(())
     }
 
+    /// True while a permission prompt is waiting for an answer.
+    fn permission_prompt_open(&self) -> bool {
+        matches!(
+            self.ui_state.modal_state,
+            AppModalState::PermissionModal { .. }
+        )
+    }
+
+    async fn handle_model_picker_key(
+        &mut self,
+        key_event: crossterm::event::KeyEvent,
+    ) -> io::Result<()> {
+        use super::model_picker::ModelPickerAction;
+
+        let picker = self.ui_state.model_picker.as_mut().unwrap();
+        match picker.handle_key_event(key_event) {
+            Some(ModelPickerAction::Selected(spec)) => {
+                self.ui_state.model_picker = None;
+                self.switch_session_model(&spec).await;
+            }
+            Some(ModelPickerAction::Cancelled) => {
+                self.ui_state.model_picker = None;
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
     pub(crate) async fn handle_key_event(
         &mut self,
         key_event: crossterm::event::KeyEvent,
@@ -171,6 +207,11 @@ impl App<'_> {
 
         if self.ui_state.agent_picker.is_some() {
             return self.handle_agent_picker_key(key_event).await;
+        }
+
+        // A permission prompt is answered before the model picker sees keys.
+        if self.ui_state.model_picker.is_some() && !self.permission_prompt_open() {
+            return self.handle_model_picker_key(key_event).await;
         }
 
         if self
@@ -442,6 +483,19 @@ impl App<'_> {
         Ok(())
     }
 
+    pub(crate) async fn submit_user_input(&mut self, input: String) {
+        // Submitting a message implies the user wants to follow the conversation
+        self.renderer.history_mut().scroll_to_bottom();
+        if let Some(ref agent) = self.agent {
+            if agent.controller.send_user_input(input).await.is_err() {
+                self.notify(
+                    "channel with agent closed. Please restart the app",
+                    Duration::from_secs(3),
+                );
+            }
+        }
+    }
+
     pub(crate) async fn handle_user_action(&mut self, action: UserAction) -> io::Result<()> {
         match action {
             UserAction::Nope => {}
@@ -452,21 +506,7 @@ impl App<'_> {
                 }
             }
             UserAction::UserInput { input } => {
-                // Submitting a message implies the user wants to follow the conversation
-                self.renderer.history_mut().scroll_to_bottom();
-                if let Some(ref agent) = self.agent {
-                    if agent
-                        .controller
-                        .send_user_input(input.clone())
-                        .await
-                        .is_err()
-                    {
-                        self.notify(
-                            "channel with agent closed. Please restart the app",
-                            Duration::from_secs(3),
-                        );
-                    }
-                }
+                self.submit_user_input(input).await;
             }
             UserAction::UserAppCommand { command } => {
                 let _ = super::command::CommandRegistry::dispatch(&command, self).await;
@@ -605,6 +645,28 @@ impl App<'_> {
                 }
 
                 if let Some(ref mut picker) = self.ui_state.agent_picker {
+                    let picker_area = Rect {
+                        x: 2,
+                        y: 1,
+                        width: frame.area().width.saturating_sub(4),
+                        height: frame.area().height.saturating_sub(2),
+                    };
+                    frame.render_widget(Clear, picker_area);
+                    frame.buffer_mut().set_style(picker_area, bg);
+                    picker.draw(frame, picker_area);
+                }
+
+                // A waiting permission prompt is drawn instead of the picker.
+                let permission_open = matches!(
+                    self.ui_state.modal_state,
+                    AppModalState::PermissionModal { .. }
+                );
+                if let Some(picker) = self
+                    .ui_state
+                    .model_picker
+                    .as_mut()
+                    .filter(|_| !permission_open)
+                {
                     let picker_area = Rect {
                         x: 2,
                         y: 1,

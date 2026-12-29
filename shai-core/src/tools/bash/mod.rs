@@ -1,4 +1,7 @@
 pub mod bash;
+#[cfg(windows)]
+pub(crate) mod job;
+mod shell;
 pub mod structs;
 
 #[cfg(test)]

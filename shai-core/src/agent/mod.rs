@@ -13,13 +13,15 @@ pub mod states;
 #[cfg(test)]
 pub(crate) mod scripted_llm;
 #[cfg(test)]
+mod secret_scrub_tests;
+#[cfg(test)]
 mod tests;
 
-pub use agent::{Agent, AgentCore, AgentResult, TaskAgentResponse};
+pub use agent::{Agent, AgentCore, AgentResult, EventHandlerTask, TaskAgentResponse};
 pub use agent::{ToolBudget, ToolCache, ToolCallInfo};
 pub use states::{InternalAgentState, PublicAgentState};
 
-pub use protocol::{AgentController, AgentRequest, AgentResponse};
+pub use protocol::{AgentController, AgentRequest, AgentResponse, CompactStartOutcome};
 
 pub use actions::advisor::AdvisorAttachError;
 pub use events::{

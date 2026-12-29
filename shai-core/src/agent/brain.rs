@@ -14,6 +14,8 @@ pub struct ThinkerContext {
     pub method: ToolCallMethod,
     pub max_trace_chars: usize,
     pub temperature: f32,
+    /// Session reasoning effort. `None` means do not send one (`auto`).
+    pub reasoning_effort: Option<crate::tools::task::ThinkingLevel>,
     pub is_plan_mode: bool,
     pub active_prompts: Vec<String>,
     pub tool_call_metadata:
@@ -140,5 +142,11 @@ pub trait Brain: Send + Sync {
     /// dropped is refused up front.
     fn takes_advisor_notes(&self) -> bool {
         false
+    }
+
+    /// The client and model this brain sends its requests with, if it has
+    /// one. A subagent that pins no model of its own runs on it.
+    fn current_model(&self) -> Option<(Arc<LlmClient>, String)> {
+        None
     }
 }

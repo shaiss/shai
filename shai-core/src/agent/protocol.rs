@@ -5,9 +5,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout, Duration};
 
 use super::{PermissionResponse, PublicAgentState, UserResponse};
+use crate::config::model_switch::{ModelSwitch, ModelSwitchOutcome, SessionModel};
+use crate::tools::task::ThinkingLevel;
 
 /// Commands that can be sent to a running agent
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AgentRequest {
     /// Stop the Agent
     Terminate,
@@ -29,6 +31,10 @@ pub enum AgentRequest {
     SwitchToolCallMethod { method: Option<ToolCallMethod> },
     /// Set the LLM sampling temperature
     SetTemperature { temperature: f32 },
+    /// Set the session reasoning effort (`None` is `auto`)
+    SetReasoningEffort(Option<ThinkingLevel>),
+    /// Read the session reasoning effort
+    GetReasoningEffort,
     /// Send user input (cancels current task, adds to trace, resumes agent)
     UserQueryResponse {
         request_id: String,
@@ -51,20 +57,150 @@ pub enum AgentRequest {
     /// Drop controller IO, this closes it for all controller.
     /// Once this is done, it cannot be reopen!
     Droping,
+    /// Switch the model this session sends its requests to.
+    ///
+    /// Only applied while the agent is paused (idle between turns). While a
+    /// turn is running the request is rejected and the active client is left
+    /// unchanged. The conversation trace is never touched.
+    SwitchModel(ModelSwitch),
+    /// Get the provider and model this session sends its requests to
+    GetCurrentModel,
+    /// Manually summarize older conversation history (only while paused)
+    Compact { focus: Option<String> },
+}
+
+impl std::fmt::Debug for AgentRequest {
+    /// Same output as a derived Debug, except that the /compact focus is
+    /// user text that may hold a credential: only whether it was given is
+    /// shown, never its content.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Terminate => f.write_str("Terminate"),
+            Self::StopCurrentTask => f.write_str("StopCurrentTask"),
+            Self::Regenerate => f.write_str("Regenerate"),
+            Self::GetState => f.write_str("GetState"),
+            Self::GetTrace => f.write_str("GetTrace"),
+            Self::SendUserInput { input } => f
+                .debug_struct("SendUserInput")
+                .field("input", input)
+                .finish(),
+            Self::SendTrace { messages } => f
+                .debug_struct("SendTrace")
+                .field("messages", messages)
+                .finish(),
+            Self::LoadTrace { messages } => f
+                .debug_struct("LoadTrace")
+                .field("messages", messages)
+                .finish(),
+            Self::SwitchToolCallMethod { method } => f
+                .debug_struct("SwitchToolCallMethod")
+                .field("method", method)
+                .finish(),
+            Self::SetTemperature { temperature } => f
+                .debug_struct("SetTemperature")
+                .field("temperature", temperature)
+                .finish(),
+            Self::SetReasoningEffort(effort) => {
+                f.debug_tuple("SetReasoningEffort").field(effort).finish()
+            }
+            Self::GetReasoningEffort => f.write_str("GetReasoningEffort"),
+            Self::UserQueryResponse {
+                request_id,
+                response,
+            } => f
+                .debug_struct("UserQueryResponse")
+                .field("request_id", request_id)
+                .field("response", response)
+                .finish(),
+            Self::UserPermissionResponse {
+                request_id,
+                response,
+            } => f
+                .debug_struct("UserPermissionResponse")
+                .field("request_id", request_id)
+                .field("response", response)
+                .finish(),
+            Self::WaitTurn => f.write_str("WaitTurn"),
+            Self::Sudo(value) => f.debug_tuple("Sudo").field(value).finish(),
+            Self::PlanMode(value) => f.debug_tuple("PlanMode").field(value).finish(),
+            Self::SetActivePrompts(prompts) => {
+                f.debug_tuple("SetActivePrompts").field(prompts).finish()
+            }
+            Self::Droping => f.write_str("Droping"),
+            Self::SwitchModel(switch) => f.debug_tuple("SwitchModel").field(switch).finish(),
+            Self::GetCurrentModel => f.write_str("GetCurrentModel"),
+            Self::Compact { focus } => f
+                .debug_struct("Compact")
+                .field("focus", &focus.as_ref().map(|_| "<redacted>"))
+                .finish(),
+        }
+    }
 }
 
 /// Commands that can be sent to a running agent
 #[derive(Debug, Clone)]
 pub enum AgentResponse {
     Ack,
-    Method { method: ToolCallMethod },
-    Temperature { temperature: f32 },
-    State { state: PublicAgentState },
-    Trace { trace: Vec<ChatMessage> },
-    SudoStatus { enabled: bool },
-    PlanModeStatus { enabled: bool },
-    PromptsStatus { prompts: Vec<String> },
-    Error { error: String },
+    Method {
+        method: ToolCallMethod,
+    },
+    Temperature {
+        temperature: f32,
+    },
+    ReasoningEffort {
+        effort: Option<ThinkingLevel>,
+    },
+    State {
+        state: PublicAgentState,
+    },
+    Trace {
+        trace: Vec<ChatMessage>,
+    },
+    SudoStatus {
+        enabled: bool,
+    },
+    PlanModeStatus {
+        enabled: bool,
+    },
+    PromptsStatus {
+        prompts: Vec<String>,
+    },
+    /// Result of [`AgentRequest::SwitchModel`]
+    ModelSwitch(ModelSwitchOutcome),
+    /// Result of [`AgentRequest::GetCurrentModel`]; `None` when the agent's
+    /// brain has no model client
+    CurrentModel {
+        current: Option<SessionModel>,
+    },
+    /// Result of [`AgentRequest::Compact`]
+    Compact(CompactStartOutcome),
+    Error {
+        error: String,
+    },
+}
+
+/// Immediate result of a manual `/compact` request.
+#[derive(Clone, PartialEq, Eq)]
+pub enum CompactStartOutcome {
+    /// Compaction task started; completion arrives via
+    /// `AgentEvent::ContextSummarized` or `AgentEvent::ContextSummarizeFailed`.
+    Started,
+    /// Request could not start (e.g. agent not paused or nothing to compact).
+    Rejected { reason: String },
+}
+
+impl std::fmt::Debug for CompactStartOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompactStartOutcome::Started => f.write_str("Started"),
+            CompactStartOutcome::Rejected { reason } => {
+                use crate::runners::compacter::summarize::bound_reason;
+                f.debug_struct("Rejected")
+                    .field("reason", &bound_reason(reason, &[]))
+                    .finish()
+            }
+        }
+    }
 }
 
 /// Commands that can be sent to a running agent
@@ -74,10 +210,24 @@ pub struct SentCommand {
     pub backchannel: oneshot::Sender<AgentResponse>,
 }
 
+/// What a front-end can read of the agent's current client right now.
+#[derive(Clone)]
+pub enum CurrentClientState {
+    /// The client and model the brain uses.
+    Client((std::sync::Arc<shai_llm::LlmClient>, String)),
+    /// A step holds the brain, so it cannot be read right now.
+    Busy,
+    /// The brain has no model client, or the controller has no brain.
+    None,
+}
+
 /// Controller for sending commands to an agent
 #[derive(Clone)]
 pub struct AgentController {
     pub txcmd: mpsc::UnboundedSender<SentCommand>,
+    /// The agent's brain, so a front-end can read which client and model it
+    /// uses without a round trip. `None` for controllers made in tests.
+    pub brain: Option<std::sync::Arc<tokio::sync::RwLock<Box<dyn super::Brain>>>>,
 }
 
 impl AgentController {
@@ -144,6 +294,29 @@ impl AgentController {
             AgentResponse::Temperature { temperature } => Ok(temperature),
             _ => Err(AgentError::InvalidResponse(
                 "Expected Temperature response".to_string(),
+            )),
+        }
+    }
+
+    /// Set the session reasoning effort. `None` restores `auto`.
+    pub async fn set_reasoning_effort(
+        &self,
+        effort: Option<ThinkingLevel>,
+    ) -> Result<Option<ThinkingLevel>, AgentError> {
+        match self.send(AgentRequest::SetReasoningEffort(effort)).await? {
+            AgentResponse::ReasoningEffort { effort } => Ok(effort),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected ReasoningEffort response".to_string(),
+            )),
+        }
+    }
+
+    /// Current session reasoning effort (`None` is `auto`).
+    pub async fn reasoning_effort(&self) -> Result<Option<ThinkingLevel>, AgentError> {
+        match self.send(AgentRequest::GetReasoningEffort).await? {
+            AgentResponse::ReasoningEffort { effort } => Ok(effort),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected ReasoningEffort response".to_string(),
             )),
         }
     }
@@ -312,6 +485,57 @@ impl AgentController {
         }
     }
 
+    /// Switch the model this session sends its requests to, while paused.
+    pub async fn switch_model(
+        &self,
+        switch: ModelSwitch,
+    ) -> Result<ModelSwitchOutcome, AgentError> {
+        match self.send(AgentRequest::SwitchModel(switch)).await? {
+            AgentResponse::ModelSwitch(outcome) => Ok(outcome),
+            AgentResponse::Error { error } => Err(AgentError::ExecutionError(error)),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected ModelSwitch response".to_string(),
+            )),
+        }
+    }
+
+    /// Get the provider and model this session sends its requests to
+    pub async fn current_model(&self) -> Result<Option<SessionModel>, AgentError> {
+        match self.send(AgentRequest::GetCurrentModel).await? {
+            AgentResponse::CurrentModel { current } => Ok(current),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected CurrentModel response".to_string(),
+            )),
+        }
+    }
+
+    /// The client and model the agent's brain uses now, read with a single
+    /// `try_read`, so the answer cannot change between two lock attempts.
+    pub fn current_client_state(&self) -> CurrentClientState {
+        let Some(brain) = self.brain.as_ref() else {
+            return CurrentClientState::None;
+        };
+        match brain.try_read() {
+            Err(_) => CurrentClientState::Busy,
+            Ok(brain) => match brain.current_model() {
+                Some(current) => CurrentClientState::Client(current),
+                None => CurrentClientState::None,
+            },
+        }
+    }
+
+    /// Trigger manual LLM summarization of older conversation history.
+    /// Only accepted while the agent is paused.
+    pub async fn compact(&self, focus: Option<String>) -> Result<CompactStartOutcome, AgentError> {
+        match self.send(AgentRequest::Compact { focus }).await? {
+            AgentResponse::Compact(outcome) => Ok(outcome),
+            AgentResponse::Error { error } => Err(AgentError::ExecutionError(error)),
+            _ => Err(AgentError::InvalidResponse(
+                "Expected Compact response".to_string(),
+            )),
+        }
+    }
+
     /// Get active system prompts
     pub async fn get_active_prompts(&self) -> Result<Vec<String>, AgentError> {
         match self.send(AgentRequest::SetActivePrompts(vec![])).await? {
@@ -320,5 +544,31 @@ impl AgentController {
                 "Expected PromptsStatus response".to_string(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_request_debug_tests {
+    use super::*;
+
+    #[test]
+    fn compact_focus_is_not_printed_in_debug() {
+        let req = AgentRequest::Compact {
+            focus: Some("sk-secret-focus-token".to_string()),
+        };
+        let dbg = format!("{:?}", req);
+        assert!(!dbg.contains("sk-secret-focus-token"), "{dbg}");
+        assert_eq!(dbg, "Compact { focus: Some(\"<redacted>\") }");
+        assert_eq!(
+            format!("{:?}", AgentRequest::Compact { focus: None }),
+            "Compact { focus: None }"
+        );
+        let sent = format!(
+            "{:?}",
+            AgentRequest::SendUserInput {
+                input: "hello".to_string()
+            }
+        );
+        assert_eq!(sent, "SendUserInput { input: \"hello\" }");
     }
 }

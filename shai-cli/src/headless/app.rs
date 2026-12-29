@@ -15,6 +15,18 @@ use shai_core::runners::coder::coder::CoderBrain;
 use shai_core::runners::searcher::searcher::SearcherBrain;
 use shai_llm::LlmClient;
 
+/// Hooks for a headless agent, pinned to the startup snapshot when one was
+/// recorded so `build` does not read the auth file again.
+fn hooks_from_startup(
+    startup: Option<Result<&ShaiConfig, &shai_core::config::roles::PrimaryConfigError>>,
+    loaded: &ShaiConfig,
+) -> shai_core::hooks::HookRunner {
+    match startup {
+        Some(primary) => shai_core::agent::builder::hooks_from_primary_result(primary),
+        None => shai_core::hooks::HookRunner::from_config(loaded),
+    }
+}
+
 /// Finish a headless agent. Nobody can answer a permission prompt here, so
 /// read-only tools run and every other tool is denied immediately, unless
 /// `yes` (`--yes`) grants full access.
@@ -38,6 +50,7 @@ pub enum AgentKind {
 pub struct AppHeadless {
     kind: AgentKind,
     temperature: Option<f32>,
+    reasoning_effort: Option<shai_core::tools::task::ThinkingLevel>,
     session_options: SessionOptions,
 }
 
@@ -46,6 +59,7 @@ impl AppHeadless {
         Self {
             kind: AgentKind::Coder,
             temperature: None,
+            reasoning_effort: None,
             session_options: SessionOptions::default(),
         }
     }
@@ -56,6 +70,10 @@ impl AppHeadless {
 
     pub fn set_temperature(&mut self, temperature: f32) {
         self.temperature = Some(temperature);
+    }
+
+    pub fn set_reasoning_effort(&mut self, effort: Option<shai_core::tools::task::ThinkingLevel>) {
+        self.reasoning_effort = effort;
     }
 
     pub async fn run(
@@ -117,7 +135,15 @@ impl AppHeadless {
                 builder.available_tools = toolbox;
             }
 
-            build_headless_agent(builder, initial_trace, yes)
+            build_headless_agent(
+                builder.with_config_display_secrets(
+                    self.session_options
+                        .startup_primary_ref()
+                        .and_then(|primary| primary.ok()),
+                ),
+                initial_trace,
+                yes,
+            )
         } else {
             // Use default agent with provided tools
             // One load of the config, which also builds the primary model:
@@ -149,14 +175,25 @@ impl AppHeadless {
                 };
 
                 build_headless_agent(
-                    AgentBuilder::with_brain(brain).tools(toolbox),
+                    AgentBuilder::with_brain(brain)
+                        .tools(toolbox)
+                        .with_config_display_secrets(Some(&config))
+                        .hooks(hooks_from_startup(
+                            self.session_options.startup_primary_ref(),
+                            &config,
+                        )),
                     initial_trace,
                     yes,
                 )
             } else {
                 // Use default agent, on the model built above
                 build_headless_agent(
-                    AgentBuilder::default_with_llm(Arc::new(llm_client), model),
+                    AgentBuilder::default_with_llm(Arc::new(llm_client), model)
+                        .with_config_display_secrets(Some(&config))
+                        .hooks(hooks_from_startup(
+                            self.session_options.startup_primary_ref(),
+                            &config,
+                        )),
                     initial_trace,
                     yes,
                 )
@@ -165,6 +202,9 @@ impl AppHeadless {
 
         if let Some(temp) = self.temperature {
             *agent.temperature.write().await = temp;
+        }
+        if let Some(effort) = self.reasoning_effort {
+            *agent.reasoning_effort.write().await = Some(effort);
         }
 
         // One line on stderr per option that is on, or that was asked for and
@@ -176,10 +216,14 @@ impl AppHeadless {
             eprintln!("{}", shai_core::agent::output::notice_line(&notice));
         }
 
-        let result = agent
-            .with_event_handler(StdoutEventManager::new())
-            .run()
-            .await;
+        let (mut agent, printer) = agent.spawn_event_handler(StdoutEventManager::new());
+        let result = agent.run().await;
+
+        // The printer runs in its own task: events sent just before the run
+        // ended (the final answer, the turn-end notice) may still be queued.
+        // Deliver them, on success and on error alike, before returning.
+        printer.drain().await;
+        let _ = std::io::Write::flush(&mut std::io::stderr());
 
         finish_headless_run(result, trace).map_err(|e| SessionStartError::other(e.to_string()))
     }

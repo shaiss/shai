@@ -181,24 +181,118 @@ impl AgentCore {
                         None
                     };
 
-                    let cached_read = if let Some(ref _key) = read_cache_key {
-                        let cache = tool_cache.read_cache.read().await;
-                        cache
-                            .iter()
-                            .rev()
-                            .find(|(c, _)| c == _key.as_str())
-                            .map(|(_, output)| output.clone())
+                    // Generation of the read cache this call started under.
+                    let read_started = tool_cache.read_started();
+                    let cached_read = if let Some(ref key) = read_cache_key {
+                        tool_cache.cached_read(key).await
                     } else {
                         None
                     };
 
-                    // Execute or use cached result
-                    let result: ToolResult = if let Some(cached) = cached_output {
-                        ToolResult::success(cached)
-                    } else if let Some(ref cached) = cached_read {
-                        ToolResult::success(cached.clone())
+                    // Execute or use cached result. A cached result is still a
+                    // tool call: pre_tool hooks get to deny it, and post_tool
+                    // hooks observe it.
+                    let cancelled =
+                        || ToolResult::error("tool call was cancelled by the user".to_string());
+                    let mut result: Option<ToolResult> = None;
+                    let mut skip_pre_hooks = false;
+                    let mut cached_outputs: Vec<(String, bool)> = Vec::new();
+                    if let Some(cached) = cached_output {
+                        cached_outputs.push((cached, false));
+                    } else if let Some(cached) = cached_read {
+                        cached_outputs.push((cached, true));
+                    }
+                    if let Some((cached, is_read)) = cached_outputs.pop() {
+                        if tool_ctx.hooks.is_disabled() {
+                            // No hooks: replay the cached result exactly as before.
+                            result = Some(ToolResult::success(cached));
+                        } else {
+                            // Permission first, as for a fresh call: a cached call
+                            // must not run a hook program when the permission
+                            // rules or plan mode would stop it.
+                            let permitted = Self::cached_call_permitted(
+                                &tool,
+                                &call,
+                                &tool_ctx.claims,
+                                public_event_tx,
+                                &tool_ctx.internal_tx,
+                                &cancel_token,
+                            )
+                            .await;
+                            match permitted {
+                                Err(refusal) => result = Some(refusal),
+                                Ok(false) => result = Some(ToolResult::denied()),
+                                Ok(true) => {
+                                    let pre = tokio::select! {
+                                        biased;
+                                        _ = cancel_token.cancelled() => None,
+                                        pre = tool_ctx.hooks.run_pre_tool(
+                                            &call.tool_name,
+                                            &call.parameters,
+                                            &cancel_token,
+                                        ) => Some(pre),
+                                    };
+                                    match pre {
+                                        None => result = Some(cancelled()),
+                                        Some(Err(reason)) => {
+                                            result = Some(ToolResult::error(reason))
+                                        }
+                                        Some(Ok(())) => {
+                                            // Revalidate a cached read after the
+                                            // hook: an edit or a subagent may have
+                                            // invalidated it while the hook ran.
+                                            let still_cached = if is_read {
+                                                match &read_cache_key {
+                                                    Some(key) => tool_cache.cached_read(key).await,
+                                                    None => None,
+                                                }
+                                            } else {
+                                                Some(cached)
+                                            };
+                                            if let Some(output) = still_cached {
+                                                if cancel_token.is_cancelled() {
+                                                    result = Some(cancelled());
+                                                } else {
+                                                    let cached_result = ToolResult::success(output);
+                                                    let cached_text = cached_result.to_string();
+                                                    tokio::select! {
+                                                        biased;
+                                                        _ = cancel_token.cancelled() => {}
+                                                        _ = tool_ctx.hooks.run_post_tool(
+                                                            &call.tool_name,
+                                                            &call.parameters,
+                                                            !cached_result.is_success(),
+                                                            &cached_text,
+                                                            &cancel_token,
+                                                        ) => {}
+                                                    }
+                                                    // The cached result is already complete.
+                                                    // Cancelling an observational post_tool
+                                                    // hook must not rewrite it as cancelled.
+                                                    result = Some(cached_result);
+                                                }
+                                            } else {
+                                                // The entry is gone: fall through
+                                                // to a fresh read. The pre_tool
+                                                // hooks already allowed this call.
+                                                skip_pre_hooks = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let result: ToolResult = if let Some(result) = result {
+                        result
                     } else {
                         // execute tool
+                        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+                        // Holds the tool's result once the tool itself has
+                        // finished, while the observational post_tool hooks
+                        // are still running.
+                        let completed: Arc<std::sync::Mutex<Option<ToolResult>>> =
+                            Arc::new(std::sync::Mutex::new(None));
                         let tool_handle = Self::spawn_tool_exec(
                             tool,
                             call.clone(),
@@ -206,103 +300,59 @@ impl AgentCore {
                             tool_ctx.claims.clone(),
                             public_event_tx.clone(),
                             tool_ctx.internal_tx.subscribe(),
+                            tool_ctx.hooks.clone(),
+                            tool_cache.clone(),
+                            compaction_config.clone(),
+                            read_started,
+                            skip_pre_hooks,
+                            Some(finished_tx),
+                            Some(completed.clone()),
                         );
 
                         // wait for result (or for cancellation)
+                        // `finished` is published only after the observational
+                        // post_tool hooks ran, so the tool phase does not end
+                        // while they are still running. Post-tool hooks are
+                        // observational, so cancelling while they run must not
+                        // rewrite a completed call as cancelled: the completed
+                        // result is kept in `completed`.
                         let exec_result = tokio::select! {
-                            join_result = tool_handle => {
-                                match join_result {
+                            biased;
+                            finished = finished_rx => {
+                                match finished {
                                     Ok(tool_result) => tool_result,
-                                    Err(join_error) => {
-                                        debug!(target: "agent::tool_completed", "tool execution task failed: {}", join_error);
-                                        ToolResult::error(format!("tool execution task failed: {}", join_error))
+                                    Err(_) => match tool_handle.await {
+                                        Ok(tool_result) => tool_result,
+                                        Err(join_error) => {
+                                            debug!(target: "agent::tool_completed", "tool execution task failed: {}", join_error);
+                                            ToolResult::error(format!("tool execution task failed: {}", join_error))
+                                        }
+                                    },
+                                }
+                            }
+                            _ = cancel_token.cancelled() => {
+                                let completed = completed
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                match completed {
+                                    Some(tool_result) => {
+                                        // The tool finished and post_tool hooks
+                                        // are running: they observe the
+                                        // cancellation and stop, and the task is
+                                        // awaited so none is left detached.
+                                        let _ = tool_handle.await;
+                                        tool_result
+                                    }
+                                    None => {
+                                        debug!(target: "agent::tool_completed", "cancelled by user");
+                                        ToolResult::error(
+                                            "tool call was cancelled by the user".to_string(),
+                                        )
                                     }
                                 }
-                            },
-                            _ = cancel_token.cancelled() => {
-                                debug!(target: "agent::tool_completed", "cancelled by user");
-                                ToolResult::error("tool call was cancelled by the user".to_string())
                             }
                         };
-
-                        // Cache the result if it was a bash command that succeeded:
-                        // cache hits are replayed as success, so a denied or failed
-                        // command must never be stored
-                        if let (Some(ref cmd), true) =
-                            (&normalized_command, exec_result.is_success())
-                        {
-                            let compacted = compact_tool_result(
-                                &call.tool_name,
-                                exec_result.metadata(),
-                                &exec_result.to_string(),
-                                compaction_config,
-                            );
-                            let mut cache = tool_cache.command_cache.write().await;
-                            cache.push((cmd.clone(), compacted));
-                            if cache.len() > tool_cache.max_cached_commands {
-                                cache.remove(0);
-                            }
-                        }
-
-                        // Cache the result if it was a read command and was successful
-                        if let Some(ref key) = read_cache_key {
-                            if exec_result.is_success() {
-                                let compacted = compact_tool_result(
-                                    &call.tool_name,
-                                    exec_result.metadata(),
-                                    &exec_result.to_string(),
-                                    compaction_config,
-                                );
-                                let mut cache = tool_cache.read_cache.write().await;
-                                cache.push((key.clone(), compacted));
-                                if cache.len() > tool_cache.max_cached_reads {
-                                    cache.remove(0);
-                                }
-                            }
-                        }
-
-                        // Invalidate read cache entries for edited files
-                        if call.tool_name == "edit" || call.tool_name == "write" {
-                            let edited_paths: Vec<String> = if call.tool_name == "edit" {
-                                // edit tool uses files: [{path, edits: [...]}]
-                                call.parameters
-                                    .get("files")
-                                    .and_then(|v| v.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|f| {
-                                                f.get("path")
-                                                    .and_then(|p| p.as_str())
-                                                    .map(String::from)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            } else {
-                                // write tool uses files: [{path, content}]
-                                call.parameters
-                                    .get("files")
-                                    .and_then(|v| v.as_array())
-                                    .map(|arr| {
-                                        arr.iter()
-                                            .filter_map(|f| {
-                                                f.get("path")
-                                                    .and_then(|p| p.as_str())
-                                                    .map(String::from)
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default()
-                            };
-                            if !edited_paths.is_empty() {
-                                let mut cache = tool_cache.read_cache.write().await;
-                                cache.retain(|(key, _)| {
-                                    !edited_paths
-                                        .iter()
-                                        .any(|p| key.starts_with(&format!("{}:", p)) || key == p)
-                                });
-                            }
-                        }
 
                         exec_result
                     };
@@ -339,7 +389,8 @@ impl AgentCore {
                     }
 
                     // Emit tool call finish event
-                    let tool_was_denied = result.is_denied();
+                    let tool_was_denied = result.is_denied()
+                        || (tool_ctx.stop_on_headless_denial && result.is_headless_denial());
                     info!(target: "agent::tool_completed", call = ?tc_for_error.function.name.clone(), result = ?result);
                     // Capture the resolved name before `call` moves into ToolCallCompleted.
                     let resolved_tool_name = call.tool_name.clone();
@@ -369,8 +420,165 @@ impl AgentCore {
         })
     }
 
+    /// Update the caches once a tool call has finished: store successful
+    /// bash and read results, and drop cached reads of edited files.
+    ///
+    /// Called as soon as the tool finishes, before observational post_tool
+    /// hooks run, so a slow hook cannot leave stale reads cached.
+    async fn update_caches_after_exec(
+        tool_cache: &crate::agent::agent::ToolCache,
+        call: &ToolCall,
+        result: &ToolResult,
+        compaction_config: &crate::config::agent::CompactionConfig,
+        read_started: u64,
+    ) {
+        let normalized_command = if call.tool_name == "bash" {
+            call.parameters
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        } else {
+            None
+        };
+        let read_cache_key = if call.tool_name == "read" {
+            call.parameters
+                .get("files")
+                .and_then(|v| v.as_array())
+                .map(|files| {
+                    files
+                        .iter()
+                        .map(|f| {
+                            let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            let offset = f.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let limit = f.get("limit").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let outline =
+                                f.get("outline").and_then(|v| v.as_bool()).unwrap_or(false);
+                            format!("{}:{}:{}:{}", path, offset, limit, outline)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|")
+                })
+        } else {
+            None
+        };
+        // Cache the result if it was a bash command that succeeded:
+        // cache hits are replayed as success, so a denied or failed
+        // command must never be stored
+        if let (Some(ref cmd), true) = (&normalized_command, result.is_success()) {
+            let compacted = compact_tool_result(
+                &call.tool_name,
+                result.metadata(),
+                &result.to_string(),
+                compaction_config,
+            );
+            let mut cache = tool_cache.command_cache.write().await;
+            cache.push((cmd.clone(), compacted));
+            if cache.len() > tool_cache.max_cached_commands {
+                cache.remove(0);
+            }
+        }
+
+        // Cache the result if it was a read command and was successful
+        if let Some(ref key) = read_cache_key {
+            if result.is_success() {
+                let compacted = compact_tool_result(
+                    &call.tool_name,
+                    result.metadata(),
+                    &result.to_string(),
+                    compaction_config,
+                );
+                tool_cache
+                    .store_read(key.clone(), compacted, read_started)
+                    .await;
+            }
+        }
+
+        // Invalidate read cache entries for edited files
+        if call.tool_name == "edit" || call.tool_name == "write" {
+            let edited_paths: Vec<String> = if call.tool_name == "edit" {
+                // edit tool uses files: [{path, edits: [...]}]
+                call.parameters
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|f| {
+                                f.get("path").and_then(|p| p.as_str()).map(String::from)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                // write tool uses files: [{path, content}]
+                call.parameters
+                    .get("files")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|f| {
+                                f.get("path").and_then(|p| p.as_str()).map(String::from)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            if !edited_paths.is_empty() {
+                let mut cache = tool_cache.read_cache.write().await;
+                cache.retain(|(key, _)| {
+                    !edited_paths
+                        .iter()
+                        .any(|p| key.starts_with(&format!("{}:", p)) || key == p)
+                });
+            }
+        }
+    }
+
+    /// Permission check for a call served from the cache, the same rules as
+    /// spawn_tool_exec: read-only tools and sudo are allowed,
+    /// non-interactive sessions refuse at once, otherwise the user is asked.
+    ///
+    /// Returns Ok(true) if allowed, Ok(false) if denied, and Err with
+    /// the refusal for a headless session or a failed preview.
+    async fn cached_call_permitted(
+        tool: &Arc<dyn AnyTool>,
+        call: &ToolCall,
+        claims: &Arc<RwLock<ClaimManager>>,
+        public_event_tx: &Option<broadcast::Sender<AgentEvent>>,
+        internal_tx: &broadcast::Sender<InternalAgentEvent>,
+        cancel_token: &CancellationToken,
+    ) -> Result<bool, ToolResult> {
+        let can_run = tool.capabilities().is_empty()
+            || tool.capabilities() == [ToolCapability::Read]
+            || claims.read().await.is_sudo();
+        if can_run {
+            return Ok(true);
+        }
+        if claims.read().await.is_non_interactive() {
+            return Err(ToolResult::error(headless_denial(
+                &call.tool_name,
+                tool.capabilities(),
+            )));
+        }
+        let mut internal_rx = internal_tx.subscribe();
+        match Self::request_permission_if_needed(
+            call,
+            tool,
+            public_event_tx,
+            &mut internal_rx,
+            cancel_token,
+        )
+        .await
+        {
+            Ok(false) if cancel_token.is_cancelled() => Err(ToolResult::error(
+                "tool call was cancelled by the user".to_string(),
+            )),
+            other => other,
+        }
+    }
+
     /// execute a single tool call
     /// checking for permission, requesting it, executing the tool
+    #[allow(clippy::too_many_arguments)]
     fn spawn_tool_exec(
         tool: Arc<dyn AnyTool>,
         call: ToolCall,
@@ -378,8 +586,22 @@ impl AgentCore {
         claims: Arc<RwLock<ClaimManager>>,
         public_event_tx: Option<broadcast::Sender<AgentEvent>>,
         mut internal_rx: broadcast::Receiver<InternalAgentEvent>,
+        hooks: crate::hooks::HookRunner,
+        tool_cache: crate::agent::agent::ToolCache,
+        compaction_config: crate::config::agent::CompactionConfig,
+        read_started: u64,
+        skip_pre_hooks: bool,
+        finished: Option<tokio::sync::oneshot::Sender<ToolResult>>,
+        completed: Option<Arc<std::sync::Mutex<Option<ToolResult>>>>,
     ) -> JoinHandle<ToolResult> {
         tokio::spawn(async move {
+            let mut finished = finished;
+            let mut deliver = |result: ToolResult| {
+                if let Some(tx) = finished.take() {
+                    let _ = tx.send(result.clone());
+                }
+                result
+            };
             // Read-only tools are always allowed without permission
             // Sudo mode allows all tools without asking
             // Plan mode is read-only: write-capable tools fall through to the
@@ -391,7 +613,10 @@ impl AgentCore {
             // Non-interactive sessions (headless CLI, HTTP server) have nobody
             // to answer a prompt: deny at once instead of waiting forever
             if !can_run && claims.read().await.is_non_interactive() {
-                return ToolResult::error(headless_denial(&call.tool_name, tool.capabilities()));
+                return deliver(ToolResult::error(headless_denial(
+                    &call.tool_name,
+                    tool.capabilities(),
+                )));
             }
 
             // request permission if needed (|| is short-circuiting, so won't call if can_run is true)
@@ -406,20 +631,79 @@ impl AgentCore {
                 .await
                 {
                     Ok(permission_granted) => permission_granted,
-                    Err(preview_error) => return preview_error, // Return preview error immediately
+                    Err(preview_error) => return deliver(preview_error),
                 };
 
             if !can_run {
-                return ToolResult::denied();
+                return deliver(ToolResult::denied());
+            }
+
+            let cancelled = || ToolResult::error("tool call was cancelled by the user".to_string());
+            if cancel_token.is_cancelled() {
+                return deliver(cancelled());
+            }
+
+            // pre_tool hooks run after the permission checks, so they can
+            // only further deny a call, never allow one that was refused.
+            // Cancelling the call drops the hook future, which kills the
+            // hook's process group.
+            if !skip_pre_hooks {
+                let pre = tokio::select! {
+                    biased;
+                    _ = cancel_token.cancelled() => return cancelled(),
+                    pre = hooks.run_pre_tool(&call.tool_name, &call.parameters, &cancel_token) => pre,
+                };
+                if let Err(reason) = pre {
+                    return deliver(ToolResult::error(reason));
+                }
+            }
+            // Do not start the tool if the call was cancelled meanwhile.
+            if cancel_token.is_cancelled() {
+                return deliver(cancelled());
             }
 
             // Execute tool with cancellation support
-            tokio::select! {
+            let result = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => cancelled(),
                 result = tool.execute_json(call.parameters.clone(), Some(cancel_token.clone())) => result,
-                _ = cancel_token.cancelled() => {
-                    ToolResult::error("tool call was cancelled by the user".to_string())
-                }
+            };
+
+            // Keep the finished result where the caller can find it if the
+            // call is cancelled during cache maintenance or while the
+            // observational post_tool hooks run. It is published to the
+            // caller only after those hooks finish.
+            if let Some(completed) = &completed {
+                *completed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result.clone());
             }
+
+            // The tool has finished: update the caches now, before the
+            // observational post_tool hooks, which may be slow.
+            Self::update_caches_after_exec(
+                &tool_cache,
+                &call,
+                &result,
+                &compaction_config,
+                read_started,
+            )
+            .await;
+
+            // post_tool hooks only observe the finished call.
+            let result_text = result.to_string();
+            tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => {}
+                _ = hooks.run_post_tool(
+                    &call.tool_name,
+                    &call.parameters,
+                    !result.is_success(),
+                    &result_text,
+                    &cancel_token,
+                ) => {}
+            }
+            deliver(result)
         })
     }
 
@@ -540,9 +824,10 @@ fn headless_denial(tool_name: &str, capabilities: &[ToolCapability]) -> String {
         })
         .collect();
     format!(
-        "permission denied (headless; pass --yes to allow): tool '{}' needs {} access, \
+        "{}; pass --yes to allow): tool '{}' needs {} access, \
          and this non-interactive session only runs read-only tools. \
          Do not retry this tool; tell the user it needs --yes.",
+        crate::tools::types::HEADLESS_DENIAL_PREFIX,
         tool_name,
         if needs.is_empty() {
             "elevated".to_string()
@@ -634,6 +919,13 @@ mod tests {
             Arc::new(RwLock::new(claims)),
             None,
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
+            crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
+            crate::config::agent::CompactionConfig::default(),
+            0,
+            false,
+            None,
+            None,
         );
         handle.await.expect("tool execution task panicked")
     }
@@ -690,6 +982,13 @@ mod tests {
             Arc::new(RwLock::new(claims)),
             None,
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
+            crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
+            crate::config::agent::CompactionConfig::default(),
+            0,
+            false,
+            None,
+            None,
         );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let pids = loop {
@@ -793,6 +1092,13 @@ mod tests {
             Arc::new(RwLock::new(plan_mode_claims())),
             Some(event_tx),
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
+            crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
+            crate::config::agent::CompactionConfig::default(),
+            0,
+            false,
+            None,
+            None,
         );
 
         respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Deny).await;
@@ -815,6 +1121,13 @@ mod tests {
             Arc::new(RwLock::new(plan_mode_claims())),
             Some(event_tx),
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
+            crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
+            crate::config::agent::CompactionConfig::default(),
+            0,
+            false,
+            None,
+            None,
         );
 
         respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Allow).await;
@@ -882,6 +1195,13 @@ mod tests {
             Arc::new(RwLock::new(claims)),
             Some(event_tx),
             internal_rx,
+            crate::hooks::HookRunner::disabled(),
+            crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
+            crate::config::agent::CompactionConfig::default(),
+            0,
+            false,
+            None,
+            None,
         );
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
             .await
@@ -1019,6 +1339,7 @@ mod tests {
             )
             .expect("bash tool")])
             .headless_permissions(allow_all)
+            .hooks(crate::hooks::HookRunner::disabled())
             .build();
         let mut events = agent.watch();
         let ctx = agent.tool_ctx.clone();
@@ -1183,5 +1504,758 @@ mod tests {
         };
         assert!(err.contains("tool not found: 'search'"), "{}", err);
         assert!(err.contains("read") && err.contains("ls"), "{}", err);
+    }
+
+    // ---- a read in flight while the read cache is invalidated ----
+
+    #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    struct GatedReadParams {
+        #[allow(dead_code)]
+        files: Vec<serde_json::Value>,
+    }
+
+    /// A `read` that returns only once its gate opens.
+    struct GatedRead {
+        started: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    #[crate::tools::tool(name = "read", description = "A read that waits for a gate")]
+    impl GatedRead {
+        async fn execute(&self, _params: GatedReadParams) -> ToolResult {
+            self.started.notify_one();
+            self.gate.notified().await;
+            ToolResult::success("the file as it was before the edit".to_string())
+        }
+    }
+
+    /// Start a parent `read` that stays in flight; the caller then
+    /// invalidates the cache, opens the gate and looks at what was stored.
+    async fn gated_read_in_flight() -> (
+        crate::agent::agent::ToolCache,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<bool>,
+    ) {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let script = crate::agent::scripted_llm::Script::new(vec![]);
+        let agent = crate::agent::AgentBuilder::with_brain(Box::new(
+            crate::runners::coder::CoderBrain::new(script.client("parent"), "m".to_string()),
+        ))
+        .tools(vec![Box::new(GatedRead {
+            started: started.clone(),
+            gate: gate.clone(),
+        })])
+        .permissions(ClaimManager::with_sudo())
+        .hooks(crate::hooks::HookRunner::disabled())
+        .build();
+        let cache = agent.tool_ctx.tool_cache.clone();
+        let handle = AgentCore::spawn_tool_static(
+            llm_call(
+                "read",
+                serde_json::json!({"files": [{"path": "/some/file"}]}),
+            ),
+            CancellationToken::new(),
+            agent.tool_ctx.clone(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .expect("the read did not start");
+        (cache, gate, handle)
+    }
+
+    async fn finish_the_read(
+        gate: Arc<tokio::sync::Notify>,
+        handle: tokio::task::JoinHandle<bool>,
+    ) {
+        gate.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the read did not finish")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_finished_read_is_cached() {
+        // The control: with no invalidation the result is stored, so the
+        // tests below can tell a store from none.
+        let (cache, gate, handle) = gated_read_in_flight().await;
+        finish_the_read(gate, handle).await;
+        assert_eq!(cache.read_cache.read().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_in_flight_does_not_store_after_an_awaited_invalidation() {
+        let (cache, gate, handle) = gated_read_in_flight().await;
+        cache.invalidate_reads().await;
+        finish_the_read(gate, handle).await;
+        assert!(
+            cache.read_cache.read().await.is_empty(),
+            "a read that started before the invalidation was cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_in_flight_does_not_store_after_a_drop_path_invalidation() {
+        let (cache, gate, handle) = gated_read_in_flight().await;
+        cache.invalidate_reads_now();
+        finish_the_read(gate, handle).await;
+        assert!(
+            cache.read_cache.read().await.is_empty(),
+            "a read that started before the invalidation was cached"
+        );
+    }
+
+    // ---- the cache's own rules ----
+
+    fn fresh_cache() -> crate::agent::agent::ToolCache {
+        crate::agent::agent::ToolCache::new(&Default::default())
+    }
+
+    async fn cache_with_one_entry() -> crate::agent::agent::ToolCache {
+        let cache = fresh_cache();
+        cache
+            .store_read("k".to_string(), "old".to_string(), cache.read_started())
+            .await;
+        assert_eq!(cache.cached_read("k").await.as_deref(), Some("old"));
+        cache
+    }
+
+    #[tokio::test]
+    async fn a_hit_is_not_served_while_a_clear_is_pending() {
+        // An invalidation has moved the generation but its clear has not
+        // happened (it waits for the lock): the entry is still there, and
+        // must not be returned.
+        let cache = cache_with_one_entry().await;
+        cache
+            .read_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(cache.read_cache.read().await.len(), 1);
+        assert_eq!(cache.cached_read("k").await, None);
+    }
+
+    #[tokio::test]
+    async fn an_invalidation_waiting_for_the_lock_already_hides_hits() {
+        let cache = cache_with_one_entry().await;
+        // A reader holds the lock, so the clear has to wait.
+        let held = cache.read_cache.read().await;
+        let waiting = {
+            let cache = cache.clone();
+            tokio::spawn(async move { cache.invalidate_reads().await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while cache.read_started() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the invalidation did not start");
+        assert!(!waiting.is_finished());
+        assert_eq!(held.len(), 1);
+        // While it waits the entry is still there but is not served, and
+        // asking does not wait behind the writer.
+        let hit = tokio::time::timeout(std::time::Duration::from_secs(1), cache.cached_read("k"))
+            .await
+            .expect("a lookup waited behind the invalidation");
+        assert_eq!(hit, None);
+        drop(held);
+        waiting.await.unwrap();
+        assert_eq!(cache.cached_read("k").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_clear_that_could_not_be_scheduled_is_done_by_the_next_store() {
+        let cache = cache_with_one_entry().await;
+        // A reader holds the lock and the invalidation comes from a thread
+        // with no runtime (a drop there): it cannot clear and cannot
+        // schedule a clear, but it must move the generation.
+        let held = cache.read_cache.clone().read_owned().await;
+        let from_a_thread = cache.clone();
+        std::thread::spawn(move || from_a_thread.invalidate_reads_now())
+            .join()
+            .unwrap();
+        drop(held);
+        assert_eq!(cache.read_started(), 1);
+        assert_eq!(cache.read_cache.read().await.len(), 1, "nothing cleared it");
+        assert_eq!(cache.cached_read("k").await, None);
+        cache
+            .store_read("k2".to_string(), "new".to_string(), cache.read_started())
+            .await;
+        // The old entry is gone, the new one is served.
+        assert_eq!(cache.cached_read("k").await, None);
+        assert_eq!(cache.cached_read("k2").await.as_deref(), Some("new"));
+        // A read that started before still cannot store.
+        cache
+            .store_read("k3".to_string(), "late".to_string(), 0)
+            .await;
+        assert_eq!(cache.cached_read("k3").await, None);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_served_or_stored_while_reads_are_suspended() {
+        let cache = cache_with_one_entry().await;
+        cache.suspend_reads();
+        assert_eq!(cache.cached_read("k").await, None);
+        cache
+            .store_read("k2".to_string(), "mid".to_string(), cache.read_started())
+            .await;
+        // Looked at before the cache is cleared again by resuming.
+        assert!(cache.read_cache.read().await.is_empty());
+        cache.resume_reads().await;
+        assert!(cache.read_cache.read().await.is_empty());
+        cache
+            .store_read("k3".to_string(), "after".to_string(), cache.read_started())
+            .await;
+        assert_eq!(cache.cached_read("k3").await.as_deref(), Some("after"));
+    }
+
+    // ---- a subagent stops at a headless refusal ----
+
+    /// Whether the batch of one `write` call in a non-interactive session
+    /// counts as denied.
+    async fn headless_write_counts_as_denied(stop_on_headless_denial: bool) -> bool {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("out.txt");
+        let script = crate::agent::scripted_llm::Script::new(vec![]);
+        let mut claims = ClaimManager::new();
+        claims.non_interactive();
+        let mut agent = crate::agent::AgentBuilder::with_brain(Box::new(
+            crate::runners::coder::CoderBrain::new(script.client("parent"), "m".to_string()),
+        ))
+        .tools(vec![crate::tools::create_tool(
+            "write",
+            Arc::new(FsOperationLog::new()),
+            Arc::new(TodoStorage::new()),
+            &[],
+            &crate::tools::BashToolConfig::default(),
+        )
+        .unwrap()])
+        .permissions(claims)
+        .build();
+        agent.tool_ctx.stop_on_headless_denial = stop_on_headless_denial;
+        let handle = AgentCore::spawn_tool_static(
+            llm_call(
+                "write",
+                serde_json::json!({"files": [{"path": target.to_str().unwrap(), "content": "x"}]}),
+            ),
+            CancellationToken::new(),
+            agent.tool_ctx.clone(),
+        );
+        let denied = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the call did not finish")
+            .unwrap();
+        assert!(!target.exists(), "a headless session must not write");
+        denied
+    }
+
+    #[tokio::test]
+    async fn a_headless_refusal_ends_the_turn_only_for_a_subagent() {
+        // The top-level agent keeps going after a refusal (it is an ordinary
+        // error it can recover from); a subagent's turn ends.
+        assert!(!headless_write_counts_as_denied(false).await);
+        assert!(headless_write_counts_as_denied(true).await);
+    }
+
+    // ---- hooks around tool calls -------------------------------------------
+
+    #[cfg(unix)]
+    fn hooks_from(section: serde_json::Value) -> crate::hooks::HookRunner {
+        let config: crate::config::config::ShaiConfig = serde_json::from_value(serde_json::json!({
+            "providers": [],
+            "selected_provider": 0,
+            "hooks": section,
+        }))
+        .unwrap();
+        crate::hooks::HookRunner::from_config(&config)
+    }
+
+    #[cfg(unix)]
+    fn hook_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    async fn exec_with_hooks(
+        tool: Arc<dyn AnyTool>,
+        call: ToolCall,
+        claims: ClaimManager,
+        hooks: crate::hooks::HookRunner,
+    ) -> ToolResult {
+        let (_internal_tx, internal_rx) = broadcast::channel(16);
+        AgentCore::spawn_tool_exec(
+            tool,
+            call,
+            CancellationToken::new(),
+            Arc::new(RwLock::new(claims)),
+            None,
+            internal_rx,
+            hooks,
+            crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
+            crate::config::agent::CompactionConfig::default(),
+            0,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("tool execution task panicked")
+    }
+
+    #[cfg(unix)]
+    fn bash_touch(marker: &std::path::Path) -> ToolCall {
+        make_call(
+            "bash",
+            serde_json::json!({"command": format!("touch '{}'", marker.display())}),
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_tool_hook_denial_stops_the_tool_and_returns_its_reason() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let hook_ran = dir.path().join("hook-ran");
+        let hook = hook_script(
+            dir.path(),
+            "deny.sh",
+            &format!(
+                "cat > /dev/null; touch '{}'; echo 'bash is blocked today' >&2; exit 1",
+                hook_ran.display()
+            ),
+        );
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            ClaimManager::with_sudo(),
+            hooks_from(serde_json::json!({"pre_tool": [{"command": [hook]}]})),
+        )
+        .await;
+        assert!(result.is_error(), "{result:?}");
+        let text = result.to_string();
+        assert!(text.contains("denied by a pre_tool hook"), "{text}");
+        assert!(text.contains("bash is blocked today"), "{text}");
+        assert!(hook_ran.exists(), "hook should have run");
+        assert!(!marker.exists(), "denied tool must not run");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_tool_hook_allow_lets_the_tool_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let hook = hook_script(dir.path(), "allow.sh", "cat > /dev/null; exit 0");
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            ClaimManager::with_sudo(),
+            hooks_from(serde_json::json!({"pre_tool": [{"command": [hook]}]})),
+        )
+        .await;
+        assert!(result.is_success(), "{result:?}");
+        assert!(marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hooks_run_only_after_permission_and_cannot_grant_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let hook_ran = dir.path().join("hook-ran");
+        let hook = hook_script(
+            dir.path(),
+            "allow.sh",
+            &format!("cat > /dev/null; touch '{}'; exit 0", hook_ran.display()),
+        );
+        let hooks = hooks_from(serde_json::json!({
+            "pre_tool": [{"command": [hook.clone()]}],
+            "post_tool": [{"command": [hook]}],
+        }));
+
+        // Headless without --yes: refused before any hook runs.
+        let mut claims = ClaimManager::new();
+        claims.non_interactive();
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            claims,
+            hooks.clone(),
+        )
+        .await;
+        assert!(result.is_error(), "{result:?}");
+        assert!(!hook_ran.exists(), "hooks must not run for a refused call");
+        assert!(!marker.exists());
+
+        // Plan mode, user denies the prompt: no hook, no tool.
+        let agent_hooks = hooks;
+        let (event_tx, mut event_rx) = broadcast::channel(16);
+        let (internal_tx, internal_rx) = broadcast::channel(16);
+        let handle = AgentCore::spawn_tool_exec(
+            make_tool("bash"),
+            bash_touch(&marker),
+            CancellationToken::new(),
+            Arc::new(RwLock::new(plan_mode_claims())),
+            Some(event_tx),
+            internal_rx,
+            agent_hooks,
+            crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
+            crate::config::agent::CompactionConfig::default(),
+            0,
+            false,
+            None,
+            None,
+        );
+        respond_to_permission_request(&mut event_rx, &internal_tx, PermissionResponse::Deny).await;
+        let result = handle.await.expect("tool execution task panicked");
+        assert!(result.is_denied(), "{result:?}");
+        assert!(!hook_ran.exists(), "hooks must not run for a denied call");
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_tool_hook_observes_the_result_without_changing_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let out = dir.path().join("post.json");
+        let hook = hook_script(
+            dir.path(),
+            "post.sh",
+            &format!("cat > '{}'; exit 9", out.display()),
+        );
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            ClaimManager::with_sudo(),
+            hooks_from(serde_json::json!({"post_tool": [{"command": [hook]}]})),
+        )
+        .await;
+        assert!(result.is_success(), "{result:?}");
+        assert!(marker.exists());
+        let event: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(event["event"], "post_tool");
+        assert_eq!(event["tool"], "bash");
+        assert_eq!(event["is_error"], false);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_denied_pre_tool_hook_skips_post_tool_hooks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let post_ran = dir.path().join("post-ran");
+        let deny = hook_script(dir.path(), "deny.sh", "cat > /dev/null; exit 1");
+        let post = hook_script(
+            dir.path(),
+            "post.sh",
+            &format!("cat > /dev/null; touch '{}'", post_ran.display()),
+        );
+        let result = exec_with_hooks(
+            make_tool("bash"),
+            bash_touch(&marker),
+            ClaimManager::with_sudo(),
+            hooks_from(serde_json::json!({
+                "pre_tool": [{"command": [deny]}],
+                "post_tool": [{"command": [post]}],
+            })),
+        )
+        .await;
+        assert!(result.is_error(), "{result:?}");
+        assert!(!marker.exists());
+        assert!(
+            !post_ran.exists(),
+            "post_tool must not run for a call that never ran"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_during_a_slow_pre_tool_hook_aborts_it_and_skips_the_tool() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let pidfile = dir.path().join("hook.pid");
+        let hook = hook_script(
+            dir.path(),
+            "slow.sh",
+            &format!("echo $$ > '{}'; sleep 60", pidfile.display()),
+        );
+        let cancel = CancellationToken::new();
+        let (_internal_tx, internal_rx) = broadcast::channel(16);
+        let handle = AgentCore::spawn_tool_exec(
+            make_tool("bash"),
+            bash_touch(&marker),
+            cancel.clone(),
+            Arc::new(RwLock::new(ClaimManager::with_sudo())),
+            None,
+            internal_rx,
+            hooks_from(serde_json::json!({"pre_tool": [{"command": [hook], "timeout_ms": 30000}]})),
+            crate::agent::agent::ToolCache::new(&crate::config::agent::CompactionConfig::default()),
+            crate::config::agent::CompactionConfig::default(),
+            0,
+            false,
+            None,
+            None,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pid = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "hook never started");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let _cleanup = crate::tools::test_proc::KillRecorded(vec![pid]);
+        let started = std::time::Instant::now();
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("cancelled hook did not stop promptly")
+            .expect("tool execution task panicked");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "cancellation was not prompt"
+        );
+        assert!(result.is_error(), "{result:?}");
+        assert!(
+            result.to_string().contains("cancelled"),
+            "{}",
+            result.to_string()
+        );
+        assert!(!marker.exists(), "tool ran after cancellation");
+        let gone_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::tools::test_proc::process_is_alive(pid) {
+            assert!(
+                std::time::Instant::now() < gone_by,
+                "hook process {pid} survived cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_a_cached_call_during_its_pre_tool_hook_does_not_report_success() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pidfile = dir.path().join("hook.pid");
+        let started_flag = dir.path().join("hook-started");
+        let hook = hook_script(
+            dir.path(),
+            "slow.sh",
+            &format!(
+                "touch '{}'; echo $$ > '{}'; sleep 60",
+                started_flag.display(),
+                pidfile.display()
+            ),
+        );
+        let mut agent = crate::agent::AgentBuilder::with_brain(Box::new(IdleBrain))
+            .tools(vec![create_tool(
+                "bash",
+                Arc::new(FsOperationLog::new()),
+                Arc::new(TodoStorage::new()),
+                &[],
+                &crate::tools::BashToolConfig::default(),
+            )
+            .expect("bash tool")])
+            .headless_permissions(true)
+            .hooks(hooks_from(serde_json::json!({
+                "pre_tool": [{"command": [hook], "timeout_ms": 30000}]
+            })))
+            .build();
+        let mut events = agent.watch();
+        let ctx = agent.tool_ctx.clone();
+        let command = "echo cached-cancel";
+
+        // First call populates the cache. The slow hook would block it, so
+        // seed the cache directly instead.
+        ctx.tool_cache
+            .command_cache
+            .write()
+            .await
+            .push((command.to_string(), "cached-cancel\n".to_string()));
+
+        let cancel = CancellationToken::new();
+        let handle = AgentCore::spawn_tool_static(
+            llm_call("bash", serde_json::json!({ "command": command })),
+            cancel.clone(),
+            ctx.clone(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pid: i32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "hook never started");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let _ = &started_flag;
+        let _cleanup = crate::tools::test_proc::KillRecorded(vec![pid]);
+        cancel.cancel();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("cached call did not finish after cancellation");
+        let result = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await {
+                Ok(Ok(AgentEvent::ToolCallCompleted { result, .. })) => break result,
+                Ok(Ok(_)) => continue,
+                other => panic!("no completion event: {other:?}"),
+            }
+        };
+        assert!(
+            result.is_error(),
+            "cached call reported success after cancellation: {result:?}"
+        );
+        assert!(
+            result.to_string().contains("cancelled"),
+            "{}",
+            result.to_string()
+        );
+    }
+
+    /// Build an agent whose bash tool runs under the given hooks.
+    #[cfg(unix)]
+    fn agent_with_hooks(hooks: crate::hooks::HookRunner) -> crate::agent::AgentCore {
+        crate::agent::AgentBuilder::with_brain(Box::new(IdleBrain))
+            .tools(vec![create_tool(
+                "bash",
+                Arc::new(FsOperationLog::new()),
+                Arc::new(TodoStorage::new()),
+                &[],
+                &crate::tools::BashToolConfig::default(),
+            )
+            .expect("bash tool")])
+            .headless_permissions(true)
+            .hooks(hooks)
+            .build()
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid(pidfile: &std::path::Path) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(pidfile) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "hook never started");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_phase_waits_for_slow_post_tool_hooks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let started = dir.path().join("post-started");
+        let done = dir.path().join("post-done");
+        let hook = hook_script(
+            dir.path(),
+            "slow-post.sh",
+            &format!(
+                "cat > /dev/null; touch '{}'; sleep 1; touch '{}'",
+                started.display(),
+                done.display()
+            ),
+        );
+        let mut agent = agent_with_hooks(hooks_from(serde_json::json!({
+            "post_tool": [{"command": [hook], "timeout_ms": 30000}]
+        })));
+        let mut events = agent.watch();
+        let handle = AgentCore::spawn_tool_static(
+            llm_call(
+                "bash",
+                serde_json::json!({"command": format!("touch '{}'", marker.display())}),
+            ),
+            CancellationToken::new(),
+            agent.tool_ctx.clone(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(20), handle)
+            .await
+            .expect("tool phase did not finish")
+            .expect("tool phase panicked");
+        assert!(marker.exists(), "tool did not run");
+        assert!(started.exists(), "post_tool hook did not start");
+        assert!(
+            done.exists(),
+            "tool phase returned before the slow post_tool hook finished"
+        );
+        let result = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await {
+                Ok(Ok(AgentEvent::ToolCallCompleted { result, .. })) => break result,
+                Ok(Ok(_)) => continue,
+                other => panic!("no completion event: {other:?}"),
+            }
+        };
+        assert!(result.is_success(), "{result:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_during_post_tool_hooks_keeps_the_completed_result() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let marker = dir.path().join("tool-ran");
+        let pidfile = dir.path().join("post.pid");
+        let hook = hook_script(
+            dir.path(),
+            "slow-post.sh",
+            &format!(
+                "cat > /dev/null; echo $$ > '{}'; sleep 60",
+                pidfile.display()
+            ),
+        );
+        let mut agent = agent_with_hooks(hooks_from(serde_json::json!({
+            "post_tool": [{"command": [hook], "timeout_ms": 60000}]
+        })));
+        let mut events = agent.watch();
+        let cancel = CancellationToken::new();
+        let handle = AgentCore::spawn_tool_static(
+            llm_call(
+                "bash",
+                serde_json::json!({"command": format!("touch '{}'; echo tool-output-ok", marker.display())}),
+            ),
+            cancel.clone(),
+            agent.tool_ctx.clone(),
+        );
+        let pid = wait_for_pid(&pidfile).await;
+        let _cleanup = crate::tools::test_proc::KillRecorded(vec![pid]);
+        assert!(
+            marker.exists(),
+            "tool did not run before its post_tool hook"
+        );
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("tool phase did not finish after cancellation")
+            .expect("tool phase panicked");
+        let result = loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await {
+                Ok(Ok(AgentEvent::ToolCallCompleted { result, .. })) => break result,
+                Ok(Ok(_)) => continue,
+                other => panic!("no completion event: {other:?}"),
+            }
+        };
+        assert!(
+            result.is_success(),
+            "cancelling during post_tool hooks rewrote the completed result: {result:?}"
+        );
+        assert!(result.to_string().contains("tool-output-ok"), "{result:?}");
+        let gone_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::tools::test_proc::process_is_alive(pid) {
+            assert!(
+                std::time::Instant::now() < gone_by,
+                "post_tool hook process {pid} survived cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 }

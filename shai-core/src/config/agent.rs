@@ -40,6 +40,31 @@ pub struct AgentTools {
     /// Limits for the built-in bash tool (default / max timeout).
     #[serde(default)]
     pub bash: BashToolConfig,
+    /// Limits for subagents started with the `task` tool.
+    #[serde(default)]
+    pub task: TaskToolConfig,
+}
+
+/// Subagent limits. Nested under `AgentConfig.tools.task`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskToolConfig {
+    /// Subagents (blocking and background) that may run at the same time
+    /// in one session. Over this, a `task` call is refused. 1 to 16;
+    /// default 4.
+    #[serde(default = "default_max_running_subagents")]
+    pub max_running: usize,
+}
+
+impl Default for TaskToolConfig {
+    fn default() -> Self {
+        Self {
+            max_running: default_max_running_subagents(),
+        }
+    }
+}
+
+fn default_max_running_subagents() -> usize {
+    crate::tools::task::DEFAULT_MAX_RUNNING
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +104,29 @@ pub struct CompactionConfig {
     /// Default exclusion patterns for the find tool (substrings matched against file paths)
     #[serde(default = "default_find_exclude_patterns")]
     pub find_exclude_patterns: Vec<String>,
+    /// Enable automatic LLM summarization near the context limit and on
+    /// provider context-overflow errors (hard off switch when false).
+    #[serde(default = "default_true")]
+    pub auto_summarize: bool,
+    /// Model context window in tokens. Required for threshold-based automatic
+    /// summarization; manual `/compact` still works when unset.
+    #[serde(default)]
+    pub max_context_tokens: Option<usize>,
+    /// Trigger automatic summarization once estimated context reaches this
+    /// percentage of `max_context_tokens` (50..=95, default 80).
+    #[serde(default = "default_summarize_threshold_percent")]
+    pub summarize_threshold_percent: u8,
+    /// Token budget for the recent conversation tail kept verbatim when
+    /// summarizing (capped at 40% of `max_context_tokens` when set).
+    #[serde(default = "default_keep_recent_tokens")]
+    pub keep_recent_tokens: usize,
+    /// Optional role name from `roles` used to run summarization instead of
+    /// the current session model. Fails closed if misconfigured.
+    #[serde(default)]
+    pub summarize_role: Option<String>,
+    /// Wall-clock timeout in seconds for an LLM summarization run.
+    #[serde(default = "default_summarize_timeout_secs")]
+    pub summarize_timeout_secs: u64,
 }
 
 impl Default for CompactionConfig {
@@ -91,8 +139,26 @@ impl Default for CompactionConfig {
             max_trace_chars: 85000,
             max_cached_reads: 100,
             find_exclude_patterns: default_find_exclude_patterns(),
+            auto_summarize: true,
+            max_context_tokens: None,
+            summarize_threshold_percent: default_summarize_threshold_percent(),
+            keep_recent_tokens: default_keep_recent_tokens(),
+            summarize_role: None,
+            summarize_timeout_secs: default_summarize_timeout_secs(),
         }
     }
+}
+
+fn default_summarize_threshold_percent() -> u8 {
+    80
+}
+
+fn default_keep_recent_tokens() -> usize {
+    20_000
+}
+
+fn default_summarize_timeout_secs() -> u64 {
+    120
 }
 
 fn default_max_cached_reads() -> usize {
@@ -276,6 +342,8 @@ fn deserialize_agent_shape(
         .map_err(|error| agent_config_load_error(path, describe_shape_error(value, &error)))?;
     validate_builtin_tool_names(&agent.tools)
         .map_err(|reason| agent_config_load_error(path, reason))?;
+    validate_compaction_config(&agent.compaction)
+        .map_err(|reason| agent_config_load_error(path, reason))?;
     Ok(agent)
 }
 
@@ -339,7 +407,26 @@ fn validate_agent_shape(value: &serde_json::Value) -> Result<(), String> {
     }
     let agent = serde_path_to_error::deserialize::<_, AgentConfig>(&value)
         .map_err(|error| describe_shape_error(&value, &error))?;
-    validate_builtin_tool_names(&agent.tools)
+    validate_builtin_tool_names(&agent.tools)?;
+    validate_compaction_config(&agent.compaction)
+}
+
+fn validate_compaction_config(compaction: &CompactionConfig) -> Result<(), String> {
+    if compaction.max_context_tokens == Some(0) {
+        return Err("compaction.max_context_tokens must be greater than 0".to_string());
+    }
+    if !(50..=95).contains(&compaction.summarize_threshold_percent) {
+        return Err("compaction.summarize_threshold_percent must be between 50 and 95".to_string());
+    }
+    if compaction.summarize_timeout_secs == 0 || compaction.summarize_timeout_secs > 3600 {
+        return Err("compaction.summarize_timeout_secs must be between 1 and 3600".to_string());
+    }
+    if let Some(role) = &compaction.summarize_role {
+        if role.trim().is_empty() {
+            return Err("compaction.summarize_role must not be empty".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Field names of [`AgentConfig`] and of the structs and enums nested in it.
@@ -370,10 +457,18 @@ const AGENT_SCHEMA_FIELDS: &[&str] = &[
     "max_trace_chars",
     "max_cached_reads",
     "find_exclude_patterns",
+    "auto_summarize",
+    "max_context_tokens",
+    "summarize_threshold_percent",
+    "keep_recent_tokens",
+    "summarize_role",
+    "summarize_timeout_secs",
     "timeout_secs",
     "commands",
     "default_timeout_secs",
     "max_timeout_secs",
+    "task",
+    "max_running",
     "config",
     "enabled_tools",
     "excluded_tools",
@@ -550,6 +645,7 @@ impl Default for AgentTools {
             builtin_excluded: Vec::new(),
             mcp: HashMap::new(),
             bash: BashToolConfig::default(),
+            task: TaskToolConfig::default(),
         }
     }
 }
@@ -746,7 +842,7 @@ impl AgentConfig {
                 if has_explicit_provider {
                     crate::config::roles::PrimaryConfigError::policy_source(raw)
                 } else {
-                    ShaiConfig::primary_from(raw)
+                    ShaiConfig::primary_from_live_load(raw)
                 }
             }
         };
@@ -2013,5 +2109,70 @@ mod builtin_tool_name_validation_tests {
             !message.contains("bogus"),
             "must not echo file value: {message}"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_running_defaults_to_four_and_reads_from_the_config() {
+        let tools: AgentTools = serde_json::from_str(r#"{"builtin": ["*"]}"#).unwrap();
+        assert_eq!(tools.task.max_running, 4);
+        let tools: AgentTools =
+            serde_json::from_str(r#"{"builtin": ["*"], "task": {"max_running": 2}}"#).unwrap();
+        assert_eq!(tools.task.max_running, 2);
+        assert_eq!(AgentTools::default().task, TaskToolConfig::default());
+    }
+
+    #[test]
+    fn a_wrong_task_setting_is_named_by_its_path() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"name":"a","description":"d","llm_provider":{"provider":"openai","env_vars":{},"model":"m","tool_method":"FunctionCall"},"tools":{"builtin":["*"],"task":{"max_running":"sk-test-FAKE-0000"}}}"#,
+        )
+        .unwrap();
+        let err = deserialize_agent_shape(&value, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tools.task.max_running"), "{err}");
+        assert!(!err.contains("<entry>"), "{err}");
+        assert!(!err.contains("sk-test-FAKE-0000"), "{err}");
+    }
+
+    #[test]
+    fn validate_compaction_config_bounds_and_defaults() {
+        let base = serde_json::json!({
+            "name": "coder",
+            "description": "test"
+        });
+        assert!(validate_agent_shape(&base).is_ok());
+
+        for bad in [
+            serde_json::json!({"name": "c", "description": "d", "compaction": {"max_context_tokens": 0}}),
+            serde_json::json!({"name": "c", "description": "d", "compaction": {"summarize_threshold_percent": 49}}),
+            serde_json::json!({"name": "c", "description": "d", "compaction": {"summarize_threshold_percent": 96}}),
+            serde_json::json!({"name": "c", "description": "d", "compaction": {"summarize_timeout_secs": 0}}),
+            serde_json::json!({"name": "c", "description": "d", "compaction": {"summarize_role": "   "}}),
+        ] {
+            assert!(
+                validate_agent_shape(&bad).is_err(),
+                "expected invalid compaction config to fail: {bad}"
+            );
+        }
+
+        let valid = serde_json::json!({
+            "name": "c",
+            "description": "d",
+            "compaction": {
+                "auto_summarize": true,
+                "max_context_tokens": 128000,
+                "summarize_threshold_percent": 80,
+                "keep_recent_tokens": 20000,
+                "summarize_role": "summary",
+                "summarize_timeout_secs": 120
+            }
+        });
+        assert!(validate_agent_shape(&valid).is_ok());
     }
 }

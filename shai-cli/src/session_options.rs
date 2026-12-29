@@ -462,6 +462,44 @@ impl SessionOptions {
         self.prewalk.as_ref()
     }
 
+    /// Let go of a prewalk handoff the agent gave up because the user
+    /// switched the session model with `/model`.
+    pub fn forget_cancelled_prewalk(&mut self) {
+        if self
+            .prewalk
+            .as_ref()
+            .is_some_and(|prewalk| prewalk.is_spent() && !prewalk.has_switched())
+        {
+            self.prewalk = None;
+            self.announced = None;
+        }
+    }
+
+    /// Give up a prewalk handoff still to come that this session holds,
+    /// because the user switched the session model with `/model`.
+    ///
+    /// The agent gives up a handoff it holds itself; this also covers a
+    /// handoff the current agent could not be armed with, which would
+    /// otherwise be armed on a later agent. Returns true if this call gave
+    /// the handoff up.
+    pub fn cancel_pending_prewalk(&mut self) -> bool {
+        let cancelled = self
+            .prewalk
+            .as_ref()
+            .is_some_and(|prewalk| prewalk.cancel());
+        if cancelled {
+            self.prewalk = None;
+            self.announced = None;
+        } else {
+            // A handoff that was already taken, but whose switch failed, is
+            // spent without having switched: let go of it too, so a later
+            // agent does not report it as already tried after the user's
+            // choice.
+            self.forget_cancelled_prewalk();
+        }
+        cancelled
+    }
+
     /// Start the prewalk trigger over, keeping the one-shot latch.
     ///
     /// Call this before starting the agent that will load a restored
@@ -1919,5 +1957,29 @@ mod tests {
             other => panic!("an invalid setting must be rejected, got {other:?}"),
         }
         assert_eq!(snapshot_model(&options), "old");
+    }
+
+    #[tokio::test]
+    async fn a_switch_lets_go_of_a_handoff_that_was_taken_but_failed_to_switch() {
+        let cfg = config(Some(URL_A), "");
+        let mut options = SessionOptions::resolve_from(Some("cheap"), false, Ok(&cfg)).unwrap();
+        let handoff = options.prewalk.clone().expect("a handoff to come");
+        // An agent takes the handoff and its brain then fails to switch.
+        test_support::hand_off(&handoff, false).await;
+        assert!(handoff.is_spent() && !handoff.has_switched());
+
+        // The user switches the model with /model.
+        assert!(!options.cancel_pending_prewalk());
+        assert!(options.prewalk().is_none(), "the spent handoff is let go");
+
+        // A later agent is not told that the handoff was already tried.
+        let mut next = agent(&[]);
+        let notice = options.arm_prewalk(&mut next);
+        assert!(
+            !notice
+                .as_deref()
+                .is_some_and(|n| n.contains("already tried")),
+            "{notice:?}"
+        );
     }
 }

@@ -37,6 +37,14 @@ pub enum InternalAgentEvent {
     },
     /// All tools completed execution
     ToolsCompleted { any_denied: bool },
+    /// Post-edit verification of `edited_files` ran to its end: its
+    /// diagnostics, if any. `run_id` tells the agent whether this is the run
+    /// it waits for. A cancelled run reports nothing
+    VerificationCompleted {
+        run_id: u64,
+        edited_files: Vec<String>,
+        diagnostics: Option<String>,
+    },
     /// An advisor review finished: a note, nothing to say, or why it failed
     AdvisorCompleted {
         review_id: u64,
@@ -51,6 +59,16 @@ pub enum InternalAgentEvent {
     PermissionResponseReceived {
         request_id: String,
         response: PermissionResponse,
+    },
+    /// LLM context compaction finished (auto, overflow, or manual)
+    CompactionCompleted {
+        run_id: u64,
+        trigger: crate::runners::compacter::CompactionTrigger,
+        tokens_before: usize,
+        outcome: Result<
+            crate::runners::compacter::SummarizeSuccess,
+            crate::runners::compacter::SummarizeFailure,
+        >,
     },
 }
 
@@ -111,6 +129,18 @@ pub enum AgentEvent {
     },
     /// The session continues on another model (see `agent::prewalk`)
     ModelSwitched { provider: String, model: String },
+    /// The user switched the session model with `/model`. Carries provider
+    /// and model names only, never credentials.
+    SessionModelChanged {
+        provider: String,
+        model: String,
+        /// What the session ran on before, if known.
+        previous: Option<crate::config::model_switch::SessionModel>,
+        /// Role the switch was asked for through, if any.
+        role: Option<String>,
+        /// A prewalk handoff still to come was given up.
+        prewalk_cancelled: bool,
+    },
     /// The session's advisor left a note for the agent's next step
     AdvisorNote {
         severity: crate::advisor::Severity,
@@ -118,6 +148,27 @@ pub enum AgentEvent {
     },
     /// An advisor review failed; `disabled` when the advisor gave up for good
     AdvisorFailed { error: String, disabled: bool },
+    /// Something about subagents the user should know, such as a project
+    /// agent being loaded (see `tools::task`)
+    SubagentsNotice { notice: String },
+    /// Conversation history was summarized by an LLM to save context space.
+    /// Never carries summary text or transcript excerpts.
+    ContextSummarized {
+        trigger: crate::runners::compacter::CompactionTrigger,
+        messages_before: usize,
+        messages_after: usize,
+        tokens_before: usize,
+        tokens_after_estimate: usize,
+        /// Redacted `<provider>/<model>` (plus optional role) label.
+        summarizer: String,
+    },
+    /// LLM summarization was attempted and did not update the conversation.
+    /// Never carries raw provider error bodies or summary text.
+    ContextSummarizeFailed {
+        trigger: crate::runners::compacter::CompactionTrigger,
+        /// Redacted, length-bounded reason.
+        reason: String,
+    },
 }
 
 /// Types of user input that an agent can request
@@ -308,6 +359,22 @@ impl std::fmt::Debug for AgentEvent {
                 .field("provider", provider)
                 .field("model", model)
                 .finish(),
+            AgentEvent::SessionModelChanged {
+                provider,
+                model,
+                previous,
+                role,
+                prewalk_cancelled,
+            } => {
+                use crate::config::model_switch::redact;
+                f.debug_struct("SessionModelChanged")
+                    .field("provider", &redact(provider))
+                    .field("model", &redact(model))
+                    .field("previous", previous)
+                    .field("role", &role.as_deref().map(redact))
+                    .field("prewalk_cancelled", prewalk_cancelled)
+                    .finish()
+            }
             AgentEvent::AdvisorNote { severity, note } => f
                 .debug_struct("AdvisorNote")
                 .field("severity", severity)
@@ -318,6 +385,35 @@ impl std::fmt::Debug for AgentEvent {
                 .field("error", error)
                 .field("disabled", disabled)
                 .finish(),
+            AgentEvent::SubagentsNotice { notice } => f
+                .debug_struct("SubagentsNotice")
+                .field("notice", notice)
+                .finish(),
+            AgentEvent::ContextSummarized {
+                trigger,
+                messages_before,
+                messages_after,
+                tokens_before,
+                tokens_after_estimate,
+                summarizer,
+            } => {
+                use crate::config::model_switch::redact;
+                f.debug_struct("ContextSummarized")
+                    .field("trigger", trigger)
+                    .field("messages_before", messages_before)
+                    .field("messages_after", messages_after)
+                    .field("tokens_before", tokens_before)
+                    .field("tokens_after_estimate", tokens_after_estimate)
+                    .field("summarizer", &redact(summarizer))
+                    .finish()
+            }
+            AgentEvent::ContextSummarizeFailed { trigger, reason } => {
+                use crate::runners::compacter::summarize::bound_reason;
+                f.debug_struct("ContextSummarizeFailed")
+                    .field("trigger", trigger)
+                    .field("reason", &bound_reason(reason, &[]))
+                    .finish()
+            }
         }
     }
 }

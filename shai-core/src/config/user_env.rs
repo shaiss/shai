@@ -18,6 +18,7 @@ pub(in crate::config) const SNAPSHOTTED_KEYS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "MISTRAL_API_KEY",
     "OPENROUTER_API_KEY",
+    "ORCAROUTER_API_KEY",
 ];
 
 static USER_ENV: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
