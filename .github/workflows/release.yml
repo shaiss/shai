@@ -196,15 +196,49 @@ jobs:
           done
           sha256sum shai-linux-x86_64 shai-linux-aarch64 shai-macos-x86_64 shai-macos-aarch64 shai-windows-x86_64.exe | tee SHA256SUMS
           NOTES="shaiss/shai ${TAG} at ${SHA}"
-          if gh release view -R "$GITHUB_REPOSITORY" "$TAG" >/dev/null 2>&1; then
-            is_draft=$(gh release view -R "$GITHUB_REPOSITORY" "$TAG" --json isDraft --jq .isDraft)
-            if [ "$is_draft" != "true" ]; then
+          if ! releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases"); then
+            echo "failed to look up releases for $TAG; a human must inspect or delete any draft before retrying" >&2
+            exit 1
+          fi
+          if ! recovery=$(printf '%s\n' "$releases" | jq -rs --arg tag "$TAG" --arg notes "$NOTES" '
+            if length == 0 then error("empty release response") else . end
+            | if all(.[]; type == "array") then add else error("invalid release response") end
+            | if all(.[]; type == "object" and (.tag_name | type) == "string") then .
+              else error("invalid release") end
+            | map(select(.tag_name == $tag))
+            | if length == 0 then "none"
+              elif any(.[]; .draft != true) then "published"
+              elif length == 1 then .[0]
+                | if (.author.login? == "github-actions[bot]") and (.body == $notes)
+                     and ((.id | type) == "number") and (.id > 0) and ((.id | floor) == .id)
+                  then "delete \(.id)"
+                  else "refuse"
+                  end
+              else "refuse"
+              end
+          '); then
+            echo "failed to read releases for $TAG; a human must inspect or delete any draft before retrying" >&2
+            exit 1
+          fi
+          case "$recovery" in
+            none)
+              ;;
+            published)
               echo "release $TAG already exists; refusing to overwrite" >&2
               exit 1
-            fi
-            # Recreate an unpublished draft left by an interrupted run; keep the tag.
-            gh release delete -R "$GITHUB_REPOSITORY" "$TAG" --yes
-          fi
+              ;;
+            delete*)
+              # Deleting the draft release by ID keeps the tag.
+              if ! gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/${recovery#delete }"; then
+                echo "failed to delete draft release for $TAG; a human must inspect or delete the draft before retrying" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "cannot safely replace existing draft releases for $TAG; a human must inspect or delete the draft before retrying" >&2
+              exit 1
+              ;;
+          esac
           gh release create -R "$GITHUB_REPOSITORY" "$TAG" \
             --title "$TAG" \
             --notes "$NOTES" \
