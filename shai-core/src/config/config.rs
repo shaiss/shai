@@ -1,4 +1,5 @@
 use super::advisor::AdvisorConfig;
+use super::hooks::HooksConfig;
 use super::lenient::Lenient;
 use super::prewalk::PrewalkConfig;
 use super::roles::RolesConfig;
@@ -29,6 +30,84 @@ fn restore_env_vars(applied: &mut Vec<(String, Option<OsString>)>) {
             Some(value) => std::env::set_var(&name, value),
             None => std::env::remove_var(&name),
         }
+    }
+}
+
+/// Undo every provider export, for tests that simulate one.
+#[cfg(test)]
+pub(crate) fn undo_provider_exports_for_tests() {
+    let mut applied = APPLIED_ENV_VARS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    restore_env_vars(&mut applied);
+}
+
+/// For every variable a provider export wrote, the value it had before the
+/// first write (`None` if it was unset).
+pub(crate) type ProviderExportHistory = Vec<(String, Option<OsString>)>;
+
+/// The process environment together with the provider-export history (for
+/// every variable a provider export wrote, the value it had before the first
+/// write, `None` if it was unset), both
+/// read while the export lock is held, so a provider switch cannot land
+/// between the two reads.
+pub(crate) fn env_snapshot_before_provider_exports(
+) -> (Vec<(OsString, OsString)>, ProviderExportHistory) {
+    let applied = APPLIED_ENV_VARS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let mut seen: Vec<(String, Option<OsString>)> = Vec::new();
+    for (name, previous) in applied.iter() {
+        if !seen
+            .iter()
+            .any(|(known, _)| env_map_key(known) == env_map_key(name))
+        {
+            seen.push((name.clone(), previous.clone()));
+        }
+    }
+    (env, seen)
+}
+
+/// The process environment and the provider-export history, read together
+/// under the export lock.
+pub(crate) struct StartupEnvSnapshot {
+    env: Vec<(OsString, OsString)>,
+    exports: ProviderExportHistory,
+}
+
+impl StartupEnvSnapshot {
+    pub(crate) fn capture() -> Self {
+        let (env, exports) = env_snapshot_before_provider_exports();
+        Self { env, exports }
+    }
+
+    fn key_eq(a: &str, b: &str) -> bool {
+        env_map_key(a) == env_map_key(b)
+    }
+
+    /// The value `name` had before any provider export. When no provider
+    /// export wrote `name`, this is the value in the captured environment.
+    pub(crate) fn user_var(&self, name: &str) -> Option<OsString> {
+        match self
+            .exports
+            .iter()
+            .find(|(written, _)| Self::key_eq(written, name))
+        {
+            Some((_, previous)) => previous.clone(),
+            None => self
+                .env
+                .iter()
+                .find(|(known, _)| Self::key_eq(&known.to_string_lossy(), name))
+                .map(|(_, value)| value.clone()),
+        }
+    }
+
+    /// True when a provider export wrote `name`.
+    pub(crate) fn provider_wrote(&self, name: &str) -> bool {
+        self.exports
+            .iter()
+            .any(|(written, _)| Self::key_eq(written, name))
     }
 }
 
@@ -71,6 +150,8 @@ pub struct ShaiConfig {
     pub advisor: Lenient<AdvisorConfig>,
     /// Keeping secrets out of provider requests, see [`crate::config::secrets`].
     pub secrets: Lenient<SecretsConfig>,
+    /// Hooks around tool calls, see [`crate::config::hooks`].
+    pub hooks: Lenient<HooksConfig>,
 }
 
 // Reading and writing are spelled out instead of derived for the sake of the
@@ -94,6 +175,7 @@ impl Serialize for ShaiConfig {
         }
         self.advisor.section().write("advisor", &mut map)?;
         self.secrets.section().write("secrets", &mut map)?;
+        self.hooks.section().write("hooks", &mut map)?;
         map.end()
     }
 }
@@ -131,6 +213,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                 let mut anonymous_fallback: Option<Option<String>> = None;
                 let mut advisor = Lenient::unset();
                 let mut secrets = Lenient::unset();
+                let mut hooks = Lenient::unset();
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -158,6 +241,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                         "prewalk" => prewalk.section_mut().push(map.next_value()?),
                         "advisor" => advisor.section_mut().push(map.next_value()?),
                         "secrets" => secrets.section_mut().push(map.next_value()?),
+                        "hooks" => hooks.section_mut().push(map.next_value()?),
                         _ => {
                             map.next_value::<IgnoredAny>()?;
                         }
@@ -174,6 +258,7 @@ impl<'de> Deserialize<'de> for ShaiConfig {
                     anonymous_fallback: anonymous_fallback.flatten(),
                     advisor,
                     secrets,
+                    hooks,
                 })
             }
         }
@@ -201,6 +286,8 @@ impl ShaiConfig {
         // Scrubbing can only be turned off by the user's own file, and not
         // by a provider entry that would export the variable that does it.
         config.secrets = Lenient::unset();
+        // Hooks run programs: only the user's own file may define them.
+        config.hooks = Lenient::unset();
         for provider in &mut config.providers {
             provider
                 .env_vars
@@ -265,12 +352,11 @@ impl ShaiConfig {
 
     pub fn config_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         let config_dir = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
-            .or_else(|_| {
-                dirs::home_dir()
-                    .map(|home| home.join(".config"))
-                    .ok_or("Could not find home directory")
-            })?;
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+            .ok_or("Could not find home directory")?;
 
         let shai_config_dir = config_dir.join("shai");
         std::fs::create_dir_all(&shai_config_dir)?;
@@ -280,12 +366,11 @@ impl ShaiConfig {
 
     pub(crate) fn legacy_config_path() -> Result<PathBuf, Box<dyn std::error::Error>> {
         let config_dir = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|dir| !dir.is_empty())
             .map(PathBuf::from)
-            .or_else(|_| {
-                dirs::home_dir()
-                    .map(|home| home.join(".config"))
-                    .ok_or("Could not find home directory")
-            })?;
+            .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
+            .ok_or("Could not find home directory")?;
 
         Ok(config_dir.join("shai").join("auth.config"))
     }
@@ -758,6 +843,7 @@ impl Default for ShaiConfig {
             anonymous_fallback: None,
             advisor: Lenient::unset(),
             secrets: Lenient::unset(),
+            hooks: Lenient::unset(),
         }
     }
 }
@@ -900,6 +986,7 @@ mod tests {
             anonymous_fallback: None,
             advisor: Lenient::unset(),
             secrets: Lenient::unset(),
+            hooks: Lenient::unset(),
         };
         config.add_provider(
             provider.to_string(),

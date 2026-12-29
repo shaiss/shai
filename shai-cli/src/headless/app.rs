@@ -15,6 +15,18 @@ use shai_core::runners::coder::coder::CoderBrain;
 use shai_core::runners::searcher::searcher::SearcherBrain;
 use shai_llm::LlmClient;
 
+/// Hooks for a headless agent, pinned to the startup snapshot when one was
+/// recorded so `build` does not read the auth file again.
+fn hooks_from_startup(
+    startup: Option<Result<&ShaiConfig, &shai_core::config::roles::PrimaryConfigError>>,
+    loaded: &ShaiConfig,
+) -> shai_core::hooks::HookRunner {
+    match startup {
+        Some(primary) => shai_core::agent::builder::hooks_from_primary_result(primary),
+        None => shai_core::hooks::HookRunner::from_config(loaded),
+    }
+}
+
 /// Finish a headless agent. Nobody can answer a permission prompt here, so
 /// read-only tools run and every other tool is denied immediately, unless
 /// `yes` (`--yes`) grants full access.
@@ -165,7 +177,11 @@ impl AppHeadless {
                 build_headless_agent(
                     AgentBuilder::with_brain(brain)
                         .tools(toolbox)
-                        .with_config_display_secrets(Some(&config)),
+                        .with_config_display_secrets(Some(&config))
+                        .hooks(hooks_from_startup(
+                            self.session_options.startup_primary_ref(),
+                            &config,
+                        )),
                     initial_trace,
                     yes,
                 )
@@ -173,7 +189,11 @@ impl AppHeadless {
                 // Use default agent, on the model built above
                 build_headless_agent(
                     AgentBuilder::default_with_llm(Arc::new(llm_client), model)
-                        .with_config_display_secrets(Some(&config)),
+                        .with_config_display_secrets(Some(&config))
+                        .hooks(hooks_from_startup(
+                            self.session_options.startup_primary_ref(),
+                            &config,
+                        )),
                     initial_trace,
                     yes,
                 )

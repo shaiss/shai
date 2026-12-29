@@ -93,6 +93,7 @@ impl Parent {
         )))
         .tools(all)
         .permissions(claims)
+        .hooks(crate::hooks::HookRunner::disabled())
         .build();
         Self { agent }
     }
@@ -4971,4 +4972,75 @@ async fn a_cancel_between_the_check_and_the_release_never_lets_the_child_ask() {
         assert!(child.served().is_empty(), "the subagent asked its model");
         assert_eq!(parent.task_tool().subagents().running(), 0);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_inherits_the_parents_pre_tool_deny_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let hook_log = dir.path().join("hook.jsonl");
+    let hook = dir.path().join("deny.sh");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ncat >> '{}' && echo >> '{}'\nexit 1\n",
+            hook_log.display(),
+            hook_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let config: crate::config::config::ShaiConfig = serde_json::from_value(serde_json::json!({
+        "providers": [],
+        "selected_provider": 0,
+        "hooks": {"pre_tool": [{"command": [hook.to_string_lossy()], "tools": ["write"]}]},
+    }))
+    .unwrap();
+
+    let script = Script::new(vec![write_call(&target), text("could not write")]);
+    let mut parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::with_sudo(),
+    );
+    parent.agent.tool_ctx.hooks = crate::hooks::HookRunner::from_config(&config);
+    parent
+        .spawn(serde_json::json!({"task": "write a file"}))
+        .await;
+    assert!(
+        !target.exists(),
+        "a subagent must not get around the parent's pre_tool deny hook"
+    );
+    let seen = std::fs::read_to_string(&hook_log).unwrap_or_default();
+    assert!(seen.contains("\"tool\":\"write\""), "hook saw: {seen}");
+    let messages: Vec<String> = script.served().iter().flat_map(tool_messages).collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m.contains("denied by a pre_tool hook")),
+        "{messages:?}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn subagent_without_parent_hooks_still_writes() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = dir.path().join("out.txt");
+    let script = Script::new(vec![write_call(&target), text("wrote it")]);
+    let parent = Parent::new(
+        &script,
+        vec![def("task", "", "w")],
+        no_models(),
+        &["write"],
+        ClaimManager::with_sudo(),
+    );
+    parent
+        .spawn(serde_json::json!({"task": "write a file"}))
+        .await;
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hi");
 }

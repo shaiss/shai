@@ -2,6 +2,7 @@ pub mod advisor;
 pub mod agent;
 pub mod anonymous_fallback;
 pub mod config;
+pub mod hooks;
 pub mod lenient;
 pub mod model_switch;
 pub mod prewalk;

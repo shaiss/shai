@@ -842,7 +842,7 @@ impl AgentConfig {
                 if has_explicit_provider {
                     crate::config::roles::PrimaryConfigError::policy_source(raw)
                 } else {
-                    ShaiConfig::primary_from(raw)
+                    ShaiConfig::primary_from_live_load(raw)
                 }
             }
         };

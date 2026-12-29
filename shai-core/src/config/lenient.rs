@@ -99,6 +99,8 @@ impl<T> PartialEq for Lenient<T> {
     }
 }
 
+impl<T> Eq for Lenient<T> {}
+
 // Nothing of the section is printed: it has not been validated, and may hold
 // anything, credentials included.
 impl<T> std::fmt::Debug for Lenient<T> {
