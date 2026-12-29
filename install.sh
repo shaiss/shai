@@ -4,7 +4,7 @@ set -e
 
 # Configuration
 PROGNAME="shai"
-REPO="ovh/shai"
+REPO="${SHAI_REPO:-ovh/shai}"
 BINARY_NAME="shai"
 INSTALL_DIR="$HOME/.local/bin"
 
@@ -82,8 +82,8 @@ get_download_binary_name() {
     release_tag="${2}"
     bin_name=""
 
-    # Releases tagged with an actual version number (e.g. v0.1.3) do not embed the tag in the download binary name
-    if [ -n "${release_tag}" ] && ! echo "${release_tag}" | grep -Eoq '^v?[0-9]*\.?([0-9])*\.?([0-9])*$'; then
+    # Version releases (e.g. v0.1.3 or v0.1.3-shaiss.1) do not embed the tag in the binary name
+    if [ -n "${release_tag}" ] && ! printf '%s\n' "${release_tag}" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-shaiss\.[0-9]+)?$'; then
         bin_name="${PROGNAME}-${release_tag}-${platform}"
     else
         bin_name="${PROGNAME}-${platform}"
